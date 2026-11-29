@@ -151,19 +151,19 @@ python3 -m to_spawn.wiederaufnahme --dry-run
    Nach einem Aufpasser-Cron-Takt (oder manuellem Lauf `python3 ~/.claude/skills/to-spawn/skripte/aufpasser.py`)
    prüfen, dass die offenen `bau <N>`-Fenster gestaffelt mit `--resume` zurückgekehrt sind.
 
-### Messprotokoll-Vorlage
+### Messprotokoll (Abnahme Bau-Server 2026-11-29, Skill-Stand `f6e7902`)
 
-| Feld | Soll | Gemessen (Datum/Stand eintragen) | Status |
+| Feld | Soll | Gemessen (2026-11-29, Bau-Server) | Status |
 | --- | --- | --- | --- |
-| Swap-Größe (`free -m`) | 4096 MiB (4 GB) | | offen |
-| `ssh.service` `OOMScoreAdjust` | `-900` | | offen |
-| `tmux-bau.service` `OOMScoreAdjust` / `OOMPolicy` | `-900` / `continue` | | offen |
-| `bau-sessions.slice` (`MemoryHigh` / `MemoryMax` / `ManagedOOMMemoryPressure`) | `10G` / `12G` / `kill` | | offen |
-| `bau-gate.slice` (`MemoryMax`, getrennt) | `6G` (kein `kill`) | | offen |
-| `systemd-oomd` aktiv (`oomctl`) | aktiv | | offen |
-| Lasttest: max. SSH-Antwortzeit (alle 10 s) | `< 5000 ms` | | offen |
-| Lasttest: Staging-HTTP-Status | durchgehend `200` | | offen |
-| Lasttest: Ziel der OOM-/oomd-Eingriffe | nur `bau-sessions.slice` | | offen |
-| Lasttest: Deploy-Gate in `bau-gate.slice` | läuft durch | | offen |
-| Neustart-Probe: `bau-wiederaufnahme.service` | startet Aufseher mit `--resume` | | offen |
-| Neustart-Probe: Aufpasser-Folgelauf | nimmt `bau <N>` gestaffelt mit `--resume` wieder auf | | offen |
+| Swap-Größe (`free -m`) | 4096 MiB (4 GB) | `4095 MiB` (`/swapfile`, `/sbin/swapon --show`: `4G`, `/etc/fstab`: `/swapfile none swap sw 0 0`) | bestanden |
+| `ssh.service` `OOMScoreAdjust` | `-900` | `OOMScoreAdjust=-900` | bestanden |
+| `tmux-bau.service` `OOMScoreAdjust` / `OOMPolicy` | `-900` / `continue` | `active`, `MainPID=45368`, `/proc/45368/oom_score_adj=-900`, `OOMPolicy=continue` (+ `Before=cron.service`) | bestanden |
+| `bau-sessions.slice` (`MemoryHigh` / `MemoryMax` / `ManagedOOMMemoryPressure`) | `10G` / `12G` / `kill` | `MemoryHigh=10737418240` (`10G`) / `MemoryMax=12884901888` (`12G`) / `ManagedOOMMemoryPressure=kill` | bestanden |
+| `bau-gate.slice` (`MemoryMax`, getrennt) | `6G` (kein `kill`) | `MemoryMax=6442450944` (`6G`), `ManagedOOMMemoryPressure=auto` | bestanden |
+| `systemd-oomd` aktiv (`oomctl`) | aktiv | `active`; überwacht `/user.slice/user-1000.slice/user@1000.service/bau.slice/bau-sessions.slice` (`60%` / `20s`) | bestanden |
+| Lasttest: max. SSH-Antwortzeit (alle 10 s) | `< 5000 ms` | 22/22 Sonden `ssh_rc=0` (R1 max `3172 ms`, R2 max `2818 ms`) | bestanden |
+| Lasttest: Staging-HTTP-Status | durchgehend `200` | 22/22 Sonden `http://127.0.0.1:8300/login` = `200` | bestanden |
+| Lasttest: Ziel der OOM-/oomd-Eingriffe | nur `bau-sessions.slice` | `systemd-oomd` tötete `23:01:04` gezielt `bau-sessions.slice/lasttest-hog-887-r2.scope` (`86.04% > 60%`, `HOG_RC=137`, 0 Kernel-OOMs; `tmux-bau` PID `45368` unverändert) | bestanden |
+| Lasttest: Deploy-Gate in `bau-gate.slice` | läuft durch | `lasttest-gate-887-r2.scope`: `GATE_RC=0` (`133 passed, 1 skipped in 26.40s`) | bestanden |
+| Neustart-Probe: `bau-wiederaufnahme.service` | startet Aufseher mit `--resume` | `sudo reboot` `22:43` → `Finished` `22:49:41` (`Exit 0`): 7 offene Aufseher gestaffelt (20-s-Takt) mit `--resume` gestartet | bestanden |
+| Neustart-Probe: Aufpasser-Folgelauf | nimmt `bau <N>` gestaffelt mit `--resume` wieder auf | `aufpasser.py` stellte fehlende `bau`-Fenster (`bau 1155`, `bau 1240–1243`) gestaffelt wieder her | bestanden |

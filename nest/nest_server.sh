@@ -315,6 +315,7 @@ cat > "$TMUX_UNIT" <<UNIT
 [Unit]
 Description=tmux-Server für die Bau-Sessions ($NUTZER) — vom OOM-Killer geschützt (#257)
 After=network.target
+Before=cron.service
 
 [Service]
 Type=simple
