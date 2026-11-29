@@ -118,6 +118,8 @@ def _platz_pfad() -> Path:
 
 #: Umgebungs-Variable eines Anzeige-Fensters (Leitstand): dessen Claude-Prozess belegt nie einen Platz (#460).
 ANZEIGE_VARIABLE = "TO_SPAWN_ANZEIGE_FENSTER"
+#: Umgebungs-Variable eines Aufsehers (``wache.py``): zählt im RAM-Schutz (#460), aber nicht als Bau-Session (#965).
+WACHE_VARIABLE = "TO_SPAWN_WACHE_SPEC"
 #: Ein von :func:`auf_platz_warten` vergebener Platz (#460) endet, sobald unter dem Starter-Prozess
 #: ein Claude-Prozess sichtbar ist (der zählt dann selbst). Bis dahin gilt er, solange der Starter
 #: lebt, höchstens :data:`RESERVIERUNG_MAX_S`; ist der Starter nicht (mehr) sichtbar, verfällt er
@@ -317,6 +319,15 @@ def _ist_anzeige(eintrag: Path) -> bool:
     return any(teil.startswith(f"{ANZEIGE_VARIABLE}=".encode()) for teil in roh.split(b"\0"))
 
 
+def _ist_wache(eintrag: Path) -> bool:
+    """Trägt der Prozess :data:`WACHE_VARIABLE` (Aufseher) in der Umgebung? Unlesbar → nein (#965)."""
+    try:
+        roh = (eintrag / "environ").read_bytes()
+    except OSError:
+        return False
+    return any(teil.startswith(f"{WACHE_VARIABLE}=".encode()) for teil in roh.split(b"\0"))
+
+
 def _stat(pid: int, proc: Path | None = None) -> tuple[int, int] | None:
     """(ppid, starttime) aus ``<proc>/<pid>/stat`` (Felder 4 und 22), ``None`` = unlesbar."""
     try:
@@ -460,12 +471,18 @@ def windows_sessions(*, mit_stillen: bool = False) -> int | None:
 
 
 def claude_sessions(
-    proc: Path | None = None, sitzung: Sitzung | None = None, *, mit_stillen: bool = False
+    proc: Path | None = None,
+    sitzung: Sitzung | None = None,
+    *,
+    mit_stillen: bool = False,
+    ohne_wache: bool = False,
 ) -> int | None:
     """Zahl der arbeitenden Claude-Prozesse (``argv[0]``-Basename ``claude``), ``None`` = unbekannt.
 
     Stille Sessions und Anzeige-Fenster zählen nicht (#460, Regel im Modul-Kopf);
     ``mit_stillen=True`` zählt sie mit (Gesamtgrenze, :func:`gesamt_grenze`).
+    ``ohne_wache=True`` überspringt Aufseher-Prozesse (:data:`WACHE_VARIABLE`), damit ein
+    aufrufender Aufseher sich nicht selbst als laufende Bau-Session zählt (#965).
     ``proc`` = Ordner im Aufbau von ``/proc`` (Unterordner je PID mit ``cmdline``, ``environ``);
     ohne Angabe gilt ``TO_SPAWN_SPEICHER_PROC`` bzw. ``/proc`` (Linux) oder die
     Windows-Kernel-Prozessliste (:func:`windows_sessions`, #284). ``sitzung`` = nur Prozesse
@@ -482,17 +499,20 @@ def claude_sessions(
             continue  # fremde Session — bremst nur über min_frei_mib (#409)
         if not mit_stillen and (_ist_anzeige(eintrag) or _ist_still(eintrag)):
             continue  # Anzeige / still — bremst über min_frei_mib und die Gesamtgrenze (#460)
+        if ohne_wache and _ist_wache(eintrag):
+            continue  # Aufseher ist keine Bau-Session (#965)
         anzahl += 1
     return anzahl
 
 
-def laufende_sessions(proc: Path | None = None, *, mit_vergebenen: bool = True) -> int | None:
+def laufende_sessions(proc: Path | None = None, *, mit_vergebenen: bool = True, ohne_wache: bool = True) -> int | None:
     """Zahl der arbeitenden Bau-Sessions auf dem ganzen Rechner (#760).
 
-    Nutzt :func:`claude_sessions` (``claude`` und ``agy`` ohne ``-p``, ohne Anzeige und
-    stille Sessions) und zählt bei ``mit_vergebenen=True`` noch vergebene Start-Plätze mit.
+    Nutzt :func:`claude_sessions` (``claude`` und ``agy`` ohne ``-p``, ohne Anzeige,
+    stille Sessions und bei ``ohne_wache=True`` ohne Aufseher, #965) und zählt bei
+    ``mit_vergebenen=True`` noch vergebene Start-Plätze mit.
     """
-    anzahl = claude_sessions(proc=proc)
+    anzahl = claude_sessions(proc=proc, ohne_wache=ohne_wache)
     if not mit_vergebenen:
         return anzahl
     return _mit_vergebenen(anzahl, None)

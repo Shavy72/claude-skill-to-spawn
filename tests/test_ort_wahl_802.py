@@ -486,3 +486,51 @@ def test_test_attrappe_haelt_rechner_grenze_12_und_erlaubt_ort_wahl_lokal() -> N
     for plattform in ("linux", "win32"):
         erg = ort_wahl.entscheiden(config.DEFAULTS, art="klein", plattform=plattform, schlafen=lambda _: None)
         assert erg.ort == ort_wahl.ORT_LOKAL, (plattform, erg.grund)
+
+
+def test_aufseher_zaehlt_nicht_als_bau_session_fuer_ort_wahl_965(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix #965: Aktiver Aufseher (``TO_SPAWN_WACHE_SPEC``) zählt für RAM-Schutz (``claude_sessions``),
+    aber nicht als laufende Bau-Session in ``laufende_sessions`` / ``ort_wahl(art='gross')``.
+    """
+    proc = tmp_path / "proc"
+    wache = proc / "1001"
+    wache.mkdir(parents=True)
+    (wache / "cmdline").write_bytes(b"/home/bau/.local/bin/claude\0--model\0claude-opus-5-5\0")
+    (wache / "environ").write_bytes(b"TO_SPAWN_WACHE_SPEC=1\0TMUX_PANE=%5\0")
+
+    meminfo = _meminfo_schreiben(tmp_path / "meminfo_frei", gesamt_mib=16 * 1024, frei_mib=12 * 1024)
+    loadavg = tmp_path / "loadavg"
+    loadavg.write_text("0.40 0.35 0.30 1/120 999\n", encoding="utf-8")
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_PROC", str(proc))
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_MEMINFO", str(meminfo))
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_LOADAVG", str(loadavg))
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_KERNE", "8")
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_SESSIONS", str(tmp_path / "sessions"))
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_PLATZ", str(tmp_path / "platz.json"))
+
+    # RAM-Schutz (#460) zählt den arbeitenden Aufseher weiter mit:
+    assert speicher.claude_sessions(proc=proc) == 1
+    # Bau-Session-Zähler für Ort-Wahl / GatePool ignoriert den Aufseher:
+    assert speicher.laufende_sessions(proc=proc, mit_vergebenen=False) == 0
+
+    repo_wf = _probe_repo(tmp_path / "mit-nachtrunde", mit_github_workflow=True)
+    erg_ruhig = ort_wahl.entscheiden(
+        config.DEFAULTS, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
+    )
+    assert erg_ruhig.ort == ort_wahl.ORT_LOKAL, erg_ruhig.grund
+
+    # Echte aktive Bau-Session (TO_SPAWN_TICKET) zählt dagegen weiter und kippt zu GitHub:
+    bau = proc / "1002"
+    bau.mkdir(parents=True)
+    (bau / "cmdline").write_bytes(b"/home/bau/.local/bin/claude\0--model\0claude-opus-5-5\0")
+    (bau / "environ").write_bytes(b"TO_SPAWN_TICKET=7\0TMUX_PANE=%12\0")
+    assert speicher.claude_sessions(proc=proc) == 2
+    assert speicher.laufende_sessions(proc=proc, mit_vergebenen=False) == 1
+    erg_aktiv = ort_wahl.entscheiden(
+        config.DEFAULTS, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
+    )
+    assert erg_aktiv.ort == ort_wahl.ORT_GITHUB
+    assert "1 laufende Bau-Session" in erg_aktiv.grund
