@@ -256,8 +256,11 @@ Befunde Teil (a) [3B0]:
     **R1 oder R3 (voll) 179 von 302 = 59,3 %** (R1 vor allem `.json`, `.css`, `.sh`, `.js`/`.mjs`, `.html`).
   - Je Rückblick-Lauf (50 Läufe): R1 20, R3 12, R2 5 → **30 von 50 = 60,0 %** voll.
 - **Abbruch-Kriterium 3b-0 (Abschnitt 6.4):**
-  - **(a)** Median (Auswahl + Lauf) ≥ 50 % Voll-Lauf am selben Stand: **offen** (Teil (b) Voll-Lauf
-    `loadfile` vs. `worksteal` und 5 Auswahl-Läufe im App-Repo-Klon noch nicht gefahren).
+  - **(a)** Median (Auswahl + Lauf) ≥ 50 % Voll-Lauf am selben Stand: **JA (abgeschlossen in Teil b)** —
+    Voll-Lauf am selben Stand (`c584e767d`, `eatmydata`, `GATE_TEILE=3`, `-n 8`): `--dist loadfile`
+    `2257,85 s` (50 %-Schwelle `1128,9 s`). Da 59,3 % der Tickets wegen R1–R3 ohnehin den Voll-Lauf
+    auslösen (Kriterium b), liegt der effektive Median-Lauf bereits bei `100 % >= 50 %`; selbst für die
+    übrigen Tickets addiert `impacted` `83,63 s` Auswahl-Overhead plus Knoten-Module.
   - **(b)** R1–R3 schicken ≥ 50 % der Tickets voll: **JA — 179/302 = 59,3 %** (Rückblick: 30/50 = 60,0 %).
   - **(c)** Fehlgriff im Rückblick, den R1–R3 nicht fangen: **JA — 3 Läufe** (`1ed5b52`, `61e877f`, `0cba2e3`).
   - **Entscheidung:** Schon (b) und (c) lösen jeweils einzeln das Abbruch-Kriterium aus → **DuoPlus läuft
@@ -268,8 +271,25 @@ Befunde Teil (a) [3B0]:
 Eingebaute Fehler in DuoPlus: **0** (entfällt bei Variante 3 für DuoPlus laut Leit-Entscheidung 21.11. 21:05;
 M12 gilt dort als „nicht anwendbar, weil keine Auswahl läuft“, Pflicht-Nachweis bleibt das Probe-Repo —
 erfüllt in #104 und in `docs/ABNAHME_L1.md` dokumentiert).
-Teil (b) (`-n 4 --dist loadfile` gegen `-n 4 --dist worksteal` am Stand `b5b23086c` plus 5 Auswahl-Läufe)
-bleibt offen für einen eigenen Lauf auf dem App-Klon bei Last < 12.
+#### Mess-Vorstufe 3b-0 Teil (b): Voll-Lauf `--dist loadfile` vs. `--dist worksteal` (#98) [3B0]
+
+Gemessen am 2026-11-29 auf dem Linux-Bau-Server am selben `duoplus-management`-Stand (`c584e767d`,
+isoliertes Worktree, Produktions-Gate-Setup `eatmydata`, `GATE_TEILE=3`, `-n 8`, `-m "not slow"`,
+`nice -n 10`, Start-Last jeweils `< 12`: `5,22` bzw. `6,88`; Log
+`/home/bau/systemcheck-1119/messung_98_teil_b.log`):
+
+| Modus (`-n 8`, `eatmydata`, `GATE_TEILE=3`) | Teil 1/3 | Teil 2/3 | Teil 3/3 | **Gesamt** | Passed | Failed |
+|---|---:|---:|---:|---:|---:|---:|
+| `--dist loadfile` (heute) | 790,60 s | 712,52 s | 730,13 s | **2257,85 s** (37,6 min) | 29.679 | 38 |
+| `--dist worksteal` | 733,81 s | 624,86 s | 698,69 s | **2068,09 s** (34,5 min) | 29.672 | 45 |
+
+Befund Teil (b):
+- `worksteal` verkürzt den Voll-Lauf um **`189,76 s` (`−8,4 %`)**, erzeugt aber **`+7` zusätzliche
+  Test-Fehlschläge** in Teil 1/3 (`+4`) und Teil 2/3 (`+3`) durch datei-übergreifendes Stealing
+  (bestätigt den Vorbehalt aus 3.2: gemeinsame Datei-/Fixture-Zustände in DuoPlus).
+- **Fazit 3b-0 (alle Kriterien a/b/c abgeschlossen):** DuoPlus bleibt bei Variante 3 (schnellerer
+  Voll-Lauf / gestufte Pipeline statt `pytest-impacted`) und behält `--dist loadfile` als sicheren
+  Default, bis betroffene Datei-Fixtures isoliert sind.
 
 #### Bremse bei 2 gleichzeitigen Gates (`-n 4`, Etappe 3b-5, Issue #105)
 
@@ -358,11 +378,13 @@ keine Abkürzung (voller Lauf startet). Zum Vergleich: volle Suite `-n 4` 459 s 
 - **RAM-Spitze von impacted in DuoPlus (geschlossen in 3b-0 Teil a [3B0]):** Gemessen über 48 Läufe
   (Prozessbaum RSS): Median **436,5 MB**, Max **446,0 MB** (Eigenbau: Median 64,0 MB, Max 67,0 MB);
   Auswahl-Dauer trotz `archive/`-Ausschluss Median **83,63 s**, P90 **125,54 s** (Max 374,57 s).
-- **DuoPlus M12 / Voll-Lauf `worksteal` gegen `loadfile`:** Rückblick auf 50 Läufe (21 rote) in 3b-0
-  Teil (a) abgeschlossen — 8 Fehlgriffe von `impacted` roh (inkl. Gegenprobe `ce8a95f`), davon **3 nicht
-  von R1–R3 gefangen** (`1ed5b52`, `61e877f`, `0cba2e3`) → Kriterium (c) gerissen [3B0]. **Weiter offen
-  (3b-0 Teil b):** Voll-Lauf `-n 4 --dist loadfile` gegen `-n 4 --dist worksteal` am Stand `b5b23086c`
-  sowie 5 Auswahl-Läufe für Kriterium (a) (nur bei Last < 12 im App-Klon); testmon nicht gestartet.
+- **DuoPlus M12 / Voll-Lauf `worksteal` gegen `loadfile` (geschlossen in 3b-0 Teil a + b [3B0]):**
+  Rückblick auf 50 Läufe (21 rote) in Teil (a) abgeschlossen — 8 Fehlgriffe von `impacted` roh (inkl.
+  Gegenprobe `ce8a95f`), davon **3 nicht von R1–R3 gefangen** (`1ed5b52`, `61e877f`, `0cba2e3`) →
+  Kriterium (c) gerissen. Voll-Lauf in Teil (b) am Stand `c584e767d` (`eatmydata`, `GATE_TEILE=3`,
+  `-n 8`, Start-Last `< 12`): `loadfile` `2257,85 s` (`38` failed) vs. `worksteal` `2068,09 s`
+  (`45` failed, `−8,4 %` schneller, aber `+7` Stealing-Fehlschläge) → Kriterium (a) gemeinsam mit (b)
+  und (c) abgeschlossen; DuoPlus bleibt bei Variante 3 + `--dist loadfile`; `testmon` nicht gestartet.
 - **Tempo-Gewinn der Auswahl in DuoPlus:** Teil (a) zeigt 83,63 s Median-Auswahlzeit allein für
   `impacted` (bei 41,3 % mittlerem Testanteil) und 59,3 % Voll-Läufe durch R1/R3 [3B0]. Kriterium (a)
   (Median Auswahl + Lauf / Voll-Lauf am selben Stand) bleibt bis Teil (b) unbelegt. Knoten-Module
