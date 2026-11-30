@@ -329,3 +329,50 @@ def test_vergleich_ignoriert_geloeschten_klon_pfad_in_altem_stempel(tmp_path: Pa
     assert zustand == skill_stand.VERALTET
     assert str(weg) not in text
     assert "<Skill-Klon>" in text
+
+
+# --- Teil 3: #973 Weiterleitungen bei CRLF/LF-Unterschied ------------------------------------
+
+
+def test_weiterleitungen_crlf_vorlage_gegen_lf_repo_ist_da_aktuell(
+    probe_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#973: Vorlage mit CRLF + getrackte Repo-Weiterleitung mit LF gilt als ``da_aktuell``."""
+    monkeypatch.setattr(skill_stand, "vergleich", lambda *a, **k: (skill_stand.AKTUELL, "abc123456789 = main"))
+    vorlagen = tmp_path / "vorlagen-crlf"
+    vorlagen.mkdir()
+    inhalt_lf = b"#!/usr/bin/env python3\nprint('ok')\n"
+    (vorlagen / "bau.py").write_bytes(inhalt_lf.replace(b"\n", b"\r\n"))
+    monkeypatch.setattr(einrichten, "_VORLAGEN", vorlagen)
+
+    ziel = probe_repo / "scripts" / "bau.py"
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    ziel.write_bytes(inhalt_lf)
+    _commit(probe_repo, "weiterleitung lf")
+
+    code, text = _pruefen(probe_repo)
+    assert code == 0, text
+    zeilen = _zeilen(text)
+    assert zeilen["weiterleitungen"] == (einrichten.PRUEF_OK, "aktuell"), zeilen["weiterleitungen"]
+
+
+def test_weiterleitungen_echter_inhaltsunterschied_bleibt_weicht_ab(
+    probe_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#973: Echter Inhaltsunterschied meldet trotz Zeilenende-Normalisierung weiter ``weicht_ab``."""
+    monkeypatch.setattr(skill_stand, "vergleich", lambda *a, **k: (skill_stand.AKTUELL, "abc123456789 = main"))
+    vorlagen = tmp_path / "vorlagen-diff"
+    vorlagen.mkdir()
+    (vorlagen / "bau.py").write_bytes(b"#!/usr/bin/env python3\r\nprint('neu')\r\n")
+    monkeypatch.setattr(einrichten, "_VORLAGEN", vorlagen)
+
+    ziel = probe_repo / "scripts" / "bau.py"
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    ziel.write_bytes(b"#!/usr/bin/env python3\nprint('alt')\n")
+    _commit(probe_repo, "weiterleitung alt")
+
+    code, text = _pruefen(probe_repo)
+    assert code == einrichten.EXIT_ABWEICHUNG, text
+    zeilen = _zeilen(text)
+    assert zeilen["weiterleitungen"][0] == einrichten.PRUEF_ABWEICHUNG, zeilen["weiterleitungen"]
+    assert "scripts/bau.py" in zeilen["weiterleitungen"][1]

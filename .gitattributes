@@ -8,3 +8,5 @@ review/**/*.md text eol=lf
 review/**/*.json text eol=lf
 # Review-Dirigent (#396): immer LF, auch im Windows-Klon — gleicher Schutz wie review/.
 review-dirigent/**/*.md text eol=lf
+# Weiterleitungs-Vorlagen (#973): immer LF, auch im Windows-Klon — sonst liefert core.autocrlf CRLF in repo-scripts/.
+repo-scripts/** text eol=lf
