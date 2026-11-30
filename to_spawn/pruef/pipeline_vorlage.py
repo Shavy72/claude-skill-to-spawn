@@ -24,6 +24,7 @@ import argparse
 import fnmatch
 import json
 import logging
+import math
 import re
 import shlex
 import sys
@@ -43,6 +44,10 @@ _VERBOTENES_PLUGIN = "test" + "mon"
 
 #: GitHub-Null-SHA bei neuen Zweigen in ``push``-Ereignissen (``github.event.before``).
 _NULL_SHA = "0" * 40
+
+#: Standard-Anteil ausgewählter Testdateien, ab dem Stufe 1 an den vollen pytest-Lauf übergibt (#979).
+#: Werte in ``(0.0, 1.0]`` (z. B. ``0.70`` = mehr als 70 % aller Testdateien); ``None`` schaltet die Übergabe ab.
+STANDARD_UEBERGABE_SCHWELLE: float = 0.70
 
 #: Gemeinsame Kopf-Doku aller Pipeline-Vorlagen (#581, #797): Zielbild und klare Rolle des Bau-Servers.
 KOPF_DOKU_ZEILEN: tuple[str, ...] = (
@@ -158,11 +163,15 @@ class Stufe1Ergebnis:
     befehl: tuple[str, ...]
     grund: str
     ausgabe: str = ""
+    uebergeben: bool = False
+    alle_tests_anzahl: int = 0
 
     def als_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
             "exit_code": self.exit_code,
+            "uebergeben": self.uebergeben,
+            "alle_tests_anzahl": self.alle_tests_anzahl,
             "auswahl_dauer_s": self.auswahl_dauer_s,
             "lauf_dauer_s": self.lauf_dauer_s,
             "geaendert": list(self.geaendert),
@@ -174,13 +183,25 @@ class Stufe1Ergebnis:
 
     def zusammenfassung(self, titel: str = "Stufe 1 (Import-Graph)") -> str:
         """Kurze Markdown-Zusammenfassung für ``GITHUB_STEP_SUMMARY`` oder Protokolle."""
-        status = "grün" if self.ok else ("gate-fehler" if self.exit_code == leiter.GATE_FEHLER else "rot")
+        if self.uebergeben:
+            status = "übergeben (grün)"
+        elif self.ok:
+            status = "grün"
+        elif self.exit_code == leiter.GATE_FEHLER:
+            status = "gate-fehler"
+        else:
+            status = "rot"
+        gewaehlt_text = (
+            f"{len(self.ausgewaehlt)}/{self.alle_tests_anzahl}"
+            if self.alle_tests_anzahl > 0
+            else str(len(self.ausgewaehlt))
+        )
         zeilen = [
             f"### {titel}",
             "",
             (
                 f"Status: **{status}** · geänderte Dateien: {len(self.geaendert)} · "
-                f"gewählte Testdateien: {len(self.ausgewaehlt)} · ausgelassen: {len(self.ausgelassen)} · "
+                f"gewählte Testdateien: {gewaehlt_text} · ausgelassen: {len(self.ausgelassen)} · "
                 f"Auswahl {self.auswahl_dauer_s:.3f} s · Lauf {self.lauf_dauer_s:.2f} s"
             ),
             "",
@@ -612,6 +633,7 @@ def stufe1_lauf(
     auslassungen: Path | str | None = None,
     junitxml: Path | str | None = None,
     summary_pfad: Path | str | None = None,
+    uebergabe_schwelle: float | None = STANDARD_UEBERGABE_SCHWELLE,
 ) -> Stufe1Ergebnis:
     """Führt Stufe 1 (Import-Graph-Testauswahl + pytest) plattformübergreifend aus."""
     wurzel = config.repo_wurzel(repo)
@@ -626,6 +648,19 @@ def stufe1_lauf(
             ausgelassen=(),
             befehl=(),
             grund=f"verbotenes Plugin {_VERBOTENES_PLUGIN!r} in pytest-befehl abgelehnt",
+        )
+
+    if uebergabe_schwelle is not None and (math.isnan(uebergabe_schwelle) or not (0.0 < uebergabe_schwelle <= 1.0)):
+        return Stufe1Ergebnis(
+            ok=False,
+            exit_code=leiter.GATE_FEHLER,
+            auswahl_dauer_s=0.0,
+            lauf_dauer_s=0.0,
+            geaendert=(),
+            ausgewaehlt=(),
+            ausgelassen=(),
+            befehl=(),
+            grund=f"uebergabe_schwelle ungültig: {uebergabe_schwelle!r} (erwartet > 0.0 und <= 1.0)",
         )
 
     diff_pfade = import_graph.geaenderte_dateien(wurzel, basis, ziel)
@@ -654,6 +689,7 @@ def stufe1_lauf(
     )
     auswahl_dauer = round(time.perf_counter() - start_wahl, 4)
 
+    gesamt = len(wahl.alle_tests)
     if not wahl.tests:
         ergebnis = Stufe1Ergebnis(
             ok=True,
@@ -665,9 +701,35 @@ def stufe1_lauf(
             ausgelassen=(),
             befehl=(),
             grund="keine betroffenen Tests im Import-Graph",
+            alle_tests_anzahl=gesamt,
         )
         _schreibe_summary(summary_pfad, ergebnis)
         return ergebnis
+
+    if uebergabe_schwelle is not None and gesamt > 0:
+        anteil = len(wahl.tests) / gesamt
+        if anteil > uebergabe_schwelle:
+            grund = (
+                f"übergeben an den vollen pytest-Lauf "
+                f"({len(wahl.tests)}/{gesamt} Testdateien = {anteil * 100:.1f} % "
+                f"> Schwelle {uebergabe_schwelle * 100:.0f} %)"
+            )
+            log.info("Stufe 1: %s — kein doppelter pytest-Lauf", grund)
+            ergebnis = Stufe1Ergebnis(
+                ok=True,
+                exit_code=leiter.GRUEN,
+                auswahl_dauer_s=auswahl_dauer,
+                lauf_dauer_s=0.0,
+                geaendert=tuple(gefiltert),
+                ausgewaehlt=wahl.tests,
+                ausgelassen=(),
+                befehl=(),
+                grund=grund,
+                uebergeben=True,
+                alle_tests_anzahl=gesamt,
+            )
+            _schreibe_summary(summary_pfad, ergebnis)
+            return ergebnis
 
     aus_pfad = Path(auslassungen) if auslassungen else None
     if aus_pfad is not None and not aus_pfad.is_absolute():
@@ -689,6 +751,7 @@ def stufe1_lauf(
             ausgelassen=aktive_aus,
             befehl=(),
             grund=f"pytest-befehl ungültig: {fehler}",
+            alle_tests_anzahl=gesamt,
         )
 
     python = adapter_py._python(wurzel)
@@ -722,6 +785,7 @@ def stufe1_lauf(
         befehl=tuple(befehl),
         grund=grund,
         ausgabe=lauf.ausgabe,
+        alle_tests_anzahl=gesamt,
     )
     _schreibe_summary(summary_pfad, ergebnis)
     return ergebnis
@@ -775,6 +839,15 @@ def _parser() -> argparse.ArgumentParser:
     p1.add_argument("--auslassungen", default="", help="Pfad zur Auslassungs-Liste")
     p1.add_argument("--junitxml", default="", help="Pfad für JUnit-XML")
     p1.add_argument("--summary-pfad", default="", help="Pfad für Markdown-Zusammenfassung")
+    p1.add_argument(
+        "--uebergabe-schwelle",
+        type=float,
+        default=STANDARD_UEBERGABE_SCHWELLE,
+        help=(
+            "Anteil ausgewählter Testdateien (0..1), ab dem Stufe 1 an den vollen pytest-Lauf übergibt "
+            f"(Standard: {STANDARD_UEBERGABE_SCHWELLE:.2f}; 1.0 schaltet Übergabe ab)"
+        ),
+    )
     p1.add_argument("--json", dest="als_json", action="store_true", help="Ergebnis als JSON ausgeben")
 
     pv = unter.add_parser("vorlage", help="workflow_call-Vorlage oder Eigenanschluss ausgeben bzw. prüfen.")
@@ -879,6 +952,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         auslassungen=args.auslassungen or None,
         junitxml=args.junitxml or None,
         summary_pfad=args.summary_pfad or None,
+        uebergabe_schwelle=args.uebergabe_schwelle,
     )
     if args.als_json:
         sys.stdout.write(json.dumps(erg1.als_dict(), ensure_ascii=False) + "\n")
