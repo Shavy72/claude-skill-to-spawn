@@ -12,7 +12,7 @@ Ticket-Nummer → Ticket zu → 24 h → keine tmux-Sitzung ``spec-<N>`` → kei
 Ordner (cwd, exe, offene Dateien) → Prüfung des Ungesicherten → Sicherung → Gegenprobe →
 Log → löschen. Vorab: Namen aus :data:`GESCHUETZTE_ORDNER` bleiben immer.
 
-#1536/#163/#241 — Behalten ist die Ausnahme mit echtem Grund. Ordner ganz ohne Git (kein
+#1536/#163/#241/#981 — Behalten ist die Ausnahme mit echtem Grund. Ordner ganz ohne Git (kein
 ``.git`` oder verwaister Worktree, dessen Hauptrepo/Eintrag fehlt) mit Ticket-Nummer im
 Namen werden geräumt, wenn alles gilt: kein Prozess darin, keine laufende Spec-Sitzung,
 kein offenes Ticket zur Nummer (alle Ticket-Repos der Maschine geprüft, fail-closed),
@@ -20,7 +20,10 @@ nichts jünger als :data:`OHNE_GIT_ALTER_SEKUNDEN`, kein Geheimnis-Verdacht, kei
 Datenbank, kein eingebettetes Repo und kein Lesefehler. Ohne Ticket-Nummer im Namen
 werden solche Ordner (#241) zusätzlich nur dann geräumt, wenn ihr gesamter Nicht-Erzeugnis-
 Inhalt bytegleich einem Commit auf ``origin`` eines bekannten eigenen Hauptrepos ist; sonst
-bleiben sie (``fuer_mensch=True``).
+bleiben sie (``fuer_mensch=True``). Vollständig leere Ordner im Aufräum-Bereich (#981, z. B.
+Probe-Worktree-Reste ohne Einträge) werden entfernt, wenn sie weder Symlink noch Hauptrepo
+noch als git-Worktree eingetragen sind und weder Prozess noch offene tmux-Spec-Sitzung darin
+laufen.
 #225 — Gesperrte Worktrees (``locked``) bleiben als Regel (kein Fehler); eingetragene
 Worktrees ohne Ticket-Nummer außerhalb der Wurzeln (z. B. ``deploy-tmp``) bleiben still
 stehen (kein ``fuer_mensch``).
@@ -942,7 +945,7 @@ def _aufraeumen(ordner: Path, *, loeschen: bool, jetzt: float | None, platznot: 
     ordner = Path(os.path.abspath(Path(ordner).expanduser()))
     trocken = not loeschen
     stand = _Stand()
-    ziel: tuple[Path, bool] | None = None
+    ziel: tuple[Path, bool, bool] | None = None
     try:
         erg, ziel = _regeln(ordner, trocken, jetzt, stand, platznot)
     except _Bleibt as b:
@@ -1830,7 +1833,7 @@ def _bleibt(ordner: Path, trocken: bool, stand: _Stand, b: _Bleibt) -> Ergebnis:
 
 def _regeln(
     ordner: Path, trocken: bool, jetzt: float | None, stand: _Stand, platznot: bool
-) -> tuple[Ergebnis, tuple[Path, bool] | None]:
+) -> tuple[Ergebnis, tuple[Path, bool, bool] | None]:
     """Alle Regeln; Rückgabe (Ergebnis, Lösch-Ziel oder None). „bleibt“ = ``_Bleibt``."""
     # 1 Aufräum-Bereich (nur der aufgelöste Pfad zählt), Symlink nie
     if not _im_bereich(ordner):
@@ -1926,7 +1929,7 @@ def _regeln(
 
     # 9 Löschen (erst nach der Log-Zeile, siehe aufraeumen)
     erg = Ergebnis(ordner, art, grund, stand.ticket, stand.sicherung, trocken=False)
-    return erg, (echt, ist_worktree)
+    return erg, (echt, ist_worktree, False)
 
 
 def _git_ordner_pruefen(echt: Path) -> bool | None:
@@ -2315,15 +2318,71 @@ def _ohne_git_baum_pruefen(echt: Path, jetzt: float) -> None:
                 stapel.append(Path(e.path))
 
 
+def _ist_leerer_ordner(echt: Path) -> bool:
+    """``True``, wenn ``echt`` keinen einzigen Eintrag enthält (fail-closed bei Lesefehler, #981)."""
+    try:
+        with os.scandir(echt) as it:
+            return next(it, None) is None
+    except OSError as fehler:
+        raise _Bleibt(f"Ordner nicht lesbar: {_kurz(fehler)}", fehler=True) from None
+
+
+def _kein_worktree_eintrag_oder_hauptrepo(echt: Path) -> None:
+    """#981: sperrt leere Ordner, die noch als Hauptrepo oder git-Worktree bekannt sind."""
+    schluessel = _pfad_schluessel(echt)
+    for repo in _hauptrepos():
+        if _pfad_schluessel(repo) == schluessel:
+            raise _Bleibt("Hauptrepo")
+        eintraege = _worktree_eintraege_gecached(repo)
+        if eintraege is None:
+            raise _Bleibt("worktree-Liste eines Hauptrepos nicht lesbar", fehler=True)
+        for idx, eintrag in enumerate(eintraege):
+            if _pfad_schluessel(Path(os.path.abspath(eintrag.pfad))) == schluessel:
+                raise _Bleibt("Hauptrepo" if idx == 0 else "als git-Worktree eingetragen")
+
+
+def _keine_offene_sitzung_fuer_ordner(ordner: Path, nr: int | None) -> None:
+    """#981: sperrt leere Ordner, solange eine passende tmux-Spec-Sitzung läuft."""
+    kurz = re.sub(r"[^a-z0-9_-]+", "-", ordner.name.lower()).strip("-_")
+    kurz = re.sub(r"-{2,}", "-", kurz)[:40].rstrip("-_")
+    praefix = f"spec-{kurz}-" if kurz else ""
+    for name in _tmux_sitzungen():
+        spec_nr = tmux_aufruf.spec_aus_sitzung(name)
+        if spec_nr is None:
+            continue
+        if nr is not None and spec_nr == str(nr):
+            raise _Bleibt(f"tmux-Sitzung {name} läuft")
+        if praefix and name.startswith(praefix):
+            raise _Bleibt(f"tmux-Sitzung {name} läuft")
+
+
+def _leerer_ordner_regeln(
+    ordner: Path, echt: Path, trocken: bool, stand: _Stand, nr: int | None
+) -> tuple[Ergebnis, tuple[Path, bool, bool] | None]:
+    """#981: räumt einen leeren Ordner im Aufräum-Bereich ohne Worktree-Eintrag, Prozess und Sitzung."""
+    stand.ticket = nr
+    _kein_worktree_eintrag_oder_hauptrepo(echt)
+    _keine_offene_sitzung_fuer_ordner(ordner, nr)
+    grund = "leerer Ordner ohne git-Worktree-Eintrag (kein Prozess, keine offene Sitzung)"
+    if trocken:
+        return Ergebnis(ordner, "gelöscht", grund, nr, trocken=True), None
+    _kein_prozess(echt, probe=True)
+    if not _ist_leerer_ordner(echt):
+        raise _Bleibt("Ordner hat sich während der Prüfung geändert")
+    return Ergebnis(ordner, "gelöscht", grund, nr, trocken=False), (echt, False, True)
+
+
 def _ohne_git_regeln(
     ordner: Path, echt: Path, trocken: bool, jetzt: float | None, stand: _Stand
-) -> tuple[Ergebnis, tuple[Path, bool] | None]:
-    """#163/#241: räumt einen verwaisten Ordner ohne eigenes Git nach allen Schutz-Regeln."""
+) -> tuple[Ergebnis, tuple[Path, bool, bool] | None]:
+    """#163/#241/#981: räumt einen verwaisten Ordner ohne eigenes Git nach allen Schutz-Regeln."""
     nr = _nummer(ordner.name, _name_muster())
     jetzt_ts = jetzt if jetzt is not None else time.time()
     # Lokale Prüfungen immer zuerst (fail-closed bei Lesefehler; Prozesse, Alter, Geheimnisse,
     # fremde DBs und eingebettete Repos halten den Ordner vor jeder Netzabfrage).
     _kein_prozess(echt)
+    if _ist_leerer_ordner(echt):
+        return _leerer_ordner_regeln(ordner, echt, trocken, stand, nr)
     _ohne_git_baum_pruefen(echt, jetzt_ts)
     if nr is None:
         treffer = _inhalt_auf_origin(echt)
@@ -2350,7 +2409,7 @@ def _ohne_git_regeln(
                 raise _Bleibt("Ordner hat sich während der Prüfung geändert")
         elif _inhalt_auf_origin(echt) is None:
             raise _Bleibt("Ordner hat sich während der Prüfung geändert")
-        return Ergebnis(ordner, "gelöscht", grund, None, trocken=False), (echt, False)
+        return Ergebnis(ordner, "gelöscht", grund, None, trocken=False), (echt, False, False)
     stand.ticket = nr
     _keine_spec_sitzung(nr)
     _kein_offenes_ticket_ohne_git(nr)
@@ -2359,12 +2418,11 @@ def _ohne_git_regeln(
         return Ergebnis(ordner, "gelöscht", grund, nr, trocken=True), None
     _kein_prozess(echt, probe=True)
     _ohne_git_baum_pruefen(echt, jetzt_ts)
-    return Ergebnis(ordner, "gelöscht", grund, nr, trocken=False), (echt, False)
+    return Ergebnis(ordner, "gelöscht", grund, nr, trocken=False), (echt, False, False)
 
 
-def _keine_spec_sitzung(ticket: int) -> None:
-    """#1536: lebt die tmux-Sitzung ``spec-<N>``, arbeitet die Spec noch ⇒ ``_Bleibt``.
-    Ohne tmux (PC) oder ohne tmux-Server gibt es keine Sitzung."""
+def _tmux_sitzungen() -> list[str]:
+    """Namen laufender tmux-Sitzungen; ohne tmux oder ohne Server ``[]`` (fail-closed bei Fehler)."""
     try:
         lauf = subprocess.run(
             ["tmux", "list-sessions", "-F", "#{session_name}"],
@@ -2377,14 +2435,20 @@ def _keine_spec_sitzung(ticket: int) -> None:
             **prozessbaum.fensterlos(),
         )
     except FileNotFoundError:
-        return
+        return []
     except (OSError, subprocess.TimeoutExpired) as fehler:
         raise _Bleibt(f"tmux nicht abfragbar: {_kurz(fehler)}", fehler=True) from None
     if lauf.returncode != 0:
         if "no server running" in lauf.stderr or "error connecting" in lauf.stderr:
-            return
+            return []
         raise _Bleibt(f"tmux nicht abfragbar: {lauf.stderr.strip()[:200]}", fehler=True)
-    for name in lauf.stdout.split():
+    return lauf.stdout.split()
+
+
+def _keine_spec_sitzung(ticket: int) -> None:
+    """#1536: lebt die tmux-Sitzung ``spec-<N>``, arbeitet die Spec noch ⇒ ``_Bleibt``.
+    Ohne tmux (PC) oder ohne tmux-Server gibt es keine Sitzung."""
+    for name in _tmux_sitzungen():
         if tmux_aufruf.spec_aus_sitzung(name) == str(ticket):
             raise _Bleibt(f"tmux-Sitzung {name} läuft")
 
@@ -3078,7 +3142,7 @@ def _zeitpunkt(text: object) -> float | None:
     if not isinstance(text, str) or not text:
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(text).timestamp()
     except ValueError:
         return None
 
@@ -3856,7 +3920,13 @@ def _als_worktree_eingetragen(hauptrepo: Path, worktree: Path) -> bool:
 # --- Löschen + Log --------------------------------------------------------------
 
 
-def _loeschen(ordner: Path, ist_worktree: bool) -> None:
+def _loeschen(ordner: Path, ist_worktree: bool, nur_leer: bool = False) -> None:
+    if nur_leer:
+        try:
+            os.rmdir(ordner)
+        except PermissionError as fehler:
+            hausmeister_windows.schreibschutz_weg(os.rmdir, str(ordner), fehler)
+        return
     if ist_worktree:
         hauptrepo = _hauptrepo(ordner)
         zweig = _git_oder_none(ordner, "symbolic-ref", "--short", "-q", "HEAD")
