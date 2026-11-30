@@ -359,6 +359,12 @@ def in_katalog(pfad: Path, vorfaelle: list[Vorfall]) -> KatalogErgebnis:
     erg = KatalogErgebnis()
     if not vorfaelle:
         return erg
+    if config.pfad_in_server_repo(pfad):
+        log.warning("Fehlerkatalog %s liegt im Server-Hauptbaum (server_repo) — nicht verändert (#972).", pfad)
+        erg.probleme.append(
+            "Server-Hauptbaum (server_repo) ist schreibgeschützt — Katalog nur im Spec-Klon/Worktree pflegen"
+        )
+        return erg
     if not pfad.is_file():
         erg.ohne_katalog = True
         log.info("Kein Fehlerkatalog unter %s — nichts eingetragen.", pfad)

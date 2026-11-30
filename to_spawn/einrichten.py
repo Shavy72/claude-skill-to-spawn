@@ -645,6 +645,12 @@ def einrichten(repo: Path, *, pruefen: bool = False, ausgabe: TextIO = sys.stdou
             return EXIT_ABWEICHUNG
         ausgabe.write("alles da und aktuell\n")
         return 0
+    if config.ist_server_repo(ort.wurzel):
+        stand_ordner = arbeitsstand.server_repo_nachziehen(ort.wurzel)
+        ausgabe.write(f"  arbeitsstand: {stand_ordner.zustand} — {stand_ordner.text}\n")
+        if not stand_ordner.ok:
+            luecken.append("arbeitsstand")
+            code = 1
     stand = {"skill_stand": skill_stand.stand(), "bausteine": neu}
     if stand != roh:
         try:

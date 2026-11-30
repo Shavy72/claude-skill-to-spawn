@@ -57,7 +57,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from to_spawn import gh, prozessbaum, sperre, starter
+from to_spawn import config, gh, prozessbaum, sperre, starter
 
 log = logging.getLogger("to_spawn.arbeitsstand")
 
@@ -245,3 +245,186 @@ def _merge_abbruch(repo: Path, ziel: str, vorn: str, nachzieh_befehl: str, meldu
         f"{vorn} — nicht vorspulbar ({_kurz(meldung)}). Tun: Ursache beheben, dann "
         f"{nachzieh_befehl}, dann erneut starten."
     )
+
+
+def ist_bau_artefakt_pfad(rel_pfad: str) -> bool:
+    """Ist ``rel_pfad`` ein reines Bau-Protokoll-/Handoff-/Wächter-Stand-Artefakt? (#972)
+
+    Nur wenn ALLE geänderten Dateien der eigenen Commits im ``server_repo`` hierunter
+    fallen, darf :func:`server_repo_nachziehen` (nach Sicherungs-Bundle + Ast) auf
+    ``origin/<Hauptzweig>`` zurücksetzen. Jeder echte Code oder sonstige Pfad → ``False``.
+    """
+    norm = rel_pfad.replace("\\", "/").lstrip("/")
+    if not norm:
+        return False
+    if norm.startswith("docs/agents/bau_log/"):
+        return True
+    name = norm.rsplit("/", 1)[-1]
+    if name.startswith("HANDOFF_") and (norm == name or norm.startswith("docs/")):
+        return True
+    if norm.startswith("docs/handoffs/START_"):
+        return True
+    return norm.startswith(("docs/agents/", "docs/")) and (
+        name.lower().startswith(("waechter", "aufseher", "stand_"))
+        or name in ("FEHLERKATALOG_spawn.md", "FEHLERKATALOG_spawn.md.lock")
+    )
+
+
+def _eindeutiger_sicherungs_name(repo: Path, sicherung_dir: Path) -> tuple[Path, str]:
+    """Erzeugt kollisionsfreie Namen für Sicherungs-Bundle und Sicherungs-Ast (#972)."""
+    basis_zeit = time.strftime("%Y%m%d-%H%M%S")
+    for zaehler in range(100):
+        stempel = basis_zeit if zaehler == 0 else f"{basis_zeit}-{zaehler}"
+        bundle = sicherung_dir / f"{repo.name}-vor-reset-{stempel}.bundle"
+        ast = f"sicherung/vor-reset-{stempel}"
+        code, _ = _git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{ast}")
+        if not bundle.exists() and code != 0:
+            return bundle, ast
+    raise OSError(f"Kein freier Sicherungs-Name unter {sicherung_dir} für {repo.name}")
+
+
+def _server_repo_nachziehen_gesperrt(repo: Path, sicherung_ordner: Path | None) -> Stand:
+    alter = _fetch_alter(repo)
+    code, aus = _git(repo, "fetch", "--quiet", "origin", timeout=FETCH_TIMEOUT_S)
+    if code != 0:
+        return Stand(
+            HINWEIS,
+            f"Stand nicht prüfbar: git fetch origin scheiterte in {repo} ({_kurz(aus)}, {alter}) — Netz/Zugang prüfen.",
+        )
+    haupt = gh.hauptzweig(repo)
+    ziel = f"origin/{haupt}"
+    code_h, aus_h = _git(repo, "rev-list", "--count", f"HEAD..{ziel}")
+    code_v, aus_v = _git(repo, "rev-list", "--count", f"{ziel}..HEAD")
+    if code_h != 0 or not aus_h.isdigit() or code_v != 0 or not aus_v.isdigit():
+        return Stand(
+            HINWEIS,
+            f"Stand nicht prüfbar: {ziel} fehlt in {repo} ({_kurz(aus_h or aus_v)}).",
+        )
+    hinter = int(aus_h)
+    voraus = int(aus_v)
+    if hinter == 0 and voraus == 0:
+        return Stand(AKTUELL, f"Arbeitsordner auf Stand von {ziel}", 0)
+    vorn = f"Arbeitsordner {repo} liegt {hinter} Commits hinter {ziel}"
+    nachzieh_befehl = f'git -C "{repo}" pull --ff-only origin {haupt}'
+    code, zweig = _git(repo, "symbolic-ref", "-q", "--short", "HEAD")
+    if code != 0 or zweig != haupt:
+        auf = zweig if code == 0 else "keinem Zweig (losgelöster HEAD)"
+        return Stand(
+            HINWEIS,
+            f"{vorn} und steht auf {auf} statt {haupt} — nicht nachgezogen.",
+            hinter,
+        )
+    if voraus == 0:
+        code, aus = _git(repo, "merge", "--ff-only", "--no-autostash", "--quiet", ziel)
+        if code != 0:
+            return Stand(ABBRUCH, _merge_abbruch(repo, ziel, vorn, nachzieh_befehl, aus), hinter)
+        log.info("%s — %d Commits nachgezogen.", vorn, hinter)
+        return Stand(NACHGEZOGEN, f"Arbeitsordner {hinter} Commits auf {ziel} nachgezogen", hinter)
+
+    code_st, aus_st = _git(repo, "status", "--porcelain", "--untracked-files=no")
+    if code_st != 0 or aus_st:
+        return Stand(
+            ABBRUCH,
+            f"{vorn}, eigene Commits voraus: {voraus} — lokale uncommittete Änderungen an "
+            "getrackten Dateien im Arbeitsbaum, nicht automatisch zurückgesetzt. "
+            "Tun: Änderungen sichern/bereinigen, dann Historie von Hand klären.",
+            hinter,
+        )
+
+    code_log, aus_log = _git(repo, "log", "--format=", "--name-only", f"{ziel}..HEAD")
+    if code_log != 0:
+        return Stand(
+            ABBRUCH,
+            f"{vorn}, eigene Commits voraus: {voraus} — geänderte Dateien nicht prüfbar ({_kurz(aus_log)}).",
+            hinter,
+        )
+    dateien = sorted({z.strip() for z in aus_log.splitlines() if z.strip()})
+    if not dateien:
+        return Stand(
+            ABBRUCH,
+            f"{vorn}, eigene Commits voraus: {voraus} (ohne Dateiliste) — nicht automatisch zurückgesetzt. "
+            "Tun: Historie von Hand klären.",
+            hinter,
+        )
+    nicht_artefakte = [p for p in dateien if not ist_bau_artefakt_pfad(p)]
+    if nicht_artefakte:
+        liste = ", ".join(nicht_artefakte[:5]) + (
+            f" (+{len(nicht_artefakte) - 5} weitere)" if len(nicht_artefakte) > 5 else ""
+        )
+        return Stand(
+            ABBRUCH,
+            f"{vorn}, eigene Commits voraus: {voraus} enthalten echten Code/Nicht-Artefakte ({liste}) "
+            "— nicht automatisch zurückgesetzt. Tun: Historie von Hand klären.",
+            hinter,
+        )
+
+    sicherung_dir = sicherung_ordner if sicherung_ordner is not None else (config.heim_ordner() / "sicherung")
+    try:
+        sicherung_dir.mkdir(parents=True, exist_ok=True)
+        bundle_pfad, ast_name = _eindeutiger_sicherungs_name(repo, sicherung_dir)
+    except OSError as fehler:
+        return Stand(ABBRUCH, f"{vorn} — Sicherungs-Ordner nicht nutzbar ({fehler}).", hinter)
+
+    code_b, aus_b = _git(repo, "bundle", "create", str(bundle_pfad), "HEAD")
+    if code_b != 0 or not bundle_pfad.is_file() or bundle_pfad.stat().st_size == 0:
+        return Stand(
+            ABBRUCH,
+            f"{vorn} — Sicherungs-Bundle gescheitert ({_kurz(aus_b)}), nichts zurückgesetzt.",
+            hinter,
+        )
+    code_a, aus_a = _git(repo, "branch", ast_name, "HEAD")
+    if code_a != 0:
+        return Stand(
+            ABBRUCH,
+            f"{vorn} — Sicherungs-Ast {ast_name} gescheitert ({_kurz(aus_a)}), nichts zurückgesetzt.",
+            hinter,
+        )
+    code_r, aus_r = _git(repo, "reset", "--hard", ziel)
+    if code_r != 0:
+        return Stand(
+            ABBRUCH,
+            f"{vorn} — git reset --hard {ziel} gescheitert ({_kurz(aus_r)}); "
+            f"Sicherung liegt unter {bundle_pfad} und Ast {ast_name}.",
+            hinter,
+        )
+    log.info(
+        "server_repo %s auf %s nachgezogen (%d hinter, %d Artefakt-Commits gesichert: %s, %s).",
+        repo,
+        ziel,
+        hinter,
+        voraus,
+        bundle_pfad,
+        ast_name,
+    )
+    return Stand(
+        NACHGEZOGEN,
+        f"server_repo auf {ziel} nachgezogen ({hinter} hinter, {voraus} eigene Artefakt-Commits "
+        f"gesichert: Bundle {bundle_pfad}, Ast {ast_name})",
+        hinter,
+    )
+
+
+def server_repo_nachziehen(repo: Path, *, sicherung_ordner: Path | None = None) -> Stand:
+    """Zieht ein ``server_repo`` auf ``origin/<Hauptzweig>`` nach (#972).
+
+    Enthalten lokale Commits voraus ausschließlich Bau-Artefakte (:func:`ist_bau_artefakt_pfad`)
+    und gibt es keine uncommitteten Änderungen an getrackten Dateien, legt die Funktion zuerst
+    ein Sicherungs-Bundle unter ``~/sicherung/`` und einen Sicherungs-Ast ``sicherung/vor-reset-*``
+    an und setzt erst danach auf ``origin/<Hauptzweig>`` zurück. Echter Code → Abbruch mit Hinweis.
+    """
+    if os.environ.get(TEST_OK_ENV) == "1" and starter.unter_test():
+        return Stand(AKTUELL, "Stand-Check im Test übersprungen", 0)
+    datei = _sperr_datei(repo)
+    if datei is None:
+        return Stand(ABBRUCH, f"Stand nicht prüfbar: {repo} ist kein git-Arbeitsordner.")
+    try:
+        with sperre.halte(datei, warten=SPERRE_WARTEN_S) as gehalten:
+            if not gehalten:
+                return Stand(
+                    ABBRUCH,
+                    f"Stand nicht prüfbar: ein anderer Start zieht {repo} seit über "
+                    f"{SPERRE_WARTEN_S:.0f} s nach — prüfen, ob git hängt, dann erneut starten.",
+                )
+            return _server_repo_nachziehen_gesperrt(repo, sicherung_ordner)
+    except OSError as fehler:
+        return Stand(ABBRUCH, f"Stand nicht prüfbar: Sperre {datei} nicht nutzbar ({fehler}).")

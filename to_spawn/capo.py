@@ -53,7 +53,7 @@ import time
 import urllib.parse
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +69,7 @@ from . import (
     konsole,
     melder,
     mensch_noetig,
+    prozessbaum,
     schliess_pruefer,
     sitzung_env,
     staging_schalter,
@@ -78,7 +79,6 @@ from . import (
 )
 from . import sperre as _sperre
 from .pruefplan import Moment
-from . import prozessbaum
 
 log = logging.getLogger("to_spawn.capo")
 
@@ -652,10 +652,10 @@ def _zeit(text: Any) -> datetime | None:
     if not text:
         return None
     try:
-        wert = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+        wert = datetime.fromisoformat(str(text))
     except ValueError:
         return None
-    return wert if wert.tzinfo else wert.replace(tzinfo=timezone.utc)
+    return wert if wert.tzinfo else wert.replace(tzinfo=UTC)
 
 
 def worktree_ordner(ticket: int, basis: str, repo: Path | None = None) -> Path:
@@ -709,10 +709,10 @@ def regel_verwaist(
     datiert = [(t, z) for z in log_zeilen if (t := _zeit(z.get("zeit") or z.get("ts")))]
     if datiert and max(datiert, key=lambda paar: paar[0])[1].get("typ") == "blockiert":
         return None  # Session hat „blockiert“ gemeldet — wartet, ist nicht tot
-    spuren: list[datetime] = [datetime.fromtimestamp(c.zeit, timezone.utc) for c in eigene]
+    spuren: list[datetime] = [datetime.fromtimestamp(c.zeit, UTC) for c in eigene]
     spuren += [t for t in (_zeit(z.get("zeit") or z.get("ts")) for z in log_zeilen) if t]
     if wt_zeit is not None:
-        spuren.append(datetime.fromtimestamp(wt_zeit, timezone.utc))
+        spuren.append(datetime.fromtimestamp(wt_zeit, UTC))
     if not spuren:
         seit = _zeit(issue.get("updated_at"))
         spuren = [seit] if seit else []
@@ -987,8 +987,10 @@ def morgen_bericht(
     zeilen = [
         f"# Morgen-Bericht Spec #{spec}",
         "",
-        f"Stand {datetime.now().astimezone():%d.%m.%Y %H:%M} · Quelle: Unter-Tickets (GitHub) und "
-        f"Bau-Logs auf {ref or '-'} (to-spawn capo). Alle Entscheidungen: {ent_rel}",
+        (
+            f"Stand {datetime.now().astimezone():%d.%m.%Y %H:%M} · Quelle: Unter-Tickets (GitHub) und "
+            f"Bau-Logs auf {ref or '-'} (to-spawn capo). Alle Entscheidungen: {ent_rel}"
+        ),
         *_abschnitt("Fertig", fertig, "Noch kein Ticket zu."),
         *_abschnitt("Entscheidungen zum Kippen", kippen, "Keine Entscheidungen im Bau-Log."),
         *_abschnitt("Umwege", umwege, "Keine Umwege im Bau-Log."),
@@ -1152,7 +1154,7 @@ def laeuft_noch(ticket: int, fenster: list[str] | None, wt_zeit: float | None, j
         return f"tmux-Fenster »bau {ticket}«" if f"bau {ticket}" in fenster else ""
     if wt_zeit is None:
         return ""
-    ruhe = jetzt - datetime.fromtimestamp(wt_zeit, timezone.utc)
+    ruhe = jetzt - datetime.fromtimestamp(wt_zeit, UTC)
     if ruhe <= timedelta(minutes=LAEUFT_MIN):
         return f"frische Worktree-Spur ({ruhe.total_seconds() / 60:.0f} min alt)"
     return ""
@@ -1620,7 +1622,7 @@ def mensch_antwort(kommentare: list[dict[str, Any]], seit: datetime) -> str:
     """
     for eintrag in sorted(
         kommentare,
-        key=lambda e: _kommentar_teile(e)[2] or datetime.min.replace(tzinfo=timezone.utc),
+        key=lambda e: _kommentar_teile(e)[2] or datetime.min.replace(tzinfo=UTC),
     ):
         autor, text, zeit = _kommentar_teile(eintrag)
         if zeit is None or zeit <= seit:
@@ -1724,13 +1726,17 @@ def _checkpoint(
         # Ohne Marke heißt nur: nicht von einer Session mit neuem Prompt — kann der Mensch
         # sein oder eine Session mit altem Prompt („Probesitz beendet:“). Sichere Richtung.
         return [
-            f"#{n} Checkpoint: Kommentar ohne Session-Marke von {antwort} — als Antwort gewertet "
-            f"({antwort} hat geantwortet oder Session mit altem Prompt), Vorschlag nicht übernommen"
+            (
+                f"#{n} Checkpoint: Kommentar ohne Session-Marke von {antwort} — als Antwort gewertet "
+                f"({antwort} hat geantwortet oder Session mit altem Prompt), Vorschlag nicht übernommen"
+            )
         ]
     if vorschlag is None:
         zeilen_aus: list[str] = [
-            f"#{n} Checkpoint {wartet:.0f} min offen, aber kein Vorschlag der Session "
-            f"— keine Annahme (nie raten), gemeldet"
+            (
+                f"#{n} Checkpoint {wartet:.0f} min offen, aber kein Vorschlag der Session "
+                f"— keine Annahme (nie raten), gemeldet"
+            )
         ]
         zeilen_aus += _melde(
             repo,
@@ -2025,6 +2031,12 @@ def katalog_pflegen(repo: Path, konfig: dict[str, Any], vorfaelle: list[vorfall.
     """
     if not vorfaelle:
         return []
+    if config.ist_server_repo(repo, konfig):
+        log.info(
+            "Katalog-Pflege in %s übersprungen: server_repo ist reiner Lese-/Startbaum (#972).",
+            repo,
+        )
+        return ["Katalog: server_repo ist reiner Lese-/Startbaum — nur im Spec-Klon/Worktree pflegen"]
     pfad = vorfall.katalog_pfad(repo, konfig)
     lock_pfad = pfad.with_name(pfad.name + ".lock")
     ordner_vorher = pfad.parent.exists()
@@ -2394,7 +2406,7 @@ def _tick(
     katalog: bool,
     jetzt: datetime | None,
 ) -> TickErgebnis:
-    jetzt = jetzt or datetime.now(timezone.utc)
+    jetzt = jetzt or datetime.now(UTC)
     erg = TickErgebnis()
     kopfzeilen: list[str] = []
     regeln_aus = _git(repo, "fetch", "-q", "origin")[0] != 0
@@ -3105,7 +3117,7 @@ def abnahme_passt_kommentar(kommentare: list[dict[str, Any]]) -> dict[str, Any] 
     """
     sortiert = sorted(
         kommentare,
-        key=lambda e: (_kommentar_teile(e)[2] or datetime.min.replace(tzinfo=timezone.utc), int(e.get("id") or 0)),
+        key=lambda e: (_kommentar_teile(e)[2] or datetime.min.replace(tzinfo=UTC), int(e.get("id") or 0)),
     )
     mensch_kommentare = [
         eintrag
