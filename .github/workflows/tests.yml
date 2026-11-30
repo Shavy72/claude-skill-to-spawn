@@ -1,5 +1,7 @@
 # Volle Skill-Suite bei GitHub Actions (#537, #927): Linux blockiert, Windows nur Anzeige (#68).
-# Takt-PRs (ticket/*-welle*) laufen gebündelt über den Merge-Zug (zug/*), nicht einzeln.
+# Takt-PRs (ticket/*-welle*) laufen voll gebündelt über den Merge-Zug (zug/*), nicht einzeln.
+# Jeder PR bekommt zusätzlich pr-pytest-linux (#988): gezielter Linux-Lauf per Import-Graph,
+# damit rote PRs vor dem Zug auffallen. Check-Name stabil halten — der Takt filtert darauf.
 name: Tests
 
 on:
@@ -83,3 +85,50 @@ jobs:
           name: junit-${{ matrix.os }}
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: warn
+
+  pr-pytest-linux:
+    name: pr-pytest-linux
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+
+      - name: tmux installieren
+        run: sudo apt-get update -q && sudo apt-get install -y -q tmux
+
+      - name: Test-Abhängigkeiten
+        run: python -m pip install -r tests/requirements.txt ruff
+
+      - name: git-Identität für Tests
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+
+      - name: pytest (gezielt per Import-Graph, sonst voll)
+        env:
+          TO_SPAWN_HAUPT_REPO_PFLICHT: "1"
+          TO_SPAWN_HAUPT_REPO_TEST: ${{ github.workspace }}/tests/hilfen/haupt_repo_attrappe
+          BASIS_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set +e
+          PYTHONPATH=. python .github/workflows/pr_testauswahl.py "$BASIS_SHA" > "$RUNNER_TEMP/ziele.txt" 2> "$RUNNER_TEMP/grund.txt" || { cat "$RUNNER_TEMP/grund.txt"; exit 1; }
+          echo "### pr-pytest-linux: $(cat "$RUNNER_TEMP/grund.txt")" >> "$GITHUB_STEP_SUMMARY"
+          mapfile -t ziele < "$RUNNER_TEMP/ziele.txt"
+          if [ ${#ziele[@]} -eq 0 ]; then echo "keine betroffenen Tests"; exit 0; fi
+          python -m pytest tests --collect-only -q -p no:cacheprovider > "$RUNNER_TEMP/gesammelt.txt"
+          python .github/workflows/auslassungen.py .github/workflows/auslassungen.txt "$RUNNER_TEMP/gesammelt.txt" > "$RUNNER_TEMP/deselect.txt" || exit 1
+          mapfile -t args < "$RUNNER_TEMP/deselect.txt"
+          python -m pytest "${ziele[@]}" -q -n auto -p no:cacheprovider --junitxml="$RUNNER_TEMP/junit.xml" "${args[@]}"
