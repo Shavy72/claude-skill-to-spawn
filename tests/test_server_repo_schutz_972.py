@@ -1,9 +1,9 @@
 """#972 — Server-Hauptbaum (``server_repo``) als reiner Lese-/Startbaum.
 
 Belegt alle vier Punkte aus Issue #972 (Linux-Teil / Bau-Server):
-1. ``vorfall.in_katalog``, ``capo.katalog_pflegen``, ``vorfall.schreibe``, ``bau_log.schreibe``
-   und ``einrichten`` ändern im ``server_repo`` keine getrackten Dateien; im Spec-Klon
-   funktioniert die Katalog-Pflege weiter.
+1. ``vorfall.in_katalog``, ``capo.katalog_pflegen``, ``vorfall.schreibe``, ``bau_log.schreibe``,
+   ``capo.entscheidung_anhaengen``, ``capo.uebersicht`` und ``einrichten`` ändern im ``server_repo``
+   keine getrackten Dateien; im Spec-Klon funktionieren Katalog-Pflege und Entscheidungs-Liste weiter.
 2. ``einrichten`` zieht ``server_repo`` selbst auf ``origin/<Hauptzweig>`` nach, wenn eigene
    Commits ausschließlich Bau-Artefakte (``docs/agents/bau_log/``, ``HANDOFF_*``,
    Wächter-Stände) enthalten — vorher Sicherungs-Bundle + Ast. Echter Code oder ungesicherte
@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,10 @@ def _server_repo_welt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[s
     (quelle / "README.md").write_text("start\n", encoding="utf-8")
     (quelle / "docs" / "agents").mkdir(parents=True)
     (quelle / "docs" / "agents" / vorfall.KATALOG_NAME).write_text(_KATALOG_VORLAGE, encoding="utf-8")
+    (quelle / "docs" / "agents" / "entscheidungen_42.md").write_text(
+        "# Entscheidungen Spec #42\n\nalt\n",
+        encoding="utf-8",
+    )
     (quelle / ".to-spawn").mkdir()
     (quelle / ".to-spawn" / "config.json").write_text(
         json.dumps(
@@ -165,6 +170,34 @@ def test_server_repo_befehle_aendern_keine_getrackte_datei(tmp_path: Path, monke
     assert einrichten.einrichten(srv, ausgabe=io.StringIO()) == 0
     einrichten.einrichten(srv, pruefen=True, ausgabe=io.StringIO())
     assert _getrackte_aenderungen(srv) == ""
+
+    # 5. capo.entscheidung_anhaengen + capo.uebersicht im server_repo -> .to-spawn/, nicht docs/agents/
+    entscheidungen_getrackt = srv / "docs" / "agents" / "entscheidungen_42.md"
+    entscheidungen_vorher = entscheidungen_getrackt.read_text(encoding="utf-8")
+    erwartet_srv = srv / config.KONFIG_PFAD.parent / "entscheidungen_42.md"
+    wann = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+    pfad_anhang = capo.entscheidung_anhaengen(srv, 42, 972, "Schreiben?", "nur in .to-spawn", "Schutz", wann)
+    assert pfad_anhang == erwartet_srv
+    assert pfad_anhang.is_file()
+    assert entscheidungen_getrackt.read_text(encoding="utf-8") == entscheidungen_vorher
+    assert _getrackte_aenderungen(srv) == ""
+    assert _git(srv, "status", "--porcelain") == ""
+
+    pfad_uebersicht = capo.uebersicht(srv, 42, [972])
+    assert pfad_uebersicht == erwartet_srv
+    assert pfad_uebersicht.is_file()
+    assert entscheidungen_getrackt.read_text(encoding="utf-8") == entscheidungen_vorher
+    assert _getrackte_aenderungen(srv) == ""
+    assert _git(srv, "status", "--porcelain") == ""
+
+    # Im Spec-Klon bleibt docs/agents/entscheidungen_<S>.md das Schreibziel
+    spec = welt["spec"]
+    erwartet_spec = spec.resolve() / "docs" / "agents" / "entscheidungen_42.md"
+    assert capo.entscheidung_anhaengen(spec, 42, 972, "Im Spec?", "ja", "Klon", wann) == erwartet_spec
+    assert "Im Spec? → ja" in erwartet_spec.read_text(encoding="utf-8")
+    assert capo.uebersicht(spec, 42, [972]) == erwartet_spec
+    assert "# Entscheidungen Spec #42" in erwartet_spec.read_text(encoding="utf-8")
 
 
 def test_spec_klon_darf_katalog_weiter_pflegen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
