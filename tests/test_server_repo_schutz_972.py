@@ -208,8 +208,19 @@ def test_spec_klon_darf_katalog_weiter_pflegen(tmp_path: Path, monkeypatch: pyte
     ],
 )
 def test_ist_bau_artefakt_pfad_streng(pfad: str, erlaubt: bool) -> None:
-    """Nur Bau-Logs, Handoffs und Wächter-Stände gelten als automatisch rücksetzbare Artefakte."""
+    """Nur Bau-Logs, Handoffs und Aufseher-Stände gelten als automatisch rücksetzbare Artefakte."""
     assert arbeitsstand.ist_bau_artefakt_pfad(pfad) is erlaubt
+
+
+def test_ist_bau_artefakt_pfad_liest_konfig_pfade() -> None:
+    """Konfigurierte ``pfade.bau_log``/``pfade.agenten`` gelten statt fester Ordnernamen (#972)."""
+    konfig = {"pfade": {"bau_log": "protokoll/bau", "agenten": "meta/agenten"}}
+    assert arbeitsstand.ist_bau_artefakt_pfad("protokoll/bau/972.jsonl", konfig=konfig) is True
+    assert arbeitsstand.ist_bau_artefakt_pfad("meta/agenten/aufseher_stand_42.md", konfig=konfig) is True
+    assert arbeitsstand.ist_bau_artefakt_pfad("src/app.py", konfig=konfig) is False
+    # Absolute oder hochkletternde Konfig-Pfade dürfen niemals alles freigeben
+    assert arbeitsstand.ist_bau_artefakt_pfad("src/app.py", konfig={"pfade": {"bau_log": "/var/log"}}) is False
+    assert arbeitsstand.ist_bau_artefakt_pfad("src/app.py", konfig={"pfade": {"bau_log": "../raus"}}) is False
 
 
 def test_einrichten_zieht_server_repo_mit_reinen_artefakt_commits_nach(

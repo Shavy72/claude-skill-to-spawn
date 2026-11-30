@@ -54,8 +54,10 @@ import logging
 import os
 import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from to_spawn import config, gh, prozessbaum, sperre, starter
 
@@ -247,8 +249,22 @@ def _merge_abbruch(repo: Path, ziel: str, vorn: str, nachzieh_befehl: str, meldu
     )
 
 
-def ist_bau_artefakt_pfad(rel_pfad: str) -> bool:
-    """Ist ``rel_pfad`` ein reines Bau-Protokoll-/Handoff-/Wächter-Stand-Artefakt? (#972)
+def _rel_ordner_praefix(konfig: Mapping[str, Any] | None, name: str) -> str:
+    """Relativer Ordner-Präfix (mit ``/``-Ende) aus ``pfade.<name>`` bzw. Vorgabe (#972)."""
+    vorgabe = str(config.DEFAULTS["pfade"][name])
+    gruppe = konfig.get("pfade") if isinstance(konfig, Mapping) else None
+    wert = gruppe.get(name) if isinstance(gruppe, Mapping) else None
+    roh = wert.strip() if isinstance(wert, str) and wert.strip() else vorgabe
+    if roh.startswith(("~", "/")) or (len(roh) >= 2 and roh[1] == ":"):
+        return ""
+    sauber = roh.replace("\\", "/").strip("/")
+    if not sauber or ".." in sauber.split("/"):
+        return ""
+    return f"{sauber}/"
+
+
+def ist_bau_artefakt_pfad(rel_pfad: str, *, konfig: Mapping[str, Any] | None = None) -> bool:
+    """Ist ``rel_pfad`` ein reines Bau-Protokoll-/Handoff-/Aufseher-Stand-Artefakt? (#972)
 
     Nur wenn ALLE geänderten Dateien der eigenen Commits im ``server_repo`` hierunter
     fallen, darf :func:`server_repo_nachziehen` (nach Sicherungs-Bundle + Ast) auf
@@ -257,14 +273,17 @@ def ist_bau_artefakt_pfad(rel_pfad: str) -> bool:
     norm = rel_pfad.replace("\\", "/").lstrip("/")
     if not norm:
         return False
-    if norm.startswith("docs/agents/bau_log/"):
+    bau_log_praefix = _rel_ordner_praefix(konfig, "bau_log")
+    if bau_log_praefix and norm.startswith(bau_log_praefix):
         return True
     name = norm.rsplit("/", 1)[-1]
     if name.startswith("HANDOFF_") and (norm == name or norm.startswith("docs/")):
         return True
     if norm.startswith("docs/handoffs/START_"):
         return True
-    return norm.startswith(("docs/agents/", "docs/")) and (
+    agenten_praefix = _rel_ordner_praefix(konfig, "agenten")
+    erlaubte_ordner = tuple(p for p in (agenten_praefix, "docs/") if p)
+    return norm.startswith(erlaubte_ordner) and (
         name.lower().startswith(("waechter", "aufseher", "stand_"))
         or name in ("FEHLERKATALOG_spawn.md", "FEHLERKATALOG_spawn.md.lock")
     )
@@ -346,7 +365,8 @@ def _server_repo_nachziehen_gesperrt(repo: Path, sicherung_ordner: Path | None) 
             "Tun: Historie von Hand klären.",
             hinter,
         )
-    nicht_artefakte = [p for p in dateien if not ist_bau_artefakt_pfad(p)]
+    konfig = config.lade(repo)
+    nicht_artefakte = [p for p in dateien if not ist_bau_artefakt_pfad(p, konfig=konfig)]
     if nicht_artefakte:
         liste = ", ".join(nicht_artefakte[:5]) + (
             f" (+{len(nicht_artefakte) - 5} weitere)" if len(nicht_artefakte) > 5 else ""
