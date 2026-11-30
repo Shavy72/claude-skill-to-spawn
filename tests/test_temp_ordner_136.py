@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import altbestand_wie_eingerichtet
 from to_spawn import anleitung, befugnis, config, hausmeister, hausmeister_windows, nest, temp_ordner
 from to_spawn.pruef import ausfuehren
 
@@ -159,6 +160,7 @@ def _wurzel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zu: set[int]) -> Pa
     wurzel = tmp_path / "w"  # kurz: Unix-Sockets darunter brauchen < 108 Zeichen
     wurzel.mkdir()
     monkeypatch.setenv("TO_SPAWN_TEMP_ORDNER", str(wurzel))
+    altbestand_wie_eingerichtet()  # Windows: Laptop-Stand nach dem Einrichten (#68, #969)
     monkeypatch.setattr(
         hausmeister,
         "_ticket_daten",
@@ -672,6 +674,14 @@ def test_cli_aufraeumen_alles_exit_0_trotz_kaputter_alt_worktrees(
     zeilen = [json.loads(z) for z in log_pfad.read_text(encoding="utf-8").splitlines()]
     assert any(z["ordner"] == str(temp_rest) and z["art"] == "gelöscht" for z in zeilen)
     assert any(z["ordner"] == str(kaputt) and z["fehler"] is True for z in zeilen)
+
+
+def test_cli_aufraeumen_alles_exit_0_trotz_kaputter_alt_worktrees_unter_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#969: Auch unter Windows (Altbestand-Regel) meldet ``skill-1433`` den Ticket-Fehler statt Altbestand."""
+    monkeypatch.setattr(hausmeister, "_PLATTFORM", "win32")
+    test_cli_aufraeumen_alles_exit_0_trotz_kaputter_alt_worktrees(tmp_path, monkeypatch, capsys)
 
 
 def test_cli_aufraeumen_alles_exit_1_bei_rundgang_fehler(
