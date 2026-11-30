@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import configparser
 import json
 import logging
 import os
+import re
 import sys
 import time
 import tomllib
@@ -217,6 +219,48 @@ def _import_anweisungen(baum: ast.Module) -> list[ast.Import | ast.ImportFrom]:
     return treffer
 
 
+# Schnellweg (#975): Ein voller AST-Parse aller Repo-Dateien kostet auf Windows-Runnern > 5 s,
+# fast nur für Code, der keine Import-Anweisung ist. Darum werden nur die Zeilen geparst, die eine
+# Import-Anweisung beginnen. Jeder Fall, in dem das vom vollen Parse abweichen könnte (Import hinter
+# ``;``/``:``, Zeilenfortsetzung direkt nach ``import``/``from``, Treffer möglicherweise in einem
+# dreifach-gequoteten String, Snippet nicht parsbar), fällt auf den vollen Parse zurück — das
+# Ergebnis ist dasselbe wie mit ``ast.parse`` der ganzen Datei.
+_IMPORT_ZEILE = re.compile(r"^[ \t]*(?:import[ \t]|from[ \t]+[\w.]+[ \t]+import\b)", re.MULTILINE)
+_IMPORT_UNSICHER = re.compile(r"[;:][ \t]*(?:import|from)\b|^[ \t]*(?:import|from)[ \t]*\\", re.MULTILINE)
+_DREIFACH_QUOTE = re.compile(r"\"\"\"|'''")
+
+
+def _import_snippet(quelle: str, start: int) -> str:
+    """Logische Zeile einer Import-Anweisung ab ``start`` (Klammer- und Backslash-Fortsetzung inklusive)."""
+    ende = quelle.find("\n", start)
+    ende = len(quelle) if ende < 0 else ende
+    zeile = quelle[start:ende]
+    if "(" in zeile and ")" not in zeile:
+        zu = quelle.find(")", ende)
+        ende = len(quelle) if zu < 0 else zu + 1
+    else:
+        while quelle[start:ende].rstrip().endswith("\\") and ende < len(quelle):
+            naechstes = quelle.find("\n", ende + 1)
+            ende = len(quelle) if naechstes < 0 else naechstes
+    return quelle[start:ende].lstrip()
+
+
+def _import_baum(quelle: str, pfad: str) -> ast.Module:
+    """AST mit allen Import-Anweisungen der Datei — schnell über Import-Zeilen, sonst voller Parse."""
+    if _IMPORT_UNSICHER.search(quelle):
+        return ast.parse(quelle, filename=pfad)
+    quotes = [treffer.start() for treffer in _DREIFACH_QUOTE.finditer(quelle)]
+    snippets: list[str] = []
+    for treffer in _IMPORT_ZEILE.finditer(quelle):
+        if bisect.bisect_left(quotes, treffer.start()) % 2:
+            return ast.parse(quelle, filename=pfad)
+        snippets.append(_import_snippet(quelle, treffer.start()))
+    try:
+        return ast.parse("\n".join(snippets), filename=pfad)
+    except SyntaxError:
+        return ast.parse(quelle, filename=pfad)
+
+
 def _statische_importe(
     datei: Path,
     pfad: str,
@@ -226,7 +270,7 @@ def _statische_importe(
     """Statische Import-Ziele (Dateipfade) einer Python-Datei per AST; dynamische Strings bleiben unsichtbar."""
     try:
         quelle = datei.read_text(encoding="utf-8", errors="replace")
-        baum = ast.parse(quelle, filename=pfad)
+        baum = _import_baum(quelle, pfad)
     except (OSError, SyntaxError, ValueError) as fehler:
         log.debug("Import-Graph: %s nicht lesbar/parsbar (%s)", pfad, fehler)
         return set()
