@@ -70,12 +70,16 @@ def _repo_mit_workflow(ordner: Path) -> Path:
     return ordner
 
 
-def _meminfo(pfad: Path, *, gesamt_mib: int, frei_mib: int) -> Path:
-    pfad.write_text(
-        f"MemTotal:        {gesamt_mib * 1024} kB\nMemAvailable:    {frei_mib * 1024} kB\n",
-        encoding="utf-8",
+def _hohe_last_messpunkt() -> ort_wahl.Messpunkt:
+    """Aufgezeichneter Messpunkt mit hoher 1-Minuten-Last (plattformneutral für Linux- und Windows-CI, #980)."""
+    return ort_wahl.Messpunkt(
+        frei_mib=24576,
+        gesamt_mib=32768,
+        kerne=4,
+        last_1m=12.5,
+        bau_sessions=0,
+        plattform="linux",
     )
-    return pfad
 
 
 def test_hohe_last_mit_workflow_ohne_github_befehl_faellt_lokal_zurueck(
@@ -108,12 +112,7 @@ def test_pruef_bei_hoher_last_mit_workflow_ohne_github_befehl_kein_gate_fehler(
 ) -> None:
     """``pruef.pruefen`` läuft bei hoher Last + Workflow ohne ``github_befehl`` lokal grün statt ``gate-fehler``."""
     repo = _repo_mit_workflow(tmp_path / "pruef-last")
-    mem = _meminfo(tmp_path / "meminfo", gesamt_mib=32768, frei_mib=24576)
-    loadavg = tmp_path / "loadavg"
-    loadavg.write_text("12.50 10.00 8.00 4/300 99\n", encoding="utf-8")
-    monkeypatch.setenv("TO_SPAWN_SPEICHER_MEMINFO", str(mem))
-    monkeypatch.setenv("TO_SPAWN_SPEICHER_LOADAVG", str(loadavg))
-    monkeypatch.setenv("TO_SPAWN_SPEICHER_KERNE", "4")
+    monkeypatch.setattr(ort_wahl, "messen_system", lambda plattform=None: _hohe_last_messpunkt())
 
     urteil = pruef.pruefen(repo, "base", "HEAD", art="schnell")
 
@@ -214,12 +213,7 @@ def test_pruef_mit_konfiguriertem_github_befehl_fuehrt_diesen_bei_hoher_last_aus
 ) -> None:
     """Gegenprobe End-to-End: bei hoher Last + gesetztem ``github_befehl`` läuft der GitHub-Befehl."""
     repo = _repo_mit_workflow(tmp_path / "pruef-mit-gh")
-    mem = _meminfo(tmp_path / "meminfo", gesamt_mib=32768, frei_mib=24576)
-    loadavg = tmp_path / "loadavg"
-    loadavg.write_text("12.50 10.00 8.00 4/300 99\n", encoding="utf-8")
-    monkeypatch.setenv("TO_SPAWN_SPEICHER_MEMINFO", str(mem))
-    monkeypatch.setenv("TO_SPAWN_SPEICHER_LOADAVG", str(loadavg))
-    monkeypatch.setenv("TO_SPAWN_SPEICHER_KERNE", "4")
+    monkeypatch.setattr(ort_wahl, "messen_system", lambda plattform=None: _hohe_last_messpunkt())
 
     marker = tmp_path / "gh_lief.txt"
     code = f"import pathlib; pathlib.Path({str(marker)!r}).write_text('github-ok', encoding='utf-8')"
