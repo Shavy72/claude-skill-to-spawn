@@ -56,6 +56,15 @@ was zum Weiterbauen nötig ist.
 
 Chronologisch absteigend (neuester Eintrag oben, ältere Einträge als Verlauf darunter; alle Uhrzeiten Europe/Berlin).
 
+- **2026-11-30 abends (Europe/Berlin, main da421b4):** Probe-Lauf 8 gelaufen, Abnahme-Zeilen nachgezogen:
+  - **Erledigt seit 28.11.:** `#907` (Taktgeber Windows-PC ohne Admin, 28.11. belegt) geschlossen; `#98`, `#106`, `#426` und Eltern-Spec `#557` geschlossen; `#755` (M15) geschlossen. Probe-Lauf 8 in der Nacht 29./30.11. (Repos `to-spawn-probe-8-mit` / `-ohne`, mit Rundschau, Kritik, Live-Schritt und automatischem Aufräumen; erstes Prüf-Protokoll 00:02, `#426`/`#557` am 30.11. 02:11 geschlossen) komplett durchgelaufen; die dabei gefundenen Fehler `#965` (Aufseher nicht als Bau-Session zählen, zu 00:46) und `#967` (Einmal-Helfer `-p`, zu 01:23) gefixt. PR 971: Windows-PC-Belege M3, M4, M9, M10, M11.
+  - **Bau-Server:** Skill per `install.sh` nachgezogen, installierter Stand `1f89610` (`STAND.json`, `dirty: nein`). App-Hauptbaum `duoplus-management` auf dem Bau-Server auf `origin/master` nachgezogen.
+  - **Im Takt (baut gerade):** `#972` (Hauptbaum duoplus-management auf dem Bau-Server veraltet und wird weiter beschrieben) und `#973` (`einrichten --pruefen`: Weiterleitungen bei CRLF/LF-Unterschied fälschlich veraltet, PR 974).
+  - **Offen im Pull-Request:** `974` (`#973`, im Takt), `956` (`#312`, geparkt bis zuletzt).
+  - **Offene Issues (4):** `#972`, `#973` (im Takt), `#875` (Smart-Zone-Nachmessung, Frist ab 03.12.2026), `#312` (fälschungssichere Handy-Freigabe).
+  - **Stand Abnahme M1–M15 (`docs/ABNAHME_L1.md`, Abschnitt „Probe-Lauf 8“):** belegt `M10` (Bau-Server-Hälfte 30.11. nachgeholt), `M11`, `M12`, `M14`, `M15`; teilweise `M1` (Lauf 8: 1 Eingriff, 5 `gate-fehler`), `M3`, `M4`, `M6` (2 leere Spec-Ordner bleiben), `M7`, `M9`, `M13`; offen `M2` (Windows-Probe-Lauf), `M5` (absichtliches Beenden), `M8` (DuoPlus-Spec + roter App-Zweig).
+  - **Reihenfolge (Vorgabe des Nutzers, 30.11.2026):** erst alles andere fertig (offene M-Zeilen, `#972`, `#973`), dann `#875`, zuletzt `#312`.
+
 - **2026-11-28 09:20 (Europe/Berlin, main 4d1cd96):** Automatisch baubare Skill-Pakete auf dem Bau-Server (Wellen 14–47, 118 Commits seit `7005f9c`, 202 gemergte Pakete im Merge-Zug) abgeschlossen; Abschluss-Kaltstart-Probe M15 („vor fertig“, `#755`):
   - Wichtige gemergte Bausteine seit `7005f9c` (Auswahl):
     - **Protokoll, Taktgeber & Härtung:** Ereignis-Protokoll `origin/protokoll` (`#903`/`#904`, PRs 947, 948, 952), Taktgeber-Skill-Teile für Bau-Server und Windows-PC ohne Admin-Rechte (`#906`/`#907`, PRs 940, 945, 949, 959), Schließ-Prüfer & Pre-Push-Hook (`#864`/`#865`/`#888`, PRs 917, 938, 943), Aufseher-/Leiter-Härtung & Klon-Nachziehen (`#890`/`#894`/`#895`/`#897`, PRs 937, 939, 941, 942), Windows-2-Tab-Beleg (`#782` geschlossen).
