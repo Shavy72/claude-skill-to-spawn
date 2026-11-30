@@ -453,12 +453,17 @@ def _weiterleitungen(ort: Ort) -> list[tuple[Path, Path]]:
     return paare
 
 
+def _normalisiere_zeilenenden(daten: bytes) -> bytes:
+    """Normalisiert CRLF zu LF für plattformneutralen Weiterleitungsvergleich (#973)."""
+    return daten.replace(b"\r\n", b"\n")
+
+
 def _veraltet(ort: Ort) -> tuple[list[Path], list[Path]]:
     """(ungetrackt veraltet, getrackt veraltet)."""
     frei: list[Path] = []
     getrackt: list[Path] = []
     for vorlage, ziel in _weiterleitungen(ort):
-        if ziel.read_bytes() != vorlage.read_bytes():
+        if _normalisiere_zeilenenden(ziel.read_bytes()) != _normalisiere_zeilenenden(vorlage.read_bytes()):
             (getrackt if _getrackt(ort.wurzel, ziel) else frei).append(ziel)
     return frei, getrackt
 
