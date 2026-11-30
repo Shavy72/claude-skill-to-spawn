@@ -14,7 +14,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import altbestand_wie_eingerichtet
 from test_waechter_213 import (  # noqa: F401  (welt = Fixture)
     SPEC,
     _beleg,
@@ -25,6 +24,8 @@ from test_waechter_213 import (  # noqa: F401  (welt = Fixture)
     _text,
     welt,
 )
+
+from conftest import altbestand_wie_eingerichtet
 
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL))
@@ -49,7 +50,10 @@ REGEL_WOERTER = (
 def hm(welt: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> Path:  # noqa: F811
     """Hausmeister-Wurzel mit einem Ordner, der bleibt; jeder Lauf schreibt eine Log-Zeile."""
     wurzel = welt["tmp"] / "hm_wurzel"
-    (wurzel / "wt-999").mkdir(parents=True)
+    ordner = wurzel / "wt-999"
+    ordner.mkdir(parents=True)
+    # Nicht-leer, damit der Ordner auch mit #981 (leere Ordner werden entfernt) stehen bleibt.
+    (ordner / "bleibt.txt").write_text("inhalt\n", encoding="utf-8")
     log = welt["tmp"] / "hm.jsonl"
     monkeypatch.setenv("TO_SPAWN_HAUSMEISTER_WURZELN", str(wurzel / "*"))
     monkeypatch.setenv("TO_SPAWN_HAUSMEISTER_LOG", str(log))
