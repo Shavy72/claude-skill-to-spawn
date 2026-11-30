@@ -403,6 +403,13 @@ def sitzung_nach_name(name: str, tmux_socket: str | None = None) -> Sitzung | No
     return KEINE_SITZUNG
 
 
+def _ist_einmal_helfer_arg(arg: str | bytes) -> bool:
+    """``-p``, ``--print``, ``-p=…`` oder ``--print=…`` kennzeichnen einen Einmal-Helfer (#967)."""
+    if isinstance(arg, bytes):
+        return arg in (b"-p", b"--print") or arg.startswith((b"-p=", b"--print="))
+    return arg in ("-p", "--print") or arg.startswith(("-p=", "--print="))
+
+
 def _claude_eintraege(ordner: Path) -> list[Path] | None:
     """``/proc``-Einträge aller interaktiven Bau-Sessions (``claude`` und ``agy``, ohne ``-p``)."""
     try:
@@ -421,8 +428,8 @@ def _claude_eintraege(ordner: Path) -> list[Path] | None:
         argv0 = teile[0].decode("utf-8", errors="replace")
         if not werkzeug.ist_session_programm(argv0, windows=False):
             continue
-        if b"-p" in teile[1:] or b"--print" in teile[1:]:
-            continue  # Einmal-Helfer (``claude -p`` / ``agy -p``) — keine eigene Sitzung
+        if any(_ist_einmal_helfer_arg(t) for t in teile[1:]):
+            continue  # Einmal-Helfer (``claude -p`` / ``agy -p`` / ``agy -p=``) — keine eigene Sitzung
         treffer.append(eintrag)
     return treffer
 
@@ -445,8 +452,8 @@ def _windows_sessions_aus(
         if not zeile or not werkzeug.ist_session_zeile(zeile, windows=True):
             continue
         teile = [t.strip('"') for t in zeile.split()]
-        if "-p" in teile[1:] or "--print" in teile[1:]:
-            continue  # Einmal-Helfer (``claude -p`` / ``agy -p``) — keine eigene Sitzung
+        if any(_ist_einmal_helfer_arg(t) for t in teile[1:]):
+            continue  # Einmal-Helfer (``claude -p`` / ``agy -p`` / ``agy -p=``) — keine eigene Sitzung
         treffer[pid] = eltern
     anzahl = 0
     for pid, eltern in treffer.items():
