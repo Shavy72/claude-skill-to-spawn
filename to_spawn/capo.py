@@ -823,8 +823,16 @@ def _zelle(text: str, grenze: int | None = 140) -> str:
 
 
 def entscheidungs_datei(repo: Path, spec: int) -> Path:
-    """``<pfade.agenten>/entscheidungen_<S>.md`` (Vorgabe ``docs/agents``, L1 #46)."""
-    return config.pfad(config.lade(repo), "agenten") / f"entscheidungen_{spec}.md"
+    """``<pfade.agenten>/entscheidungen_<S>.md`` (Vorgabe ``docs/agents``, L1 #46).
+
+    Im ``server_repo`` (reiner Lese-/Startbaum, #972) stattdessen als ungetrackte Laufdatei
+    unter ``.to-spawn/entscheidungen_<S>.md`` (wie :func:`morgen_bericht_datei`), damit keine
+    getrackte Datei unter ``docs/agents/`` verändert wird.
+    """
+    konfig = config.lade(repo)
+    if config.ist_server_repo(repo, konfig):
+        return repo / config.KONFIG_PFAD.parent / f"entscheidungen_{spec}.md"
+    return config.pfad(konfig, "agenten") / f"entscheidungen_{spec}.md"
 
 
 #: Spaltenkopf der Entscheidungs-Tabelle (#364); :func:`_entscheidungs_zeile` passt dazu.
