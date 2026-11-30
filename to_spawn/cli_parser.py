@@ -165,7 +165,46 @@ def baue_parser() -> _Parser:
         action="store_true",
         help="Nur schnelle Vorprüfung (Stufe 0–3, nie Stufe 4 voll) vor Eintritt in die Schlange (#106)",
     )
+    p_pruefen.add_argument(
+        "--push-zeit",
+        default=None,
+        metavar="ISO",
+        help="ISO-8601-Zeitstempel des Pushs für M9-Dauer Push→Urteil (#982)",
+    )
+    p_pruefen.add_argument(
+        "--weg",
+        choices=["staging", "lokal"],
+        default=None,
+        help="Weg des Laufs für M9/M13-Auswertung (staging oder lokal, #982)",
+    )
     _regularien_optionen(p_pruefen)  # nur für die Weiterleitung ``pruefen <S>``
+
+    # Mehr-Tages-Auswertung für M9 (Push→Urteil) und M13 (DuoPlus-Schwellen, #982).
+    p_ausw = unter.add_parser(
+        "pruef-auswertung",
+        help="M9/M13-Kennzahlen über mehrere Tage aus dem Prüf-Protokoll auswerten (#982)",
+    )
+    p_ausw.add_argument("--repo", type=Path, help="Repo-Ordner (Vorgabe: aktueller Ordner)")
+    p_ausw.add_argument(
+        "--protokoll",
+        type=Path,
+        default=None,
+        help="direkter Pfad zu einer protokoll.jsonl (überschreibt --repo)",
+    )
+    p_ausw.add_argument(
+        "--tage",
+        type=helfer_temp._tage_arg,
+        default=None,
+        metavar="N",
+        help="nur die letzten N Kalendertage auswerten (>= 1)",
+    )
+    p_ausw.add_argument(
+        "--weg",
+        choices=["alle", "staging", "lokal"],
+        default="alle",
+        help="auf einen Weg filtern (Vorgabe: alle)",
+    )
+    p_ausw.add_argument("--json", action="store_true", help="maschinenlesbares JSON statt Klartext-Übersicht")
 
     # Spec-Rand (E2-2): ein Issue nachträglich an eine Spec hängen (= „Ticket nachtragen“).
     p_anh = unter.add_parser(

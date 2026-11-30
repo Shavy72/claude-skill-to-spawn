@@ -115,13 +115,33 @@ def _pruefen(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int | Non
     from to_spawn import pruef
 
     repo = config.repo_wurzel(args.repo.expanduser() if args.repo else _repo_aus_umgebung())
+    push_zeit = getattr(args, "push_zeit", None)
+    weg = getattr(args, "weg", None)
     if getattr(args, "vorpruefung", False):
-        urteil_vor = pruef.vorpruefen(repo, args.basis, args.ziel)
+        urteil_vor = pruef.vorpruefen(repo, args.basis, args.ziel, push_zeit=push_zeit, weg=weg)
         print(pruef.protokoll.text(urteil_vor.zeile))
         return urteil_vor.exit
-    urteil = pruef.pruefen(repo, args.basis, args.ziel)
+    urteil = pruef.pruefen(repo, args.basis, args.ziel, push_zeit=push_zeit, weg=weg)
     print(pruef.protokoll.text(urteil.zeile))
     return urteil.exit
+
+
+def _pruef_auswertung(args: argparse.Namespace) -> int:
+    """``pruef-auswertung`` = M9/M13-Kennzahlen über mehrere Tage aus dem Prüf-Protokoll (#982)."""
+    import json
+
+    from to_spawn.pruef import protokoll
+
+    if args.protokoll is not None:
+        quelle = args.protokoll.expanduser()
+    else:
+        quelle = config.repo_wurzel(args.repo.expanduser() if args.repo else _repo_aus_umgebung())
+    bericht = protokoll.auswerten_m9_m13(quelle, tage=args.tage, weg=args.weg)
+    if args.json:
+        print(json.dumps(bericht.als_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(protokoll.formatiere_auswertung(bericht))
+    return 0
 
 
 def _setup(repo: Path, args: argparse.Namespace) -> int:
@@ -644,6 +664,8 @@ def verteilen(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         code = _pruefen(ap, args)
         if code is not None:
             return code
+    if args.befehl == "pruef-auswertung":
+        return _pruef_auswertung(args)
     # Hooks zuerst und ohne Vorarbeit: sie dürfen die Session nie stören (#204).
     if args.befehl == "hook-stop":
         return _hook_stop_mit_umzug()

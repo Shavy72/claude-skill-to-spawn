@@ -18,6 +18,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,8 @@ from to_spawn.pruef import (
 )
 
 vorpruefen = vorpruefung.vorpruefen
+staging_vorpruefen = vorpruefung.staging_vorpruefen
+auswerten_m9_m13 = protokoll.auswerten_m9_m13
 
 _ADAPTER: tuple[leiter.Adapter, ...] = (adapter_py.ADAPTER, adapter_node.ADAPTER)
 log = logging.getLogger("to_spawn.pruef")
@@ -80,7 +83,16 @@ def _schreibe(repo: Path, zeile: dict[str, Any], art: str | None, warnung: str =
 
 
 def _gate_fehler(
-    repo: Path, basis: str, ziel: str, grund: str, start: float, art: str | None = None, warnung: str = ""
+    repo: Path,
+    basis: str,
+    ziel: str,
+    grund: str,
+    start: float,
+    art: str | None = None,
+    warnung: str = "",
+    *,
+    push_zeit: str | datetime | None = None,
+    weg: str | None = None,
 ) -> Urteil:
     zeile = protokoll.zeile(
         basis=basis,
@@ -90,6 +102,8 @@ def _gate_fehler(
         werkzeug=[],
         fehler_kurz=grund,
         gesamt_s=time.monotonic() - start,
+        push_zeit=push_zeit,
+        weg=weg,
     )
     _schreibe(repo, zeile, art, warnung)
     return Urteil(leiter.GATE_FEHLER, zeile)
@@ -104,7 +118,16 @@ def hat_werkzeug(repo: Path) -> bool:
     return any(adapter.erkennt(repo) for adapter in _ADAPTER)
 
 
-def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None, warnung: str = "") -> Urteil:
+def pruefen(
+    repo: Path,
+    basis: str,
+    ziel: str,
+    art: pruefplan.Art | None = None,
+    warnung: str = "",
+    *,
+    push_zeit: str | datetime | None = None,
+    weg: str | None = None,
+) -> Urteil:
     """Prüft den Stand ``ziel`` gegen ``basis`` und protokolliert das Urteil.
 
     ``art`` = Antwort von ``pruefplan.welche`` (``schnell``/``komplett``); ``None`` = Leiter wie
@@ -137,7 +160,17 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
     basis_sha, ziel_sha, kopf = _sha(repo, basis), _sha(repo, ziel), _sha(repo, "HEAD")
     if basis_sha is None or ziel_sha is None:
         fehlt = basis if basis_sha is None else ziel
-        return _gate_fehler(repo, basis, ziel, f"Stand „{fehlt}“ in {repo} nicht gefunden (git)", start, art, warnung)
+        return _gate_fehler(
+            repo,
+            basis,
+            ziel,
+            f"Stand „{fehlt}“ in {repo} nicht gefunden (git)",
+            start,
+            art,
+            warnung,
+            push_zeit=push_zeit,
+            weg=weg,
+        )
     # ponytail: geprüft wird der Arbeitsbaum, darum muss ziel ausgecheckt sein;
     # Upgrade: eigener Worktree je ziel, wenn die Schlange fremde Stände prüft (3b-6).
     if ziel_sha != kopf:
@@ -149,6 +182,8 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
             start,
             art,
             warnung,
+            push_zeit=push_zeit,
+            weg=weg,
         )
     offen = _ungespeichert(repo)
     if offen:
@@ -160,6 +195,8 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
             start,
             art,
             warnung,
+            push_zeit=push_zeit,
+            weg=weg,
         )
     schluessel = cache.schluessel(repo, basis_sha, ziel_sha)
     if schluessel is not None and art is not None:
@@ -183,6 +220,8 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
             fehler_kurz="",
             gesamt_s=time.monotonic() - start,
             cache_treffer=True,
+            push_zeit=push_zeit,
+            weg=weg,
         )
         _schreibe(repo, zeile, art, warnung)
         return Urteil(leiter.GRUEN, zeile)
@@ -215,6 +254,8 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
             gesamt_s=time.monotonic() - start,
             rote_tests=gemerkte_rote,
             schluessel=schluessel,
+            push_zeit=push_zeit,
+            weg=weg,
         )
         _schreibe(repo, zeile, art, warnung)
         return Urteil(leiter.ROT, zeile)
@@ -237,6 +278,8 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
                 werkzeug=[],
                 fehler_kurz=grund,
                 gesamt_s=time.monotonic() - start,
+                push_zeit=push_zeit,
+                weg=weg,
             )
             zeile["ort"] = wahl.ort
             zeile["ort_grund"] = wahl.grund
@@ -259,6 +302,8 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
             start,
             art,
             warnung,
+            push_zeit=push_zeit,
+            weg=weg,
         )
     exit_code, fehler_kurz = leiter.ergebnis(liste)
     zeile = protokoll.zeile(
@@ -291,6 +336,8 @@ def pruefen(repo: Path, basis: str, ziel: str, art: pruefplan.Art | None = None,
             for test in stufe.rote_tests
         ],
         schluessel=schluessel,
+        push_zeit=push_zeit,
+        weg=weg,
     )
     zeile["ort"] = wahl.ort
     zeile["ort_grund"] = wahl.grund

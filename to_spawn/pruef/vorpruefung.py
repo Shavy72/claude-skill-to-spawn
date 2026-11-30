@@ -31,6 +31,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -66,6 +67,9 @@ MAX_LAST_ZWEITER_PLATZ: float = 6.0
 MAX_BAU_SESSIONS_ZWEI_PLAETZE: int = 2
 #: Pause zwischen Sperr-Versuchen beim Warten auf einen Gate-Platz (Sekunden).
 PLATZ_TAKT_S: float = 0.05
+#: Protokoll-Kennungen für den Lauf-Weg (#982; Live wird hier nie geschaltet).
+WEG_STAGING: str = "staging"
+WEG_LOKAL: str = "lokal"
 
 _ADAPTER: tuple[leiter.Adapter, ...] = (adapter_py.ADAPTER, adapter_node.ADAPTER)
 _PY_ENDUNGEN = frozenset({".py", ".pyi"})
@@ -359,7 +363,16 @@ def _protokoll_schreiben(repo: Path, zeile: dict[str, Any]) -> None:
     protokoll.schreibe(repo, zeile)
 
 
-def _gate_fehler_urteil(repo: Path, basis: str, ziel: str, grund: str, start: float) -> VorpruefUrteil:
+def _gate_fehler_urteil(
+    repo: Path,
+    basis: str,
+    ziel: str,
+    grund: str,
+    start: float,
+    *,
+    push_zeit: str | datetime | None = None,
+    weg: str | None = None,
+) -> VorpruefUrteil:
     zeile = protokoll.zeile(
         basis=basis,
         ziel=ziel,
@@ -368,6 +381,8 @@ def _gate_fehler_urteil(repo: Path, basis: str, ziel: str, grund: str, start: fl
         werkzeug=[],
         fehler_kurz=grund,
         gesamt_s=time.monotonic() - start,
+        push_zeit=push_zeit,
+        weg=weg,
     )
     _protokoll_schreiben(repo, zeile)
     return VorpruefUrteil(
@@ -385,18 +400,29 @@ def vorpruefen(
     ziel: str,
     *,
     isoliert: bool = False,
+    push_zeit: str | datetime | None = None,
+    weg: str | None = None,
 ) -> VorpruefUrteil:
     """Prüft ``ziel`` gegen ``basis`` in Stufe 0–3 vor Eintritt in die Schlange (nie Stufe 4).
 
     Ist ``ziel`` nicht ausgecheckt (oder ``isoliert=True``), läuft die Vorprüfung in einem
     temporären, losgelösten Git-Worktree, ohne den Arbeitsbaum von ``repo`` anzufassen.
+    ``push_zeit`` und ``weg`` (z. B. ``staging``) werden für M9/M13 ins Prüf-Protokoll geschrieben (#982).
     """
     start = time.monotonic()
     wurzel = config.repo_wurzel(repo)
     basis_sha, ziel_sha, kopf = _sha(wurzel, basis), _sha(wurzel, ziel), _sha(wurzel, "HEAD")
     if basis_sha is None or ziel_sha is None:
         fehlt = basis if basis_sha is None else ziel
-        return _gate_fehler_urteil(wurzel, basis, ziel, f"Stand „{fehlt}“ in {wurzel} nicht gefunden (git)", start)
+        return _gate_fehler_urteil(
+            wurzel,
+            basis,
+            ziel,
+            f"Stand „{fehlt}“ in {wurzel} nicht gefunden (git)",
+            start,
+            push_zeit=push_zeit,
+            weg=weg,
+        )
 
     try:
         with _arbeits_repo(wurzel, ziel_sha, kopf, isoliert=isoliert) as (arbeits_repo, ist_temp):
@@ -409,6 +435,8 @@ def vorpruefen(
                         ziel_sha,
                         f"Arbeitsbaum nicht gespeichert (erst committen): {', '.join(offen[:5])}",
                         start,
+                        push_zeit=push_zeit,
+                        weg=weg,
                     )
 
             # Stufe 0: Cache (voll-grün oder Vorprüfung schon grün)
@@ -449,6 +477,8 @@ def vorpruefen(
                     fehler_kurz="",
                     gesamt_s=time.monotonic() - start,
                     cache_treffer=True,
+                    push_zeit=push_zeit,
+                    weg=weg,
                 )
                 _protokoll_schreiben(wurzel, zeile)
                 return VorpruefUrteil(
@@ -484,6 +514,8 @@ def vorpruefen(
                         ziel_sha,
                         "keine Sprache erkannt (weder Python noch Node)",
                         start,
+                        push_zeit=push_zeit,
+                        weg=weg,
                     )
                 else:
                     for adapter in erkannt:
@@ -535,6 +567,8 @@ def vorpruefen(
                     for test in stufe.rote_tests
                 ],
                 schluessel=ziel_schluessel,
+                push_zeit=push_zeit,
+                weg=weg,
             )
             _protokoll_schreiben(wurzel, zeile)
             if zugelassen and ziel_schluessel:
@@ -557,7 +591,31 @@ def vorpruefen(
                 zeile=zeile,
             )
     except RuntimeError as fehler:
-        return _gate_fehler_urteil(wurzel, basis_sha, ziel_sha, str(fehler), start)
+        return _gate_fehler_urteil(
+            wurzel,
+            basis_sha,
+            ziel_sha,
+            str(fehler),
+            start,
+            push_zeit=push_zeit,
+            weg=weg,
+        )
+
+
+def staging_vorpruefen(
+    repo: Path,
+    basis: str,
+    ziel: str = "HEAD",
+    *,
+    push_zeit: str | datetime | None = None,
+    isoliert: bool = False,
+) -> VorpruefUrteil:
+    """Führt die Vorprüfung (#106) gezielt für den Staging-Weg aus (#982).
+
+    Kennzeichnet die Protokoll-Zeile fest mit ``weg="staging"``, erfasst ``push_zeit``/``urteil_zeit``
+    für M9/M13 und schaltet niemals Live.
+    """
+    return vorpruefen(repo, basis, ziel, isoliert=isoliert, push_zeit=push_zeit, weg=WEG_STAGING)
 
 
 def erlaubte_gate_plaetze(
@@ -764,11 +822,13 @@ class GatePool:
         *,
         warten_s: float = 0.0,
         isoliert: bool = False,
+        push_zeit: str | datetime | None = None,
+        weg: str | None = None,
     ) -> Iterator[EinlassErgebnis]:
         """Führt erst die Vorprüfung (Stufe 0–3) aus und vergibt nur bei Erfolg einen Gate-Platz."""
         with self._lock:
             self._versuche += 1
-        urteil = vorpruefen(repo, basis, ziel, isoliert=isoliert)
+        urteil = vorpruefen(repo, basis, ziel, isoliert=isoliert, push_zeit=push_zeit, weg=weg)
         if not urteil.zugelassen:
             with self._lock:
                 self._abgewiesen_vorpruefung += 1
