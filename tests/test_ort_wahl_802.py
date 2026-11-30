@@ -324,12 +324,12 @@ def test_knapper_speicher_mit_github_workflow_stoppt_lokalen_lauf_oder_nutzt_git
     monkeypatch.setenv("TO_SPAWN_SPEICHER_MEMINFO", str(meminfo))
     monkeypatch.setenv("TO_SPAWN_SPEICHER_KERNE", "4")
 
-    # Fall A: GitHub-Workflow vorhanden, aber kein lokaler github_befehl → kein lokaler Lauf (Gate-Fehler mit ort=github).
+    # Fall A (#980): GitHub-Workflow vorhanden, aber kein github_befehl → fällt sauber auf lokal zurück statt Gate-Fehler.
     repo_wf = _probe_repo(tmp_path / "mit-wf", mit_github_workflow=True)
     urteil_wf = pruef.pruefen(repo_wf, "base", "HEAD", art="schnell")
-    assert urteil_wf.exit == 2
-    assert urteil_wf.zeile.get("ort") == ort_wahl.ORT_GITHUB
-    assert "github" in urteil_wf.zeile.get("fehler_kurz", "").lower()
+    assert urteil_wf.exit == 0
+    assert urteil_wf.zeile.get("ort") == ort_wahl.ORT_LOKAL
+    assert "github_befehl" in urteil_wf.zeile.get("ort_grund", "")
 
     # Fall B: Repo hat einen konfigurierten github_befehl → führt diesen aus statt lokal.
     gh_marker = tmp_path / "gh_marker.txt"
@@ -427,18 +427,18 @@ def test_komplett_lauf_knapper_speicher_mit_github_workflow_und_github_befehl(
     lokal_code = f"import pathlib; pathlib.Path({str(lokal_marker)!r}).write_text('falsch', encoding='utf-8')"
     lokal_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(lokal_code)}"
 
-    # Fall A: Repo mit GitHub-Workflow, ohne github_befehl → kein lokaler Lauf (ok=False, Gate-Fehler).
+    # Fall A (#980): Repo mit GitHub-Workflow, ohne github_befehl → fällt sauber auf lokal zurück statt Gate-Fehler.
     repo_a = _probe_repo(tmp_path / "komplett-wf", mit_github_workflow=True)
     konfig_a = config._mische(
         config.DEFAULTS,
         {"pruefung": {"schnell": "true", "komplett": lokal_cmd}, "staging": {"url": "", "ohne": True}},
     )
     erg_a = komplett_lauf.komplett_einmal(repo_a, 802, Moment.VOR_LIVE, konfig_a)
-    assert erg_a.ok is False
-    assert not lokal_marker.exists()
-    assert "github" in erg_a.grund.lower()
+    assert erg_a.ok is True and erg_a.gelaufen is True
+    assert lokal_marker.read_text(encoding="utf-8") == "falsch"
+    lokal_marker.unlink()
 
-    # Fall B: Mit konfiguriertem github_befehl_komplett → führt diesen aus statt lokal.
+    # Fall B: Mit konfiguriertem github_befehl_komplett → führt diesen aus statt lokal (neuer Spec-Merker).
     gh_marker = tmp_path / "gh_komplett.txt"
     gh_code = f"import pathlib; pathlib.Path({str(gh_marker)!r}).write_text('gh-komplett', encoding='utf-8')"
     gh_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(gh_code)}"
@@ -446,7 +446,7 @@ def test_komplett_lauf_knapper_speicher_mit_github_workflow_und_github_befehl(
         konfig_a,
         {"ort_wahl": {"github_befehl_komplett": gh_cmd}},
     )
-    erg_b = komplett_lauf.komplett_einmal(repo_a, 802, Moment.VOR_LIVE, konfig_b)
+    erg_b = komplett_lauf.komplett_einmal(repo_a, 803, Moment.VOR_LIVE, konfig_b)
     assert erg_b.ok is True and erg_b.gelaufen is True
     assert not lokal_marker.exists()
     assert gh_marker.read_text(encoding="utf-8") == "gh-komplett"
@@ -517,8 +517,9 @@ def test_aufseher_zaehlt_nicht_als_bau_session_fuer_ort_wahl_965(
     assert speicher.laufende_sessions(proc=proc, mit_vergebenen=False) == 0
 
     repo_wf = _probe_repo(tmp_path / "mit-nachtrunde", mit_github_workflow=True)
+    konfig_mit_gh = config._mische(config.DEFAULTS, {"ort_wahl": {"github_befehl": "echo gh-test"}})
     erg_ruhig = ort_wahl.entscheiden(
-        config.DEFAULTS, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
+        konfig_mit_gh, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
     )
     assert erg_ruhig.ort == ort_wahl.ORT_LOKAL, erg_ruhig.grund
 
@@ -530,7 +531,7 @@ def test_aufseher_zaehlt_nicht_als_bau_session_fuer_ort_wahl_965(
     assert speicher.claude_sessions(proc=proc) == 2
     assert speicher.laufende_sessions(proc=proc, mit_vergebenen=False) == 1
     erg_aktiv = ort_wahl.entscheiden(
-        config.DEFAULTS, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
+        konfig_mit_gh, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
     )
     assert erg_aktiv.ort == ort_wahl.ORT_GITHUB
     assert "1 laufende Bau-Session" in erg_aktiv.grund

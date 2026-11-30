@@ -12,8 +12,9 @@ Tiefes Modul mit schmaler Schnittstelle (ein Befehl, ein Ergebnis):
 - **Dynamische Schwelle an genau einer Stelle** (:func:`berechne_schwelle`): aus Gesamt-Speicher,
   CPU-Kernen und Betriebssystem berechnet. Die Betriebssystem-Grundlast wird vorher abgezogen
   (Windows mit Desktop-Programmen braucht mehr Reserve als ein Linux-Server).
-- **Repo ohne GitHub-Lauf**: hat das Repo keinen GitHub-Workflow und keinen ``github_befehl``,
-  läuft der Test mit Hinweis-Zeile im Log lokal, ohne Mail.
+- **Repo ohne GitHub-Lauf**: hat das Repo keinen konfigurierten ``github_befehl`` (auch wenn
+  ``.github/workflows`` existiert, #980), läuft der Test mit Hinweis-Zeile im Log lokal statt als
+  Gate-Fehler, ohne Mail.
 - **Große Bau-Server-Runde mit Ruhefenster** (#760/#761, E33/E34, :func:`waehlen` /
   :func:`ausfuehren`): misst den Linux-Bau-Server über ``fenster_min`` (30 min, optional +30 min),
   überwacht während des Laufs, übergibt bei Kipp-Lage an GitHub und lässt angehaltene/gebremste
@@ -534,10 +535,8 @@ def github_befehl_fuer(konfig: dict[str, Any] | None, art: str = "schnell") -> s
     return g.github_befehl
 
 
-def hat_github_lauf(repo: Path, konfig: dict[str, Any] | None = None, *, art: str = "schnell") -> bool:
-    """Hat ``repo`` einen GitHub-Testlauf (konfigurierter ``github_befehl`` oder Workflow in ``.github/workflows``)?"""
-    if github_befehl_fuer(konfig, art):
-        return True
+def _hat_github_workflows(repo: Path) -> bool:
+    """Liegen unter ``repo/.github/workflows`` YAML-Workflow-Dateien (rein diagnostisch)?"""
     ordner = repo / ".github" / "workflows"
     if not ordner.is_dir():
         return False
@@ -546,6 +545,16 @@ def hat_github_lauf(repo: Path, konfig: dict[str, Any] | None = None, *, art: st
     except OSError as fehler:
         log.warning("Ort-Wahl: Workflow-Ordner %s nicht lesbar: %s", ordner, fehler)
         return False
+
+
+def hat_github_lauf(repo: Path, konfig: dict[str, Any] | None = None, *, art: str = "schnell") -> bool:
+    """Hat ``repo`` einen ausführbaren GitHub-Testlauf (konfigurierter ``github_befehl``, #980)?
+
+    Workflow-Dateien in ``.github/workflows`` allein reichen nicht: fehlt ``ort_wahl.github_befehl``
+    (bzw. ``_schnell`` / ``_komplett``), kann die Ort-Wahl keinen GitHub-Lauf starten und wählt
+    GitHub gar nicht erst als Ziel, sondern fällt sauber auf ``lokal`` zurück.
+    """
+    return bool(github_befehl_fuer(konfig, art))
 
 
 def _abschluss_ergebnis(
@@ -558,9 +567,15 @@ def _abschluss_ergebnis(
     konfig: dict[str, Any] | None,
     art: LaufArt,
 ) -> WahlErgebnis:
-    """Wendet bei ``github`` den Rückfall auf ``lokal`` an, falls das Repo keinen GitHub-Lauf hat (#802 Punkt 5)."""
+    """Wendet bei ``github`` den Rückfall auf ``lokal`` an, falls kein ausführbarer GitHub-Lauf da ist (#802/#980)."""
     if empfohlen == ORT_GITHUB and repo is not None and not hat_github_lauf(repo, konfig, art=art):
-        hinweis = f"Repo hat keinen GitHub-Lauf — laufe lokal (eigentlich github: {grund})"
+        if _hat_github_workflows(repo):
+            hinweis = (
+                f"Repo hat keinen ausführbaren GitHub-Lauf (ort_wahl.github_befehl fehlt, "
+                f".github/workflows vorhanden) — laufe lokal (eigentlich github: {grund})"
+            )
+        else:
+            hinweis = f"Repo hat keinen GitHub-Lauf — laufe lokal (eigentlich github: {grund})"
         log.info("Ort-Wahl → lokal (Hinweis: %s)", hinweis)
         return WahlErgebnis(
             ort=ORT_LOKAL,
