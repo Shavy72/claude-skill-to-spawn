@@ -252,6 +252,8 @@ DEFAULTS: dict[str, Any] = {
 }
 
 KONFIG_PFAD = Path(".to-spawn") / "config.json"
+#: Ungetrackte Maschinen-/Server-Überschreibung neben ``config.json`` (#972).
+KONFIG_LOKAL_PFAD = Path(".to-spawn") / "config.local.json"
 
 #: Vorgaben der Maschinen-Liste (L1 #46): je Maschine, nicht je Repo.
 MASCHINE_DEFAULTS: dict[str, Any] = {
@@ -738,17 +740,30 @@ def _lies(datei: Path) -> tuple[dict[str, Any] | None, str]:
     return eigen, ""
 
 
+def _lokal_datei(datei: Path) -> Path:
+    """Pfad der ungetrackten lokalen Konfig-Überschreibung neben ``datei`` (#972)."""
+    return datei.with_name(KONFIG_LOKAL_PFAD.name)
+
+
 def lade(repo: Path | None = None) -> dict[str, Any]:
-    """Konfiguration des Repos, mit Vorgaben aufgefüllt (eine :class:`Konfig`)."""
+    """Konfiguration des Repos, mit Vorgaben und optionalem ``config.local.json`` aufgefüllt."""
     wurzel = repo_wurzel(repo)
     datei = wurzel / KONFIG_PFAD
-    if not datei.is_file():
-        return Konfig(DEFAULTS, datei)
-    eigen, fehler = _lies(datei)
-    if eigen is None:
-        log.warning("Konfig unlesbar (%s) — Vorgaben gelten: %s", datei, fehler)
-        return Konfig(DEFAULTS, datei)
-    return Konfig(_mische(DEFAULTS, eigen), datei)
+    basis: dict[str, Any] = DEFAULTS
+    if datei.is_file():
+        eigen, fehler = _lies(datei)
+        if eigen is None:
+            log.warning("Konfig unlesbar (%s) — Vorgaben gelten: %s", datei, fehler)
+        else:
+            basis = _mische(DEFAULTS, eigen)
+    lokal = _lokal_datei(datei)
+    if lokal.is_file():
+        ueber, fehler_lokal = _lies(lokal)
+        if ueber is None:
+            log.warning("Lokale Konfig-Überschreibung unlesbar (%s) — ignoriert: %s", lokal, fehler_lokal)
+        else:
+            basis = _mische(basis, ueber)
+    return Konfig(basis, datei)
 
 
 def frisch(konfig: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -756,23 +771,38 @@ def frisch(konfig: dict[str, Any] | None) -> dict[str, Any] | None:
 
     Nur eine :class:`Konfig` aus :func:`lade` kennt ihre Datei; jedes andere ``dict``
     (auch ``None``) kommt unverändert zurück. Sonst gilt dasselbe wie bei :func:`lade`
-    (fehlende Datei oder fehlende Felder → Vorgaben) — mit einer Ausnahme: ist die Datei
-    unlesbar oder kein gültiges JSON-Objekt (z. B. halb gespeichert), gelten die bisherigen
-    Werte weiter, mit einer Warnung im Log je kaputter Strecke. Eine Warteschleife stürzt so
-    nie an der Konfig ab und springt bei einem Tippfehler nicht auf die Vorgaben.
+    (fehlende Datei oder fehlende Felder → Vorgaben, optional ``config.local.json`` darüber)
+    — mit einer Ausnahme: ist eine der Dateien unlesbar oder kein gültiges JSON-Objekt
+    (z. B. halb gespeichert), gelten die bisherigen Werte weiter, mit einer Warnung im Log
+    je kaputter Strecke. Eine Warteschleife stürzt so nie an der Konfig ab und springt bei
+    einem Tippfehler nicht auf die Vorgaben.
     """
     datei = konfig.datei if isinstance(konfig, Konfig) else None
     if datei is None:
         return konfig
-    if not datei.is_file():
-        return Konfig(DEFAULTS, datei)
-    eigen, fehler = _lies(datei)
-    if eigen is None:
-        if not konfig.kaputt_gemeldet:
-            log.warning("Konfig unlesbar (%s) — bisherige Werte gelten weiter: %s", datei, fehler)
-            konfig.kaputt_gemeldet = True
-        return konfig
-    return Konfig(_mische(DEFAULTS, eigen), datei)
+    basis: dict[str, Any] = DEFAULTS
+    if datei.is_file():
+        eigen, fehler = _lies(datei)
+        if eigen is None:
+            if not konfig.kaputt_gemeldet:
+                log.warning("Konfig unlesbar (%s) — bisherige Werte gelten weiter: %s", datei, fehler)
+                konfig.kaputt_gemeldet = True
+            return konfig
+        basis = _mische(DEFAULTS, eigen)
+    lokal = _lokal_datei(datei)
+    if lokal.is_file():
+        ueber, fehler_lokal = _lies(lokal)
+        if ueber is None:
+            if not konfig.kaputt_gemeldet:
+                log.warning(
+                    "Lokale Konfig-Überschreibung unlesbar (%s) — bisherige Werte gelten weiter: %s",
+                    lokal,
+                    fehler_lokal,
+                )
+                konfig.kaputt_gemeldet = True
+            return konfig
+        basis = _mische(basis, ueber)
+    return Konfig(basis, datei)
 
 
 def sicherstellen(repo: Path | None = None) -> Path:
@@ -1429,3 +1459,31 @@ def ist_bau_server(konfig: dict[str, Any] | None = None) -> bool:
     if not ziel_host or ziel_host in _LOOPBACK_HOSTS:
         return False
     return host == ziel_host or ("." not in ziel_host and host.split(".", 1)[0] == ziel_host)
+
+
+def ist_server_repo(repo: Path, konfig: dict[str, Any] | None = None) -> bool:
+    """Ist ``repo`` der Server-Hauptbaum (``server_repo`` in der Konfig)? (#972)
+
+    Der Server-Hauptbaum ist ein reiner Lese-/Startbaum: getrackte Dateien dürfen
+    dort weder von ``vorfall``, ``bau_log`` noch vom Aufseher verändert werden.
+    """
+    werte = lade(repo) if konfig is None else konfig
+    roh = str((werte or {}).get("server_repo") or "").strip()
+    if not roh:
+        return False
+    try:
+        return expand_heim(repo).resolve() == expand_heim(roh).resolve()
+    except OSError:
+        return False
+
+
+def pfad_in_server_repo(pfad: Path, konfig: dict[str, Any] | None = None) -> bool:
+    """Liegt ``pfad`` innerhalb eines als ``server_repo`` konfigurierten Hauptbaums? (#972)"""
+    try:
+        start = pfad if pfad.is_dir() else pfad.parent
+        wurzel = repo_wurzel(start)
+        if not ist_server_repo(wurzel, konfig):
+            return False
+        return expand_heim(pfad).resolve().is_relative_to(wurzel.resolve())
+    except OSError:
+        return False
