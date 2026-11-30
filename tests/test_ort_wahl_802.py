@@ -534,3 +534,35 @@ def test_aufseher_zaehlt_nicht_als_bau_session_fuer_ort_wahl_965(
     )
     assert erg_aktiv.ort == ort_wahl.ORT_GITHUB
     assert "1 laufende Bau-Session" in erg_aktiv.grund
+
+
+def test_einmal_helfer_mit_p_gleich_zaehlt_nicht_als_session_967(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix #967: Einmal-Helfer mit ``-p=`` / ``--print=`` (z. B. ``agy ... -p=``) zählen
+    weder unter Linux noch unter Windows als laufende Bau-Session.
+    """
+    proc = tmp_path / "proc"
+    helfer_p = proc / "2001"
+    helfer_p.mkdir(parents=True)
+    (helfer_p / "cmdline").write_bytes(b"agy\0--model\0gemini-4-neon-medium\0--input-format\0stream-json\0-p=\0")
+    (helfer_p / "environ").write_bytes(b"HOME=/home/bau\0")
+
+    helfer_print = proc / "2002"
+    helfer_print.mkdir(parents=True)
+    (helfer_print / "cmdline").write_bytes(b"/home/bau/.local/bin/claude\0--print=kurz\0")
+    (helfer_print / "environ").write_bytes(b"HOME=/home/bau\0")
+
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_PROC", str(proc))
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_SESSIONS", str(tmp_path / "sessions"))
+    monkeypatch.setenv("TO_SPAWN_SPEICHER_PLATZ", str(tmp_path / "platz.json"))
+
+    assert speicher.claude_sessions(proc=proc) == 0
+    assert speicher.laufende_sessions(proc=proc, mit_vergebenen=False) == 0
+
+    win_liste = {
+        3001: (1, "agy.exe --model gemini-4-neon-medium --input-format stream-json -p=", 100),
+        3002: (1, "claude.exe --print=kurz", 101),
+    }
+    assert speicher._windows_sessions_aus(win_liste) == 0
