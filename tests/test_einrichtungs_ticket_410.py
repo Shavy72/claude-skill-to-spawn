@@ -417,6 +417,11 @@ def _fake_tmux(ordner: Path) -> Path:
         encoding="utf-8",
     )
     tmux.chmod(0o755)
+    if os.name == "nt":
+        # Python-Aufrufer (``capo._tmux_befehl``) finden unter Windows nur ``tmux.cmd`` (#553).
+        from to_spawn import bash_wahl
+
+        (ordner / "tmux.cmd").write_text(f'@"{bash_wahl.bash()}" "{tmux}" %*\r\n', encoding="utf-8")
     return aufrufe
 
 

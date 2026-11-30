@@ -1164,7 +1164,8 @@ def _tmux_befehl() -> list[str]:
     """``tmux`` — oder der Ersatz aus ``TO_SPAWN_TMUX`` (JSON-Liste oder ein Pfad)."""
     roh = os.environ.get("TO_SPAWN_TMUX", "").strip()
     if not roh:
-        return ["tmux"]
+        # Windows-CreateProcess ergänzt nur ``.exe``; ``which`` folgt PATHEXT (``tmux.cmd``) wie ``gh_befehl``.
+        return [(shutil.which("tmux") or "tmux") if os.name == "nt" else "tmux"]
     if roh.startswith("["):
         try:
             teile = json.loads(roh)
