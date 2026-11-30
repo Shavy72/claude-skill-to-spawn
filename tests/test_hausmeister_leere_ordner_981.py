@@ -163,7 +163,7 @@ def test_leerer_ordner_unlesbar_fail_closed(welt: Welt, monkeypatch: pytest.Monk
     echt_scandir = os.scandir
 
     def gesperrt(pfad: os.PathLike[str] | str) -> os.ScandirIterator[str]:
-        if Path(pfad) == ordner.resolve():
+        if hausmeister._pfad_schluessel(Path(pfad)) == hausmeister._pfad_schluessel(ordner):
             raise PermissionError("kein Leserecht")
         return echt_scandir(pfad)
 
