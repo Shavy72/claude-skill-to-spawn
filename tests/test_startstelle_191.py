@@ -22,8 +22,9 @@ LAUF = SKILL / "tests" / "hilfen" / "bau_lauf_97.py"
 sys.path.insert(0, str(SKILL))
 sys.path.insert(0, str(SKILL / "tests"))
 
-from to_spawn import gh, startstelle  # noqa: E402
-from test_startstelle_97 import CLAUDE_STARTER  # noqa: E402
+from test_startstelle_97 import CLAUDE_STARTER
+
+from to_spawn import gh, startstelle
 
 # --- 1. Stand unbekannt vor der Staffel-Runde ------------------------------------------
 
@@ -80,6 +81,7 @@ def _bau(env: dict[str, str], beleg: Path, ticket: str) -> tuple[int, str, float
         text=True,
         encoding="utf-8",
         timeout=120,
+        check=False,
     )
     return fertig.returncode, fertig.stdout + fertig.stderr, time.monotonic() - anfang
 
@@ -532,6 +534,52 @@ def test_pflichtfall_10_11_gh_ausfall_startet_null_sessions(tmp_path: Path) -> N
         if ":" in z
     ]
     assert len(exits) == 13 and all(c == str(startstelle.EXIT_UNKLAR) for c in exits), exits
+
+
+@pytest.mark.braucht("bash", "posix")
+def test_spawn_srv_kein_sigpipe_bei_grossem_stand_und_log(tmp_path: Path) -> None:
+    """#969: ``zustand_von``, ``bau_log_hat_exit`` und Fenster-Checks in ``spawn_srv.sh`` bleiben ohne SIGPIPE (141)."""
+    import re
+
+    from to_spawn import bash_wahl
+
+    skript = (SKILL / "skripte" / "spawn_srv.sh").read_text(encoding="utf-8")
+
+    # Funktionsdefinitionen direkt aus spawn_srv.sh ziehen und mit >128 KiB Eingabe testen (> Pipe-Puffer).
+    m_zustand = re.search(r"^zustand_von\(\)\s*\{.*?^\}", skript, re.MULTILINE | re.DOTALL) or re.search(
+        r"^zustand_von\(\)\s*\{[^\n]+\}", skript, re.MULTILINE
+    )
+    m_bau_log = re.search(r"^bau_log_hat_exit\(\)\s*\{.*?^\}", skript, re.MULTILINE | re.DOTALL)
+    assert m_zustand and m_bau_log
+
+    log_dir = tmp_path / ".to-spawn"
+    log_dir.mkdir()
+    (log_dir / "fenster_1011.log").write_text(
+        "2026-11-30T12:00:00Z bau.py #1011 Exit 2\n" + ("x" * 100 + "\n") * 2000,
+        encoding="utf-8",
+    )
+    probe = (
+        "set -euo pipefail\n"
+        f"REPO={str(tmp_path)!r}\n"
+        f"{m_zustand.group(0)}\n"
+        f"{m_bau_log.group(0)}\n"
+        "STAND=$'#1011 aus\\n'\"$(printf '#9999 aus %0100d\\n' {1..20000})\"\n"
+        'z="$(zustand_von 1011)"\n'
+        '[ "$z" = "aus" ] || { echo "falscher Zustand: $z" >&2; exit 20; }\n'
+        'bau_log_hat_exit 1011 0 || { echo "bau_log_hat_exit fand Exit 2 nicht" >&2; exit 21; }\n'
+    )
+    lauf = bash_wahl.lauf(
+        ["-c", probe],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    assert lauf.returncode == 0, f"Exit {lauf.returncode}: {lauf.stdout}{lauf.stderr}"
+    # Keine Pipe in ein ``grep -q`` (früher Ausstieg löst unter ``set -o pipefail`` Exit 141 aus).
+    assert not re.search(r"\|\s*grep\s+-[A-Za-z]*q", skript), "Pipe in grep -q unter pipefail ist SIGPIPE-anfällig"
 
 
 # --- 6. Testlücken aus PR #193 Befund 5 (Ablöse-Übernahme, OSError, msvcrt-Zweig) -----

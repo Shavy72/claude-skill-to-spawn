@@ -669,10 +669,10 @@ def altbestand_wie_eingerichtet() -> Path | None:
     Pfad kommt aus ``hausmeister.altbestand_pfad()`` (eine Stelle). Linux/macOS: nichts,
     Rückgabe ``None`` (dort hat die fehlende Liste keine Wirkung).
     """
-    if not _WINDOWS:
-        return None
     from to_spawn import hausmeister
 
+    if not hausmeister._ist_windows():
+        return None
     pfad = hausmeister.altbestand_pfad()
     pfad.parent.mkdir(parents=True, exist_ok=True)
     pfad.write_text('{"freigegeben": false, "ordner": []}\n', encoding="utf-8")

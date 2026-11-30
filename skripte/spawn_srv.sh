@@ -210,7 +210,10 @@ sperre_frei() {
 }
 sperre_holen
 STAND="$(TO_SPAWN_REPO="$REPO" "$PY" "$SKILL_HOME/skripte/sessions_stand.py" "$SPEC" --alle 2>/dev/null || true)"
-zustand_von() { echo "$STAND" | awk -v n="#$1" '$1==n {print $2; exit} ($1=="Spec" && $2==n) {print $3; exit}'; }
+# SIGPIPE-sicher unter ``set -o pipefail`` (#969): kein ``echo | awk … exit``.
+zustand_von() {
+  awk -v n="#$1" '!f && $1==n {print $2; f=1} !f && $1=="Spec" && $2==n {print $3; f=1}' <<< "$STAND"
+}
 # Lebt jetzt ein Aufseher-Prozess (``wache.py <S>`` in diesem Repo)? Frisch aus der Prozessliste,
 # gleiche Erkennung wie oben — ein Fenster ``wache <S>`` ohne Prozess startet niemanden nach (#460).
 # Wurde ``wache <S>`` gerade erst in diesem Lauf gestartet (z. B. Staffel 0 oder unter Last),
@@ -312,7 +315,7 @@ if [ "$OHNE_WACHE" -eq 0 ]; then
   # leitstand.aktiv an (Exit 0) und wenn das Fenster noch fehlt — auch nachträglich per --nur-wache.
   if ! TO_SPAWN_REPO="$REPO" "$PY" "$SKILL_HOME/skripte/leitstand.py" "$SPEC" aktiv >/dev/null 2>&1; then
     echo "Leitstand für Spec #$SPEC aus (leitstand.aktiv) — kein Fenster."
-  elif tmux list-windows -t "=$SESSION" -F '#W' 2>/dev/null | grep -qx "leitstand $SPEC"; then
+  elif grep -qx "leitstand $SPEC" <<< "$(tmux list-windows -t "=$SESSION" -F '#W' 2>/dev/null || true)"; then
     echo "Leitstand für Spec #$SPEC läuft bereits — übersprungen."
   else
     GEPLANT+=("$(printf %q "$PY") $(printf %q "$SKILL_HOME/skripte/leitstand.py") $SPEC sitzung")
@@ -430,7 +433,7 @@ bau_log_hat_exit() {
   case "$groesse" in ''|*[!0-9]*) groesse=0 ;; esac
   if [ "$groesse" -lt "$off" ]; then off=0; fi
   tail -c "+$((off + 1))" "$log_datei" 2>/dev/null \
-    | grep -Eq "(^|[^[:alnum:]_])bau\.py[[:space:]]+#${nr}[[:space:]]+Exit[[:space:]]+-?[1-9][0-9]*([^0-9]|$)"
+    | grep -E "(^|[^[:alnum:]_])bau\.py[[:space:]]+#${nr}[[:space:]]+Exit[[:space:]]+-?[1-9][0-9]*([^0-9]|$)" >/dev/null
 }
 
 # Anlauf (#604) und Sofort-Exit-Prüfung (#641): wartet auf das Ereignis (gestartete tmux-Fenster
@@ -450,7 +453,7 @@ anlauf_und_bau_pruefen() {
     fenster="$(tmux list-windows -t "=$SESSION" -F '#W' 2>/dev/null || true)"
     for i_n in "${!GESTARTETE_NAMEN[@]}"; do
       n="${GESTARTETE_NAMEN[$i_n]}"
-      if [ -n "$fenster" ] && printf '%s\n' "$fenster" | grep -qxF "$n"; then
+      if [ -n "$fenster" ] && grep -qxF "$n" <<< "$fenster"; then
         continue
       fi
       case "$n" in
@@ -568,14 +571,14 @@ fenster_laeuft_schon() {
     return $?
   fi
   if [ "$art" = "leitstand" ]; then
-    tmux list-windows -t "=$SESSION" -F '#W' 2>/dev/null | grep -qx "leitstand $SPEC"
+    grep -qx "leitstand $SPEC" <<< "$(tmux list-windows -t "=$SESSION" -F '#W' 2>/dev/null || true)"
     return $?
   fi
   nr="$(echo "$kurz" | awk '{print $2}')"
   STAND="$(TO_SPAWN_REPO="$REPO" "$PY" "$SKILL_HOME/skripte/sessions_stand.py" "$SPEC" --alle 2>/dev/null || true)"
   z="$(zustand_von "$nr")"
   if [ -n "$z" ] && [ "$z" != "aus" ]; then return 0; fi
-  tmux list-windows -t "=$SESSION" -F '#W' 2>/dev/null | grep -qx "bau $nr"
+  grep -qx "bau $nr" <<< "$(tmux list-windows -t "=$SESSION" -F '#W' 2>/dev/null || true)"
 }
 
 for i in "${!GEPLANT[@]}"; do
