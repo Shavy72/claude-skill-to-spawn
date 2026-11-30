@@ -179,7 +179,7 @@ def baue_parser() -> _Parser:
     )
     _regularien_optionen(p_pruefen)  # nur für die Weiterleitung ``pruefen <S>``
 
-    # Mehr-Tages-Auswertung für M9 (Push→Urteil) und M13 (DuoPlus-Schwellen, #982).
+    # Mehr-Tages-Auswertung für M9 (Push→Urteil) und M13 (Prüftor-Schwellen, #982).
     p_ausw = unter.add_parser(
         "pruef-auswertung",
         help="M9/M13-Kennzahlen über mehrere Tage aus dem Prüf-Protokoll auswerten (#982)",

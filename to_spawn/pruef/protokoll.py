@@ -26,7 +26,7 @@ URTEIL = {0: "grün", 1: "rot", 2: "gate-fehler"}
 
 #: M9-Schwelle: Prüftor-Zeit Push→Urteil unter 5 min (ABNAHME_L1 M9, #982).
 M9_MAX_S: float = 300.0
-#: M13-Zielschwellen DuoPlus (Hälfte von [VZ] 223 s / 2426 s, PRUEFTOR_VERGLEICH 6.4, #982).
+#: M13-Zielschwellen (Hälfte von [VZ] 223 s / 2426 s, PRUEFTOR_VERGLEICH 6.4, #982).
 M13_MEDIAN_MAX_S: float = 112.0
 M13_P90_MAX_S: float = 1213.0
 M13_WARTE_MAX_S: float = 900.0
@@ -280,7 +280,7 @@ class TagesKennzahl:
 
 @dataclass(frozen=True)
 class M9M13Auswertung:
-    """Mehr-Tages-Auswertung für M9 (Push→Urteil) und M13 (DuoPlus-Schwellen, #982)."""
+    """Mehr-Tages-Auswertung für M9 (Push→Urteil) und M13 (Prüftor-Schwellen, #982)."""
 
     quelle: str
     weg_filter: str | None
