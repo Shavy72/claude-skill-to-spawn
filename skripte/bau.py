@@ -1122,6 +1122,11 @@ def main() -> int:
     # MCPs
     mcp_wanted = list(dict.fromkeys(default.get("core_mcp", []) + (entry.get("mcp") or [])))
     catalog = mcp_catalog()
+    agy_globale_mcps: dict[str, dict[str, object]] = {}
+    if runner == "agy":
+        agy_globale_mcps = werkzeug.agy_globale_mcp_server()
+        for name, definition in agy_globale_mcps.items():
+            catalog.setdefault(name, definition)
     mcp_servers, chrome = sitzung_filter.mcp_auswahl(mcp_wanted, catalog, logger=log)
     # Pflicht-MCP context-mode (#237): ``--strict-mcp-config`` sperrt das Plugin-MCP aus,
     # also steht es hier selbst in der mcp.json — kein Manifest kann es abwählen.
@@ -1145,6 +1150,7 @@ def main() -> int:
     out = Path(tempfile.mkdtemp(prefix=f"{ticket}-{stamp}-", dir=basis))
     settings_path = out / "settings.json"
     mcp_path = out / "mcp.json"
+    agy_settings_path: Path | None = None
     staffel_datei = out / "staffel.json"
     if runner == "claude":
         settings_path.write_text(
@@ -1159,6 +1165,14 @@ def main() -> int:
             json.dumps({"mcpServers": mcp_servers}, ensure_ascii=False, indent=1),
             encoding="utf-8",
         )
+    else:
+        agy_settings_daten = werkzeug.agy_session_settings(mcp_servers, globale_server=agy_globale_mcps)
+        if agy_settings_daten:
+            agy_settings_path = out / "agy-settings.json"
+            agy_settings_path.write_text(
+                json.dumps(agy_settings_daten, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
 
     # Effektiver Effort an genau einer Stelle (to_spawn.manifest, #845):
     # Ticket-Effort > Spec-Effort > Konfig ``effort.ticket`` > ``low``.
@@ -1185,6 +1199,7 @@ def main() -> int:
         effort=effort,
         settings_pfad=settings_path if runner == "claude" else None,
         mcp_pfad=mcp_path if runner == "claude" else None,
+        agy_settings_pfad=agy_settings_path if runner == "agy" else None,
         chrome=chrome,
         probesitz=args.probesitz,
         probesitz_rechte=PROBESITZ_RECHTE,
@@ -1269,7 +1284,13 @@ def main() -> int:
     cmd = praefix + cmd
 
     # Vertrauens-Dialog vorab bestätigen (#257 Claude ~/.claude.json, #855 agy settings.json).
-    vertrauen.still_sicherstellen(Path(worktree_pfad(ticket)).expanduser(), REPO, Path.cwd(), runner=runner)
+    wt_pfad_start = Path(worktree_pfad(ticket)).expanduser()
+    vertrauen.still_sicherstellen(wt_pfad_start, REPO, Path.cwd(), runner=runner)
+    if runner == "agy":
+        try:
+            werkzeug.agy_mcp_konfig_schreiben(wt_pfad_start, mcp_servers, globale_server=agy_globale_mcps)
+        except OSError as fehler:
+            log.warning("agy MCP-Konfiguration im Worktree nicht schreibbar: %s", fehler)
 
     # Aus einer Claude-Session gestartet erben Kind-Sessions die Markierung
     # CLAUDE_CODE_CHILD_SESSION und speichern kein Transkript (kein Resume nach
