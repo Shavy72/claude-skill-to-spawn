@@ -30,7 +30,17 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from to_spawn import capo, config, gh, hausmeister, inventur, konsole, prozessbaum, temp_ordner
+from to_spawn import (
+    capo,
+    config,
+    gh,
+    hausmeister,
+    inventur,
+    konsole,
+    prozessbaum,
+    temp_ordner,
+)
+from to_spawn import vertrauen as vertrauen_modul
 
 log = logging.getLogger("to_spawn.nest")
 
@@ -103,9 +113,10 @@ def setze_onboarding(
     if not isinstance(projekte, dict):
         raise NestFehler(f"{claude_json}: `projects` ist kein Objekt — nichts überschrieben")
     for ordner in ordner_liste:
-        eintrag = projekte.setdefault(ordner, {})
-        if isinstance(eintrag, dict):
-            eintrag["hasTrustDialogAccepted"] = True
+        for schluessel in vertrauen_modul.pfad_varianten(ordner, aufloesen=False):
+            eintrag = projekte.setdefault(schluessel, {})
+            if isinstance(eintrag, dict):
+                eintrag["hasTrustDialogAccepted"] = True
     _schreibe_atomar(claude_json, _json_text(daten), 0o600)
     log.info("Onboarding gesetzt: %s (%d Ordner vertraut)", claude_json, len(ordner_liste))
 
@@ -1138,6 +1149,7 @@ __all__: Sequence[str] = (
     "NETZ_VORGABE",
     "REZEPTE",
     "auswahl",
+    "git_hooks_einrichten",
     "hole_secrets",
     "mcp_export",
     "mcp_import",
@@ -1147,7 +1159,6 @@ __all__: Sequence[str] = (
     "sandbox_praefix",
     "sandbox_start",
     "sandbox_vorbereiten",
-    "git_hooks_einrichten",
     "setze_onboarding",
     "uebernehme_einstellungen",
 )
