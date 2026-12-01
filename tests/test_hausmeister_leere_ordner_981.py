@@ -171,3 +171,42 @@ def test_leerer_ordner_unlesbar_fail_closed(welt: Welt, monkeypatch: pytest.Monk
     r = welt.aufraeumen(ordner, loeschen=True)
     assert r.art == "bleibt" and r.fehler, r
     assert ordner.is_dir()
+
+
+def test_hausmeister_fangnetz_uebungs_live_nur_ohne_offene_spec_sitzung(
+    welt: Welt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#981: Hausmeister-Fangnetz führt live.aufraeumen nur im Echtlauf ohne offene spec-*-Sitzung aus."""
+    from to_spawn import config
+
+    haupt = welt.tmp / "probe-fangnetz"
+    (haupt / ".git").mkdir(parents=True)
+    marker = welt.tmp / "fangnetz_live.txt"
+    skript = welt.tmp / "fangnetz_live.py"
+    skript.write_text(
+        f"from pathlib import Path\nPath({marker.as_posix()!r}).write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    befehl = f'"{Path(sys.executable).as_posix()}" "{skript.as_posix()}"'
+    konfig_datei = haupt / ".to-spawn" / "config.json"
+    konfig_datei.parent.mkdir(parents=True, exist_ok=True)
+    konfig_datei.write_text(
+        json.dumps({"live": {"befehl": "true", "aufraeumen": befehl}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TO_SPAWN_HAUSMEISTER_HAUPTREPOS", str(haupt))
+
+    # Offene Spec-Sitzung für dieses Repo → Fangnetz darf live.aufraeumen NICHT starten.
+    kurz = config.repo_kurzname(haupt)
+    monkeypatch.setattr(hausmeister, "_tmux_sitzungen", lambda: [f"spec-{kurz}-1"])
+    hausmeister.aufraeumen_alles(loeschen=True, jetzt=welt.jetzt)
+    assert not marker.exists(), "Bei offener spec-*-Sitzung darf live.aufraeumen nicht laufen"
+
+    # Ohne offene Sitzung, aber Trockenlauf → nichts starten.
+    monkeypatch.setattr(hausmeister, "_tmux_sitzungen", list)
+    hausmeister.aufraeumen_alles(loeschen=False, jetzt=welt.jetzt)
+    assert not marker.exists(), "Im Trockenlauf darf live.aufraeumen nicht laufen"
+
+    # Ohne offene Sitzung, Echtlauf → Fangnetz räumt auf.
+    hausmeister.aufraeumen_alles(loeschen=True, jetzt=welt.jetzt)
+    assert marker.is_file() and marker.read_text(encoding="utf-8") == "ok"

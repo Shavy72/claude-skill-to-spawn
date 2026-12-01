@@ -151,6 +151,7 @@ from typing import Any, Literal
 
 from to_spawn import (
     aufpasser,
+    bash_wahl,
     config,
     docker_reste,
     gh,
@@ -727,6 +728,9 @@ def _alle_ordner(*, loeschen: bool, jetzt: float | None) -> Rundgang:
     _kennzahl_schreiben(ergebnisse, trocken=not loeschen)
     temp_ordner.aufraeumen(loeschen=loeschen, jetzt=jetzt)  # #136: Temp-Reste, wirft nie
     _pt_reste_im_takt(loeschen=loeschen, jetzt=jetzt)  # #355: tote markierte pt-*-Reste räumen (Linux)
+    _uebungs_live_im_takt(
+        loeschen=loeschen
+    )  # #981: stehen gebliebene Übungs-Live-Prozesse (nur opt-in live.aufraeumen)
     _temp_inodes_im_takt()  # #355: Datei-Zähler (Inodes) der Temp-Wurzel prüfen
     _zweige_im_takt(loeschen, jetzt)
     _zweig_pruefung_im_takt(jetzt)
@@ -4383,11 +4387,13 @@ def _log_zeile(zeile: dict[str, object], datei: Path | None = None) -> bool:
 # --- Spec-Ende-Aufräumen (#951) -------------------------------------------------
 
 _TICKET_WT_NAME = re.compile(r"^wt-\d+$")
+#: Zeitlimit (Sekunden) für den opt-in Übungs-Live-Aufräumbefehl ``live.aufraeumen`` (#981).
+LIVE_AUFRAEUMEN_ZEITLIMIT_S: float = 60.0
 
 
 @dataclass(frozen=True)
 class SpecAufraeumErgebnis:
-    """Ergebnis von :func:`spec_aufraeumen` am Spec-Ende (#951)."""
+    """Ergebnis von :func:`spec_aufraeumen` am Spec-Ende (#951, #981)."""
 
     worktrees_entfernt: tuple[Path, ...] = ()
     worktrees_behalten: tuple[tuple[Path, str], ...] = ()
@@ -4395,6 +4401,102 @@ class SpecAufraeumErgebnis:
     remote_zweige_geloescht: tuple[str, ...] = ()
     locks_entfernt: tuple[Path, ...] = ()
     fehler: tuple[str, ...] = ()
+    live_aufgeraeumt: bool = False
+    live_aufraeumen_befehl: str = ""
+
+
+def _live_aufraeumen_befehl(haupt: Path) -> str:
+    """Liest den opt-in Aufräum-Befehl ``live.aufraeumen`` aus ``.to-spawn/config.json`` (#981).
+
+    Schutzregel: Ohne ausdrücklich konfiguriertes ``live.aufraeumen`` (leer oder Lesefehler)
+    kommt ``""`` zurück — echte Produktiv-Live-Server bleiben zwingend unangetastet.
+    """
+    try:
+        konfig = config.lade(haupt)
+    except OSError as err:
+        log.warning("live.aufraeumen: Konfig in %s unlesbar (%s) — übersprungen", haupt, err)
+        return ""
+    return config.live_schritt(konfig)["aufraeumen"].strip()
+
+
+def _live_aufraeumen_ausfuehren(
+    haupt: Path, befehl: str, *, zeitlimit_s: float = LIVE_AUFRAEUMEN_ZEITLIMIT_S
+) -> str | None:
+    """Führt konfiguriertes ``live.aufraeumen`` im Repo aus (#981); ``None`` = ok, sonst Fehlertext."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        erg = bash_wahl.lauf(
+            ["-c", befehl],
+            cwd=haupt,
+            env=env,
+            zeitgrenze_s=zeitlimit_s,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return f"live.aufraeumen Zeitüberschreitung ({zeitlimit_s:.0f} s)"
+    except (OSError, subprocess.SubprocessError) as err:
+        return f"live.aufraeumen nicht ausführbar: {err}"
+    if erg.returncode != 0:
+        ausgabe = (erg.stdout or "").strip()[:160]
+        suffix = f": {ausgabe}" if ausgabe else ""
+        return f"live.aufraeumen fehlgeschlagen (Exit {erg.returncode}){suffix}"
+    return None
+
+
+def _hat_offene_spec_sitzung_fuer_repo(repo: Path) -> bool:
+    """``True``, wenn für ``repo`` (oder unzuordenbar per Alt-Name ``spec-<N>``) eine tmux-Spec-Sitzung läuft (#981).
+
+    Fail-closed: Scheitert die tmux-Abfrage, gilt vorsichtig ``True``.
+    """
+    try:
+        sitzungen = _tmux_sitzungen()
+    except _Bleibt as sperre:
+        log.warning("Hausmeister: tmux-Prüfung für %s unsicher (%s) — Übungs-Live bleibt", repo, sperre.grund)
+        return True
+    praefix = f"spec-{config.repo_kurzname(repo)}-"
+    for name in sitzungen:
+        spec_nr = tmux_aufruf.spec_aus_sitzung(name)
+        if spec_nr is None:
+            continue
+        if name.startswith(praefix) or name == tmux_aufruf.sitzung_alt(spec_nr):
+            return True
+    return False
+
+
+def _uebungs_live_im_takt(*, loeschen: bool) -> None:
+    """#981: Hausmeister-Fangnetz für stehen gebliebene Übungs-Live-Prozesse; wirft nie.
+
+    Räumt nur bekannte Hauptrepos auf, die ausdrücklich ``live.aufraeumen`` konfiguriert haben
+    und für die aktuell keine ``spec-*``-tmux-Sitzung läuft. Echte Produktiv-Live-Server ohne
+    ``live.aufraeumen`` bleiben zwingend unangetastet.
+    """
+    try:
+        repos = _hauptrepos()
+    except (OSError, RuntimeError) as err:  # Vertrag: wirft nie
+        log.warning("Hausmeister: Hauptrepos für Übungs-Live-Fangnetz unlesbar (%s)", err)
+        return
+    for repo in repos:
+        if not repo.is_dir():
+            continue
+        befehl = _live_aufraeumen_befehl(repo)
+        if not befehl:
+            continue
+        if _hat_offene_spec_sitzung_fuer_repo(repo):
+            log.info("Hausmeister: Übungs-Live in %s bleibt (offene spec-*-Sitzung)", repo)
+            continue
+        if not loeschen:
+            log.info("Hausmeister [trocken]: würde live.aufraeumen ausführen (%s): %s", repo, befehl)
+            continue
+        fehler_text = _live_aufraeumen_ausfuehren(repo, befehl)
+        if fehler_text is None:
+            log.info("Hausmeister: Übungs-Live in %s aufgeräumt", repo)
+        else:
+            log.warning("Hausmeister: Übungs-Live-Fangnetz in %s: %s", repo, fehler_text)
 
 
 def _git_spec_aufraeumen(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -4446,11 +4548,14 @@ def _ist_ticket_worktree(eintrag: _WorktreeEintrag) -> bool:
 
 
 def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufraeumErgebnis:
-    """Räumt am Spec-Ende genau für ``repo`` auf (#951): saubere gemergte Ticket-Worktrees,
-    gemergte ``ticket/*``-Zweige (lokal + remote) und ungespeicherte ``.lock``-Reste unter ``docs/``.
+    """Räumt am Spec-Ende genau für ``repo`` auf (#951, #981): saubere gemergte Ticket-Worktrees,
+    gemergte ``ticket/*``-Zweige (lokal + remote), ungespeicherte ``.lock``-Reste unter ``docs/``
+    und — nur wenn ``live.aufraeumen`` ausdrücklich in ``.to-spawn/config.json`` konfiguriert
+    ist — den Übungs-Live-Prozess.
 
     Schmutzige Worktrees, gesperrte Worktrees und ungemergte Commits/Zweige bleiben unangetastet.
-    Live-Server und andere Repos werden nie angefasst. Wirft nie.
+    Echte Produktiv-Live-Server (ohne ``live.aufraeumen``) und andere Repos werden nie angefasst.
+    Wirft nie.
     """
     haupt = repo.resolve()
     wt_weg: list[Path] = []
@@ -4615,9 +4720,28 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
     except (OSError, subprocess.SubprocessError):
         pass
 
+    # 5. Übungs-Live-Prozess über ausdrücklich konfiguriertes live.aufraeumen aufräumen (#981).
+    live_befehl = _live_aufraeumen_befehl(haupt)
+    live_aufgeraeumt = False
+    if live_befehl:
+        if loeschen:
+            live_fehler = _live_aufraeumen_ausfuehren(haupt, live_befehl)
+            if live_fehler is None:
+                live_aufgeraeumt = True
+            else:
+                fehler.append(live_fehler)
+                log.warning("Spec #%s: %s (%s)", spec, live_fehler, haupt)
+        else:
+            log.info("Spec #%s [trocken]: würde live.aufraeumen ausführen (%s): %s", spec, haupt, live_befehl)
+
+    live_status = (
+        "Übungs-Live aufgeräumt"
+        if live_aufgeraeumt
+        else ("Übungs-Live geplant [trocken]" if live_befehl and not loeschen else "Live unverändert")
+    )
     log.info(
         "Spec #%s aufgeräumt (%s): %s Worktrees weg (%s behalten), "
-        "%s lokale + %s remote ticket/*-Zweige, %s Locks, %s Fehler",
+        "%s lokale + %s remote ticket/*-Zweige, %s Locks, %s, %s Fehler",
         spec,
         haupt,
         len(wt_weg),
@@ -4625,6 +4749,7 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         len(lokal_weg),
         len(remote_weg),
         len(locks_weg),
+        live_status,
         len(fehler),
     )
     return SpecAufraeumErgebnis(
@@ -4634,4 +4759,6 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         remote_zweige_geloescht=tuple(remote_weg),
         locks_entfernt=tuple(locks_weg),
         fehler=tuple(fehler),
+        live_aufgeraeumt=live_aufgeraeumt,
+        live_aufraeumen_befehl=live_befehl,
     )
