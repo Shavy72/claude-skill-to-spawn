@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import config, gh, prozessbaum
+from . import belege, config, gh, prozessbaum
 
 log = logging.getLogger("to_spawn.schliess_pruefer")
 
@@ -76,8 +76,8 @@ _VERMERK_PFAD = re.compile(r"([^\s:]+\.py)::")
 _ZITAT = re.compile(r"""(["'`])(.+?)\1""")
 _DATUM_PFAD = re.compile(r"\d{4}-\d{2}-\d{2}")
 
-#: Beleg-Form: Rot-Beweis-Dateien sind keine Haupt-Belegseiten.
-_ROT_DATEI = re.compile(r"(?:^|[_\-/.])rot(?:[_\-/.]|$)", re.IGNORECASE)
+#: Beleg-Form: Rot-Beweis-Dateien sind keine Haupt-Belegseiten (eine Quelle in ``belege._ROT_DATEI``).
+_ROT_DATEI = belege._ROT_DATEI
 _BILD_ENDUNGEN = (".png", ".jpg", ".jpeg", ".webp")
 _SHA_KURZ = re.compile(r"\b([0-9a-fA-F]{7,40})\b")
 _SHA_VOLL = re.compile(r"\b([0-9a-fA-F]{40})\b")
