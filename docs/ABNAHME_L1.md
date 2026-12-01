@@ -192,6 +192,7 @@ Reproduzierbare Fahrtenbuch-Auswertung (`messung/m13_vorpruefung_messung.py --sc
 
 - **Ehrliches Urteil (Erreichbarkeit unbelegt):** Vorprüfung + 2. Gate-Platz bei gemessener Bremse `1,29×–1,34×` drücken die Wartezeit `> 15 min` im Normalbetrieb deutlich (`9,5 % → 1,6 %`) und sparen `~31 %` Gate-Minuten. Die M13-Ziele für DuoPlus (`Median <= 112 s`, `P90 <= 1213 s`, `10 Tickets gleichzeitig ohne Wartezeit > 15 min`) werden mit dem heutigen Voll-Lauf (`T_voll = 1838 s`) jedoch **nicht erreicht** und bleiben **unbelegt**.
 - **Grenze Skill-Repo / App-Repo:** In diesem Paket wurde ausschließlich das Skill-Repo samt Messung gebaut. Die Einbindung in die App-Schlange (`scripts/deploy_schlange*`) erfolgt getrennt im App-Repo (Staging zuerst; App-Live bleibt ausdrückliche Entscheidung des Nutzers).
+- **Klärung Vorprüfung (#106) im Staging- vs. Live-Weg (#982):** Im Modus `SCHLANGE_MODUS=tickets` greift die Vorprüfung (`to_spawn.pruef.vorpruefung.vorpruefen`) vor dem Gate und vor der Staging/Live-Weiche für beide Wege (Staging und Live) gleichermaßen, sofern das Skill-Modul ladbar ist; im Modus `SCHLANGE_MODUS=master` greift sie gar nicht. Die App-Repo-Anbindung (Übergabe/Protokollierung von `push_zeit`, `urteil_zeit`, `push_zu_urteil_s`, `weg` und `warte_s` in `scripts/deploy_schlange.py`) sowie die anschließende Mehr-Tages-Messung (`to_spawn.py pruef-auswertung`) für M9/M13 stehen noch aus.
 
 ## Offene Punkte
 
