@@ -32,7 +32,7 @@ from to_spawn import konsole
 log = logging.getLogger("belege")
 
 MAX_BYTES = 2_000_000
-_ROT_DATEI = re.compile(r"(?:^|[_\-/.])rot(?:[_\-/.]|$)", re.I)
+_ROT_DATEI = re.compile(r"(?:^|[_\-/.])rot(?:er|e|es|en)?(?:[_\-/.]|$)", re.IGNORECASE)
 _PASSED = re.compile(r"\b(\d+) passed\b")
 _FAILED = re.compile(r"\b(\d+) (?:failed|errors?)\b")
 _UNITTEST_RAN = re.compile(r"\bRan\s+(\d+)\s+tests?\s+in\s+[\d.]+s\b")

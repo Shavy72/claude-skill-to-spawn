@@ -618,7 +618,16 @@ def belege_pruefen(
             grund = f"Abnahme-Beleg offen: {ausw.hinweis}"
         else:
             grund = f"Abnahme-Beleg offen/unvollständig ({', '.join(ausw.dateien)})"
-        uebersicht.append({"ticket": nr, "titel": titel, "status": ausw.status, "beleg": grund})
+        uebersicht.append(
+            {
+                "ticket": nr,
+                "titel": titel,
+                "status": ausw.status,
+                "beleg": grund,
+                "dateien": list(ausw.dateien),
+                "verdeckt": ausw.verdeckt is not None,
+            }
+        )
         nr_int = int(nr) if str(nr).isdigit() else None
         luecke: dict[str, Any] = {
             "frage": "abnahme_belege",
@@ -939,6 +948,36 @@ def _live_bereit_marker_text(
     return ergebnis, "\n".join(zeilen) + "\n"
 
 
+def _beleg_durch_pruefer_abgedeckt(
+    beleg_luecke: dict[str, Any],
+    uebersicht_map: dict[str, dict[str, Any]],
+    fragen: dict[str, dict[str, Any]],
+    pruefer_luecken: list[dict[str, Any]],
+) -> bool:
+    """Prüft, ob eine nicht-harte Vorprüfungs-Lücke durch ein ausdrückliches Prüfer-Urteil abgedeckt ist (#992).
+
+    Echte fehlende Belege (keine Dateien), tatsächlich rote Belege (``status == "rot"``) und
+    unabgedeckte rote Teil-Läufe (``verdeckt``) werden nie überstimmt.
+    """
+    if not fragen.get("abnahme_belege", {}).get("ok"):
+        return False
+    if any(luecke.get("frage") == "abnahme_belege" for luecke in pruefer_luecken):
+        return False
+    ticket = beleg_luecke.get("ticket")
+    if ticket is None:
+        return False
+    info = uebersicht_map.get(str(ticket))
+    if not info:
+        return False
+    dateien = info.get("dateien") or []
+    if not dateien or info.get("status") == "rot" or info.get("verdeckt"):
+        return False
+    beleg_text = str(fragen.get("abnahme_belege", {}).get("beleg") or "")
+    if re.search(rf"(?<!\d)#{re.escape(str(ticket))}(?!\d)", beleg_text):
+        return True
+    return any(datei in beleg_text or Path(datei).name in beleg_text for datei in dateien)
+
+
 def live_bereit_sammeln(repo: Path, spec: int, *, ohne_github: bool = False) -> int:
     """Sammelt ``teil-live_bereit.json``, ergänzt Beleg-Check, legt Folge-Tickets an, schreibt Marker."""
     ordner = live_bereit_ordner(repo, spec)
@@ -966,9 +1005,21 @@ def live_bereit_sammeln(repo: Path, spec: int, *, ohne_github: bool = False) -> 
         return 3
     try:
         fragen, luecken = _lies_live_bereit_antwort(antwort_pfad)
-        _uebersicht, beleg_luecken = belege_pruefen(repo, spec)
+        pruefer_luecken = list(luecken)
+        uebersicht, beleg_luecken = belege_pruefen(repo, spec)
+        uebersicht_map = {str(u["ticket"]): u for u in uebersicht}
         offene_folgen = [b for b in beleg_luecken if b.get("bestehende_folge")]
-        neue_beleg_luecken = [b for b in beleg_luecken if not b.get("bestehende_folge")]
+        neue_beleg_luecken: list[dict[str, Any]] = []
+        for bl in beleg_luecken:
+            if bl.get("bestehende_folge"):
+                continue
+            if _beleg_durch_pruefer_abgedeckt(bl, uebersicht_map, fragen, pruefer_luecken):
+                log.info(
+                    "Vorprüfung für Ticket #%s (offen) durch ausdrückliches Lese-Prüfer-Urteil abgedeckt.",
+                    bl.get("ticket"),
+                )
+                continue
+            neue_beleg_luecken.append(bl)
         for bl in neue_beleg_luecken:
             if not any(l["frage"] == "abnahme_belege" and l.get("ticket") == bl.get("ticket") for l in luecken):
                 luecken.append(bl)

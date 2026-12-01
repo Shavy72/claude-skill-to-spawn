@@ -39,6 +39,8 @@ MAX_WOERTER_TEIL1 = 40
 MIN_BILD_BREITE, MIN_BILD_HOEHE = 200, 120
 #: Zeichen je Zeile im Zeitstrahl (Umbruch statt Kappen).
 UMBRUCH = 32
+#: Teil-2-Folienarten, die ohne Bild gültig sind (Offenes, reine Test-Tickets, bildlose Tickets, #992).
+BILDLOSE_ARTEN = frozenset({"offenes", "bildlos", "test", "test-ticket"})
 TEIL_NAMEN = {
     "1": "Teil 1 · Neu für dich",
     "2": "Teil 2 · Details und Belege",
@@ -196,13 +198,28 @@ def _bild_uri(quelle: str) -> str:
     return f"data:image/{art};base64,{base64.b64encode(daten).decode()}"
 
 
+def _ist_bildlose_art(art: str | None) -> bool:
+    """Teil-2-Folienart, die ohne Bild erlaubt ist (Offenes, Test-Ticket, bildlos)."""
+    return str(art or "").strip().lower() in BILDLOSE_ARTEN
+
+
 def _folie(teil: int, f: dict[str, Any], *, bild_pflicht: bool) -> str:
     if bild_pflicht and not f.get("bild"):
         raise ValueError(f"Folie „{f.get('titel', '?')}“ braucht ein Bild (Teil {teil})")
-    art = f' data-art="{html.escape(f["art"])}"' if f.get("art") else ""
+    art_wert = str(f.get("art") or ("bildlos" if teil == 2 and f.get("bildlos") else "")).strip()
+    art = f' data-art="{html.escape(art_wert)}"' if art_wert else ""
     ticket_nr = str(f.get("ticket") or "").strip().lstrip("#")
     ticket_attr = f' data-ticket="{html.escape(ticket_nr)}"' if ticket_nr else ""
-    rubrik = f.get("rubrik") or ("Neu" if teil == 1 else "Offen" if f.get("art") == "offenes" else "Details")
+    standard_rubrik = (
+        "Neu"
+        if teil == 1
+        else "Offen"
+        if art_wert.lower() == "offenes"
+        else "Test"
+        if art_wert.lower() in ("test", "test-ticket")
+        else "Details"
+    )
+    rubrik = f.get("rubrik") or standard_rubrik
     bild = (
         f'<figure><img alt="{html.escape(f["titel"])}" src="{_bild_uri(f["bild"])}"></figure>' if f.get("bild") else ""
     )
@@ -333,7 +350,10 @@ def erzeuge(texte: dict[str, Any], eintraege: list[dict[str, str]]) -> str:
         f'<span class="rubrik">Rundschau</span><h2>{html.escape(titel)}</h2><p class="kern">{html.escape(datum)}</p></section>'
     )
     teil1 = [_folie(1, f, bild_pflicht=True) for f in texte["teil1"]]
-    teil2 = [_folie(2, f, bild_pflicht=f.get("art") != "offenes") for f in texte["teil2"]]
+    teil2 = [
+        _folie(2, f, bild_pflicht=not (_ist_bildlose_art(f.get("art")) or bool(f.get("bildlos"))))
+        for f in texte["teil2"]
+    ]
     schluss = (
         f'<section class="folie" data-teil="3" data-art="entscheidungen" data-label="{TEIL_NAMEN["3"]}">'
         f'<span class="rubrik">Bau-Verlauf</span><h2>Entscheidungen</h2>{_grafik(eintraege)}</section>'
@@ -589,8 +609,8 @@ def inhalt(text: str) -> dict[str, Any]:
 
 
 def _folie_fuer_ticket(f: dict[str, Any], nummer: str) -> bool:
-    """Gehört diese sichtbare Inhaltsfolie zu Ticket ``nummer`` (``data-ticket`` oder ``#<nr>`` im Text)?"""
-    if f["versteckt"] or f["teil"] not in ("1", "2") or f["art"] in ("titel", "offenes"):
+    """Gehört diese sichtbare Folie in Teil 1/2 zu Ticket ``nummer`` (``data-ticket`` oder ``#<nr>`` im Text)?"""
+    if f["versteckt"] or f["teil"] not in ("1", "2") or f["art"] == "titel":
         return False
     if f["ticket"] == nummer:
         return True
@@ -627,7 +647,8 @@ def pruefe(
         name = _norm(" ".join(f["text"]))[:30]
         if not f["h2"]:
             maengel.append(f"Folie „{name}“ (Teil {f['teil']}) ohne Überschrift.")
-        if f["art"] not in ("offenes", "titel"):
+        bild_befreit = f["art"] == "titel" or (f["teil"] == "2" and _ist_bildlose_art(f["art"]))
+        if not bild_befreit:
             bild = any(_uri_echt(s) for s in f["bilder"]) or any(v["formen"] for v in f["viz"])
             if not bild:
                 maengel.append(
@@ -651,7 +672,11 @@ def pruefe(
             if not nr:
                 continue
             passend = [f for f in leser.folien if _folie_fuer_ticket(f, nr)]
-            if not any(_hat_bild(f) for f in passend):
+            hat_bild_nachweis = any(_hat_bild(f) for f in passend)
+            hat_bildlos_nachweis = any(
+                f["teil"] == "2" and _ist_bildlose_art(f["art"]) and f["klickschritte"] > 0 for f in passend
+            )
+            if not hat_bild_nachweis and not hat_bildlos_nachweis:
                 maengel.append(f"Ticket #{nr}: Folie mit Bild fehlt in der Rundschau.")
             if not any(f["klickschritte"] > 0 for f in passend):
                 maengel.append(f"Ticket #{nr}: Klick-Schritte fehlen in der Rundschau.")
