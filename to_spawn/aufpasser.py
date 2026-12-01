@@ -106,13 +106,16 @@ from to_spawn import (
     eigener_handoff,
     gh,
     halt,
+    konsole,
     manifest,
+    pc_fenster,
     prozessbaum,
     sessions_datei,
     sitzung_env,
     spawn_exit,
     speicher,
     starter,
+    startstelle,
     ticket_zustand,
     tmux_aufruf,
     uebergabe_sichern,
@@ -392,6 +395,14 @@ CRON_MARKE = "# to-spawn aufpasser"
 CRON_TAKT = "*/15 * * * *"
 #: Datei im Zustandsordner, in die der Cron-Lauf schreibt (Aufpasser-Log für Menschen).
 CRON_LOG = "cron.out"
+#: Name der wiederkehrenden Windows-PC-Aufgabe in der Aufgabenplanung (#999).
+WINDOWS_AUFGABE_NAME = "to-spawn Aufpasser"
+#: Standard-Takt der Windows-PC-Aufpasser-Aufgabe in Minuten (≤ 10 min, sichert M5 ≤ 15 min, #999).
+WINDOWS_TAKT_MIN = 5
+#: Höchstzulässiger Takt der Windows-PC-Aufpasser-Aufgabe in Minuten (M5 ≤ 15 min, #999).
+WINDOWS_TAKT_MAX_MIN = 15
+#: Kurze Wartezeit (s) nach dem Öffnen eines ``wache``-Tabs am PC bis zur Sperr-Übernahme (#999).
+PC_WACHE_UEBERNAHME_WARTE_S = 0.6
 SKRIPT_STARTER = Path(__file__).resolve().parent.parent / "skripte" / "aufpasser.py"
 ARBEITS_MARKER = ("esc to interrupt",)
 #: Limit-Meldung im Fenster: zählt in :func:`arbeitet` mit, ist aber im ``bau``-Fenster
@@ -1948,6 +1959,80 @@ def cron_einrichten(
     return f"Cron eingerichtet: {zeile}"
 
 
+def _windows_takt_pruefen(takt_min: int) -> None:
+    """Prüft den Takt (1–15 min) der Windows-PC-Aufpasser-Aufgabe (M5 ≤ 15 min, #999)."""
+    if isinstance(takt_min, bool) or not isinstance(takt_min, int) or not 1 <= takt_min <= WINDOWS_TAKT_MAX_MIN:
+        raise ValueError(
+            f"Aufpasser-Takt muss zwischen 1 und {WINDOWS_TAKT_MAX_MIN} Minuten liegen, nicht {takt_min!r}"
+        )
+
+
+def windows_aufgabe_argumente(
+    zustand: Path | None = None,
+    *,
+    skript: Path = SKRIPT_STARTER,
+) -> str:
+    """Argumente für ``pythonw.exe`` in der Windows-Aufgabenplanung (#999)."""
+    basis = f'"{skript}"'
+    if zustand is not None and zustand.resolve() != zustand_standard().resolve():
+        return f'{basis} --zustand "{zustand.resolve()}"'
+    return basis
+
+
+def _windows_python(python: str | None = None) -> str:
+    """Python-Interpreter für die Windows-Aufgabenplanung (eigene Naht für Tests, #999)."""
+    return python or sys.executable
+
+
+def windows_aufgabe_pruefen(
+    *,
+    zustand: Path | None = None,
+    takt_min: int = WINDOWS_TAKT_MIN,
+    python: str | None = None,
+    name: str = WINDOWS_AUFGABE_NAME,
+    skript: Path = SKRIPT_STARTER,
+) -> bool:
+    """Prüft rein lesend, ob die Windows-PC-Aufpasser-Aufgabe passend eingerichtet ist (#999)."""
+    from to_spawn import taktgeber  # spät: taktgeber importiert aufpasser
+
+    _windows_takt_pruefen(takt_min)
+    py = _windows_python(python)
+    return taktgeber.windows_takt_aufgabe_pruefen(
+        name,
+        windows_aufgabe_argumente(zustand, skript=skript),
+        takt_min=takt_min,
+        python=py,
+        trocken=False,
+    )
+
+
+def windows_aufgabe_einrichten(
+    *,
+    zustand: Path | None = None,
+    takt_min: int = WINDOWS_TAKT_MIN,
+    trocken: bool = False,
+    python: str | None = None,
+    name: str = WINDOWS_AUFGABE_NAME,
+    skript: Path = SKRIPT_STARTER,
+) -> str:
+    """Richtet die wiederkehrende Windows-PC-Aufpasser-Aufgabe per ``schtasks`` idempotent ein (#999).
+
+    Läuft alle ``takt_min`` Minuten (Vorgabe: 5 min, höchstens 15 min) fensterlos über ``pythonw.exe``.
+    """
+    from to_spawn import taktgeber  # spät: taktgeber importiert aufpasser
+
+    _windows_takt_pruefen(takt_min)
+    py = _windows_python(python)
+    return taktgeber.windows_takt_aufgabe_einrichten(
+        name,
+        windows_aufgabe_argumente(zustand, skript=skript),
+        takt_min=takt_min,
+        titel=f"Aufpasser-Aufgabe (alle {takt_min} min)",
+        trocken=trocken,
+        python=py,
+    )
+
+
 # --- Der Aufpasser -----------------------------------------------------------
 
 
@@ -1997,14 +2082,13 @@ class Aufpasser:
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
-            "check": False,
             "timeout": timeout,
         }
         try:
             if start:
-                ergebnis = starter.starte(args, warten=True, **optionen)
+                ergebnis = starter.starte(args, warten=True, check=False, **optionen)
             else:
-                ergebnis = subprocess.run(args, **optionen, **prozessbaum.fensterlos())
+                ergebnis = subprocess.run(args, check=False, **optionen, **prozessbaum.fensterlos())
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"{' '.join(args[:4])}: Zeitgrenze {timeout:g} s überschritten") from None
         except FileNotFoundError as fehler:
@@ -4440,8 +4524,9 @@ class Aufpasser:
                 self.sitzung_pruefen(sitzung, spec, fenster, repo)
             except RuntimeError as fehler:
                 log.error("%s: Sitzung übersprungen: %s", sitzung, fehler)
-        if sys.platform == "win32" and not gesehen:
+        if (sys.platform == "win32" or pc_fenster.am_pc()) and not gesehen:
             self._pc_fertige_aufraeumen()
+            self._pc_aufseher_pruefen()
 
     def _pc_fertige_aufraeumen(self) -> None:
         """Windows-PC ohne tmux (#997): laufende ``bau.py``-/``agy``-/Tab-Prozesse geschlossener Tickets abräumen."""
@@ -4458,6 +4543,42 @@ class Aufpasser:
                 "beendet" if erg.erfolg else "fehlgeschlagen",
                 len(erg.beendete_pids),
                 ", trocken" if erg.trocken else "",
+            )
+
+    def _pc_aufseher_pruefen(self) -> None:
+        """Windows-PC ohne tmux (#999): toten/hängenden Aufseher aktiver Specs im ``wt``-Tab neu starten."""
+
+        def darf_starten(spec: int) -> bool:
+            schluessel = self._start_schluessel(str(spec), None)
+            starts = [t for t in self.stand.starts.get(schluessel, []) if self.jetzt - t < START_FENSTER_S]
+            return len(starts) < START_MAX
+
+        def start_merken(spec: int) -> None:
+            if not self.e.trocken:
+                schluessel = self._start_schluessel(str(spec), None)
+                self.stand.starts.setdefault(schluessel, []).append(self.jetzt)
+
+        try:
+            ergebnisse = pc_aufseher_pruefen(
+                self.e.repo,
+                hang_min=self.e.hang_min,
+                jetzt=self.jetzt,
+                heim=self.e.heim,
+                trocken=self.e.trocken,
+                start_pruefen=darf_starten,
+                start_merken=start_merken,
+            )
+        except Exception:  # PC-Aufseher-Prüfung darf den Aufpasser-Lauf nie kippen
+            log.exception("PC-Aufseher-Prüfung gescheitert")
+            return
+        for erg in ergebnisse:
+            (log.warning if erg.aktion == "fehler" else log.info)(
+                "PC-Aufseher #%d (%s): %s — %s%s",
+                erg.spec,
+                erg.repo,
+                erg.aktion,
+                erg.grund,
+                " (trocken)" if erg.trocken else "",
             )
 
 
@@ -4616,6 +4737,735 @@ def pc_fertige_aufraeumen(
     return ergebnisse
 
 
+# --- PC-Aufseher-Prüfung ohne tmux (Windows-PC, #999) ---------------------------
+
+_WACHE_SKRIPT_SPEC_RE = re.compile(r"(?:^|[\s\"'/\\])wache\.py[\"']?\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
+_WACHE_NICHT_LAUF_RE = re.compile(r"(?:^|\s)--(?:dry-run|print-prompt|abloesen)(?:[\s=]|$)", re.IGNORECASE)
+_WACHE_TAB_RE = re.compile(r"(?:wache\.py[\"']?|(?:^|[\s\"'])wache)\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
+_FILETIME_SCHWELLE_1970 = 116444736000000000
+
+
+@dataclass(frozen=True)
+class PcAufseherErgebnis:
+    """Ergebnis der Windows-PC-Aufpasser-Prüfung für den Aufseher einer Spec (#999)."""
+
+    repo: Path
+    spec: int
+    aktion: str
+    grund: str
+    resume: str = ""
+    beendete_pids: tuple[int, ...] = ()
+    trocken: bool = False
+
+
+def pc_wache_spec_aus_zeile(zeile: str) -> int | None:
+    """Spec-Nummer aus einer laufenden ``wache.py <S>``-Kommandozeile; sonst ``None`` (#999)."""
+    if not zeile or not zeile.strip() or prozessbaum.ist_wrapper_zeile(zeile) or _WACHE_NICHT_LAUF_RE.search(zeile):
+        return None
+    erstes = prozessbaum.erstes_befehlswort(zeile)
+    if prozessbaum.programm_name(erstes, windows=True) in prozessbaum.SHELL_WRAPPER_NAMEN:
+        return None
+    treffer = _WACHE_SKRIPT_SPEC_RE.search(zeile)
+    return int(treffer.group(1)) if treffer else None
+
+
+def pc_wache_pids(prozesse: Mapping[int, tuple[int, str, int]], spec: int | str) -> tuple[int, ...]:
+    """Laufende ``wache.py <spec>``-PIDs aus einer Prozessliste (ohne Shell-Wrapper, #999)."""
+    ziel = int(spec)
+    return tuple(
+        sorted(pid for pid, (_eltern, zeile, _start) in prozesse.items() if pc_wache_spec_aus_zeile(zeile) == ziel)
+    )
+
+
+def _pc_wache_tab_spec_aus_zeile(zeile: str) -> int | None:
+    if not zeile or not zeile.strip():
+        return None
+    erstes = prozessbaum.erstes_befehlswort(zeile)
+    if prozessbaum.programm_name(erstes, windows=True) not in prozessbaum.TAB_SHELL_NAMEN:
+        return None
+    treffer = _WACHE_TAB_RE.search(zeile)
+    return int(treffer.group(1)) if treffer else None
+
+
+def _pc_kinder_karte(prozesse: Mapping[int, tuple[int, str, int]]) -> dict[int, list[int]]:
+    kinder: dict[int, list[int]] = {}
+    for pid, (eltern, _zeile, start) in prozesse.items():
+        if pid == eltern or eltern not in prozesse:
+            continue
+        eltern_start = prozesse[eltern][2]
+        if start and eltern_start and eltern_start > start:
+            continue
+        kinder.setdefault(eltern, []).append(pid)
+    return kinder
+
+
+def _pc_wache_teilbaum(
+    prozesse: Mapping[int, tuple[int, str, int]],
+    wache_pids: Sequence[int],
+    spec: int,
+    ausschliessen: set[int],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Liefert ``(wurzeln, alle_pids)`` eines laufenden ``wache.py <spec>``-Baums samt exklusivem Tab-``pwsh``."""
+    kinder = _pc_kinder_karte(prozesse)
+    wache_menge = {p for p in wache_pids if p not in ausschliessen}
+
+    def _ist_beiwerk(k_pid: int) -> bool:
+        zeile = prozesse.get(k_pid, (0, "", 0))[1].lower()
+        return any(b in zeile for b in prozessbaum.TAB_BEIWERK)
+
+    aussen: list[int] = []
+    for w_pid in sorted(wache_menge):
+        hat_wache_vorfahr = False
+        aktuell = w_pid
+        besucht = {w_pid}
+        while aktuell in prozesse:
+            eltern = prozesse[aktuell][0]
+            if eltern in besucht or eltern not in prozesse:
+                break
+            besucht.add(eltern)
+            if eltern in wache_menge:
+                hat_wache_vorfahr = True
+                break
+            aktuell = eltern
+        if not hat_wache_vorfahr:
+            aussen.append(w_pid)
+
+    wurzeln: list[int] = []
+    for w_pid in aussen:
+        eltern = prozesse[w_pid][0]
+        if (
+            eltern in prozesse
+            and eltern not in ausschliessen
+            and w_pid in kinder.get(eltern, [])
+            and _pc_wache_tab_spec_aus_zeile(prozesse[eltern][1]) == spec
+        ):
+            neben = [k for k in kinder.get(eltern, []) if k != w_pid and not _ist_beiwerk(k)]
+            if not neben:
+                if eltern not in wurzeln:
+                    wurzeln.append(eltern)
+                continue
+        if w_pid not in wurzeln:
+            wurzeln.append(w_pid)
+
+    alle: list[int] = []
+    gesehen: set[int] = set()
+    for wurzel in wurzeln:
+        offen = [wurzel]
+        while offen:
+            aktuell = offen.pop(0)
+            if aktuell in gesehen or aktuell in ausschliessen:
+                continue
+            gesehen.add(aktuell)
+            alle.append(aktuell)
+            offen.extend(sorted(kinder.get(aktuell, [])))
+    return tuple(wurzeln), tuple(alle)
+
+
+def _pc_unix_startzeit(roh_start: int) -> float | None:
+    """Konvertiert eine Windows-FILETIME (nach 1970) in Unix-Sekunden; sonst ``None``."""
+    if roh_start > _FILETIME_SCHWELLE_1970:
+        return pc_fenster._unix(roh_start)
+    return None
+
+
+def _pc_wache_haengt(
+    repo: Path,
+    spec: int,
+    wache_pids: Sequence[int],
+    prozesse: Mapping[int, tuple[int, str, int]],
+    *,
+    jetzt: float,
+    hang_min: float,
+    heim: Path,
+) -> tuple[bool, str]:
+    """Prüft ohne tmux fail-closed, ob ein laufender ``wache.py <spec>`` seit ≥ ``hang_min`` hängt (#999)."""
+    grenze_min = max(float(hang_min), float(HANG_MIN_UNTERGRENZE))
+    grenze_s = grenze_min * 60.0
+    kinder = _pc_kinder_karte(prozesse)
+
+    def _nachkommen(pid: int) -> list[int]:
+        raus: list[int] = []
+        offen = list(kinder.get(pid, []))
+        gesehen: set[int] = set()
+        while offen:
+            k = offen.pop(0)
+            if k in gesehen:
+                continue
+            gesehen.add(k)
+            raus.append(k)
+            offen.extend(kinder.get(k, []))
+        return raus
+
+    # 1) Läuft ein aktiver Claude-/Werkzeug-Prozess im Baum → nie als hängend werten
+    sessions_ordner = heim / ".claude" / "sessions"
+    proc_pfad = Path("/proc") if sys.platform != "win32" else None
+    for w_pid in wache_pids:
+        start_w = _pc_unix_startzeit(prozesse.get(w_pid, (0, "", 0))[2])
+        if start_w is not None and (jetzt - start_w) < grenze_s:
+            return False, ""
+        for kind in _nachkommen(w_pid):
+            info = speicher.session_json_lesen(kind, sessions_ordner, proc_pfad)
+            if info is not None and info.get("status") == "busy":
+                return False, ""
+            zeile = prozesse.get(kind, (0, "", 0))[1]
+            if werkzeug.ist_session_zeile(zeile, windows=True):
+                start_s = _pc_unix_startzeit(prozesse.get(kind, (0, "", 0))[2])
+                if start_s is not None and (jetzt - start_s) < grenze_s:
+                    return False, ""
+                if start_s is not None and any(
+                    (t := _pc_unix_startzeit(prozesse.get(enkel, (0, "", 0))[2])) is not None
+                    and (t - start_s) >= pc_fenster.WERKZEUG_NACH_S
+                    for enkel in _nachkommen(kind)
+                ):
+                    return False, ""
+
+    # 2) Aktivitäts-Zeitstempel aus Transkript, wache_<S>.log und stand-<S>.jsonl sammeln
+    zeiten: list[float] = []
+    kandidaten_dateien: list[Path] = [
+        repo / ".to-spawn" / f"wache_{spec}.log",
+        heim / ".local" / "state" / "to-spawn" / "aufseher" / f"stand-{spec}.jsonl",
+    ]
+    gemerkt = sessions_datei.lesen(repo, f"wache-{spec}")
+    if gemerkt and gemerkt.get("session_id"):
+        sid = str(gemerkt["session_id"])
+        cwd = Path(str(gemerkt.get("cwd") or repo))
+        if not cwd.is_dir():
+            cwd = repo
+        ordner = transkript_ordner(cwd, heim)
+        kandidaten_dateien.append(ordner / f"{sid}.jsonl")
+        sub_ordner = ordner / sid / "subagents"
+        if sub_ordner.is_dir():
+            kandidaten_dateien.extend(sub_ordner.glob("*.jsonl"))
+
+    for datei in kandidaten_dateien:
+        try:
+            zeiten.append(datei.stat().st_mtime)
+        except OSError:
+            continue
+
+    if not zeiten:
+        return False, ""
+    still_s = max(0.0, jetzt - max(zeiten))
+    if still_s >= grenze_s:
+        return True, f"seit {int(still_s // 60)} min still (≥ {int(grenze_min)} min)"
+    return False, ""
+
+
+def pc_kandidaten_repos(repo: Path | None = None) -> list[Path]:
+    """Repos, die der Windows-PC-Aufpasser prüft: explizites ``repo`` oder alle aus ``config.maschine()``."""
+    if repo is not None:
+        aufgeloest = repo.resolve()
+        return [aufgeloest] if aufgeloest.is_dir() else []
+    repos: list[Path] = []
+    gesehen: set[Path] = set()
+    for eintrag in config.maschine().get("repos", []):
+        roh = str(eintrag.get("pfad") or "").strip()
+        if not roh:
+            continue
+        pfad = Path(roh).expanduser()
+        if not pfad.is_dir():
+            continue
+        echt = pfad.resolve()
+        if echt not in gesehen:
+            gesehen.add(echt)
+            repos.append(echt)
+    return repos
+
+
+def pc_aktive_specs(
+    repo: Path,
+    *,
+    prozesse: Mapping[int, tuple[int, str, int]] | None = None,
+) -> list[int]:
+    """Aktive Specs eines Repos am Windows-PC ohne tmux (Sessions-/Log-/Auswahl-Marker oder laufende ``bau.py``)."""
+    kandidaten: set[int] = set()
+    lokal = repo / ".to-spawn"
+    if lokal.is_dir():
+        for muster, praefix in (
+            ("wache_*.log", "wache_"),
+            ("auswahl-*.json", "auswahl-"),
+        ):
+            for datei in lokal.glob(muster):
+                stamm = datei.stem.removeprefix(praefix)
+                if stamm.isdigit():
+                    kandidaten.add(int(stamm))
+        sitzungen_dir = lokal / "sessions"
+        if sitzungen_dir.is_dir():
+            for datei in sitzungen_dir.glob("wache-*.json"):
+                stamm = datei.stem.removeprefix("wache-")
+                if stamm.isdigit():
+                    kandidaten.add(int(stamm))
+
+    if prozesse:
+        laufende_tickets = set(prozessbaum.ticket_bau_prozesse(prozesse))
+        if laufende_tickets:
+            for spec_str in manifest.alle_manifeste(repo):
+                if not spec_str.isdigit():
+                    continue
+                if laufende_tickets.intersection(manifest.ticket_nummern(repo, spec_str)):
+                    kandidaten.add(int(spec_str))
+    return sorted(kandidaten)
+
+
+def _pc_offene_tickets(spec: int, repo: Path, gh_repo: str) -> dict[int, dict[str, Any]] | None:
+    """Offene Unter-Tickets einer Spec (Sub-Issues + Manifest-Tickets); unlesbar → ``None`` (fail-closed)."""
+    if not gh_repo:
+        return None
+    liste = capo.kinder(gh_repo, spec)
+    if liste is None:
+        return None
+    bekannt: set[int] = set()
+    offen: dict[int, dict[str, Any]] = {}
+    for eintrag in liste:
+        try:
+            nr = int(eintrag["number"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        bekannt.add(nr)
+        if not ticket_zustand.endgueltig_zu(eintrag):
+            offen[nr] = dict(eintrag)
+    for nummer in manifest.ticket_nummern(repo, spec):
+        if nummer in bekannt:
+            continue
+        daten = ticket_zustand.lesen(nummer, repo)
+        if daten is None:
+            continue
+        if not ticket_zustand.endgueltig_zu(daten):
+            offen[nummer] = {"number": nummer, **daten}
+    return offen
+
+
+def _pc_sperre_belegt(sperr_pfad: Path) -> bool:
+    with _sperre.halte(sperr_pfad) as frei:
+        return not frei
+
+
+def _pc_wache_resume_id(repo: Path, spec: int, heim: Path) -> tuple[str | None, bool]:
+    """``(session_id | None, laeuft_schon)`` aus ``.to-spawn/sessions/wache-<S>.json`` + Transkript-Prüfung."""
+    daten = sessions_datei.lesen(repo, f"wache-{spec}")
+    if not daten:
+        return None, False
+    sid = str(daten["session_id"])
+    if session_laeuft_schon(sid, heim) is not None:
+        return None, True
+    cwd = Path(str(daten.get("cwd") or repo))
+    if not cwd.is_dir():
+        cwd = repo
+    transkript = transkript_ordner(cwd, heim) / f"{sid}.jsonl"
+    if not transkript.is_file():
+        return None, False
+    return sid, False
+
+
+def _pc_wache_python(repo: Path, python: str | None = None) -> str:
+    """Konsolen-Python für einen sichtbaren ``wache <S>``-Tab (nie ``pythonw.exe``, #999)."""
+    if python:
+        kandidat = Path(python)
+        if kandidat.name.lower() == "pythonw.exe":
+            konsole_py = kandidat.with_name("python.exe")
+            return str(konsole_py) if konsole_py.is_file() else "python"
+        return python
+    venv = repo / ".venv" / "Scripts" / "python.exe"
+    if venv.is_file():
+        return str(venv)
+    return "python"
+
+
+def pc_wache_wt_befehl(
+    repo: Path,
+    spec: int | str,
+    *,
+    resume: str | None = None,
+    python: str | None = None,
+) -> list[str]:
+    """argv für einen Windows-Terminal-Tab ``wache <S>`` ohne tmux (#999).
+
+    Kein ``;`` im ``-Command``-Text (``wt`` trennt Tabs an ``;``). Bei Exit 0 schließt der
+    Tab von selbst; bei Fehler ≠ 0 hält ``-NoExit`` ihn offen (wie ``spawn.wt_tab_befehl``).
+    """
+    repo_wache = repo / "scripts" / "wache.py"
+    skript = repo_wache if repo_wache.is_file() else (config.skill_ordner() / "skripte" / "wache.py")
+    skript_q = str(skript).replace("'", "''")
+    py = _pc_wache_python(repo, python)
+    py_teil = f"& '{py.replace(chr(39), chr(39) * 2)}'" if py != "python" else "python"
+    innen = f"{py_teil} '{skript_q}' {int(spec)}"
+    if resume:
+        sauber = resume.replace(";", "").replace("'", "''").strip()
+        if sauber:
+            innen += f" --resume '{sauber}'"
+    innen += " && & { if ($LASTEXITCODE -eq 0) { exit 0 } }"
+    vorspann_teile: list[str] = []
+    if not repo_wache.is_file():
+        vorspann_teile.append(sitzung_env._pwsh_env_setzen("TO_SPAWN_REPO", str(repo)))
+    vorspann = sitzung_env.pwsh_vorspann(repo)
+    if vorspann:
+        vorspann_teile.append(vorspann)
+    if vorspann_teile:
+        innen = " && ".join([*vorspann_teile, innen])
+    return [
+        "wt",
+        "-w",
+        "0",
+        "new-tab",
+        "--title",
+        f"wache {int(spec)}",
+        "-d",
+        str(repo),
+        "pwsh",
+        "-NoExit",
+        "-Command",
+        innen,
+    ]
+
+
+def pc_wache_tab_starten(repo: Path, spec: int | str, *, resume: str | None = None) -> None:
+    """Öffnet den sichtbaren Windows-Terminal-Tab ``wache <S>`` (``wt`` selbst fensterlos, #999).
+
+    :class:`OSError`, wenn ``wt`` fehlt oder mit Exit ≠ 0 endet.
+    """
+    befehl = pc_wache_wt_befehl(repo, spec, resume=resume)
+    log.info("Neuer Aufseher-Tab: %s", befehl)
+    ersatz = pc_fenster.subprocess._ersatz_run()
+    if ersatz is not None:
+        argv = [str(teil) for teil in befehl]
+        if starter.unter_test():
+            argv = starter._nur_attrappe(argv)
+        erg = ersatz(
+            argv,
+            cwd=str(repo),
+            capture_output=True,
+            **konsole.UNTERPROZESS_TEXT,
+            check=False,
+            **{**prozessbaum.fensterlos(), **prozessbaum.ohne_fenster()},
+        )
+    else:
+        erg = starter.starte(
+            befehl,
+            cwd=repo,
+            capture_output=True,
+            **konsole.UNTERPROZESS_TEXT,
+            check=False,
+            warten=True,
+            **prozessbaum.ohne_fenster(),
+        )
+    if erg.returncode != 0:
+        raise OSError(f"wt Exit {erg.returncode}: {(erg.stderr or '').strip() or 'ohne Meldung'}")
+
+
+def pc_aufseher_pruefen(
+    repo: Path | None = None,
+    *,
+    specs: Iterable[int] | None = None,
+    prozesse: Mapping[int, tuple[int, str, int]] | None = None,
+    offene_tickets_fn: Callable[[int, Path], Mapping[int, Mapping[str, Any]] | None] | None = None,
+    tab_starten: Callable[[Path, int, str | None], None] | None = None,
+    beenden: Callable[[int, Sequence[int]], bool] | None = None,
+    start_pruefen: Callable[[int], bool] | None = None,
+    start_merken: Callable[[int], None] | None = None,
+    hang_min: float = HANG_MIN,
+    jetzt: float | None = None,
+    heim: Path | None = None,
+    trocken: bool = False,
+    gh_repo: str = "",
+    uebernahme_warte_s: float = PC_WACHE_UEBERNAHME_WARTE_S,
+) -> list[PcAufseherErgebnis]:
+    """Prüft ohne tmux, ob der Aufseher (``wache.py``) aktiver Specs läuft, und startet ihn im ``wt``-Tab neu (#999).
+
+    Funktioniert am Windows-PC (und in Linux-Tests mit simulierter Prozessliste):
+    - Prüft je aktiver Spec zuerst Halt, Teil-Start-Auswahl (``wache_erlaubt``) und offene Tickets (fail-closed).
+    - Schützt mit nicht-blockierender OS-Neustart-Sperre + ``wache-<S>``-Sperre + Prozessliste gegen Doppelstart.
+    - Erkennt hängende Aufseher (still ≥ ``hang_min``), beendet deren Prozessbaum sauber vor dem Neustart
+      und bricht ohne Doppelstart ab, falls das Beenden scheitert.
+    - Startet genau einen neuen ``wt``-Tab ``wache <S>`` (fensterloser ``wt``-Aufruf, mit ``--resume`` bei
+      vorhandenem Transkript).
+    """
+    jetzt_zeit = time.time() if jetzt is None else float(jetzt)
+    heim_ordner = heim or config.heim_ordner()
+    liste = prozesse if prozesse is not None else prozessbaum.prozesse()
+    eigene = prozessbaum.eigene_pids()
+    repos = pc_kandidaten_repos(repo)
+
+    ergebnisse: list[PcAufseherErgebnis] = []
+    for ziel_repo in repos:
+        ziel_specs = (
+            sorted({int(s) for s in specs}) if specs is not None else pc_aktive_specs(ziel_repo, prozesse=liste)
+        )
+        if not ziel_specs:
+            continue
+        repo_slug = gh_repo or gh.repo_aus_origin(ziel_repo, fallback="")
+        angehalten = halt.pruefen(ziel_repo, aufheben=not trocken, wer="aufpasser")
+        for spec in ziel_specs:
+            if angehalten is not None:
+                ergebnisse.append(
+                    PcAufseherErgebnis(
+                        ziel_repo, spec, "uebersprungen", f"Spec angehalten: {angehalten.text()}", trocken=trocken
+                    )
+                )
+                continue
+            auswahl_stand = auswahl.lesen(ziel_repo, spec)
+            if not auswahl.wache_erlaubt(ziel_repo, spec, auswahl=auswahl_stand, gelesen=True):
+                ergebnisse.append(
+                    PcAufseherErgebnis(
+                        ziel_repo,
+                        spec,
+                        "uebersprungen",
+                        f"Aufseher laut Auswahl nicht auf diesem Rechner ({auswahl.beschreibung(auswahl_stand)})",
+                        trocken=trocken,
+                    )
+                )
+                continue
+            offen = (
+                offene_tickets_fn(spec, ziel_repo)
+                if offene_tickets_fn is not None
+                else _pc_offene_tickets(spec, ziel_repo, repo_slug)
+            )
+            if offen is None:
+                ergebnisse.append(
+                    PcAufseherErgebnis(
+                        ziel_repo,
+                        spec,
+                        "uebersprungen",
+                        "offene Tickets nicht lesbar (fail-closed)",
+                        trocken=trocken,
+                    )
+                )
+                continue
+            offen_hier = {
+                n: t
+                for n, t in offen.items()
+                if auswahl.ticket_erlaubt(ziel_repo, spec, n, auswahl=auswahl_stand, gelesen=True)
+            }
+            if not offen_hier:
+                ergebnisse.append(
+                    PcAufseherErgebnis(ziel_repo, spec, "uebersprungen", "keine offenen Tickets", trocken=trocken)
+                )
+                continue
+
+            wache_sperre = startstelle.sperr_datei(f"wache-{spec}", repo_slug)
+            neustart_sperre = wache_sperre.with_suffix(".neustart.lock")
+            with _sperre.halte(neustart_sperre) as frei:
+                if not frei:
+                    ergebnisse.append(
+                        PcAufseherErgebnis(
+                            ziel_repo,
+                            spec,
+                            "uebersprungen",
+                            "paralleler Aufseher-Neustart läuft bereits",
+                            trocken=trocken,
+                        )
+                    )
+                    continue
+
+                wache_pids = pc_wache_pids(liste, spec)
+                war_haengend = False
+                beendete: tuple[int, ...] = ()
+                anlass = "tot/fehlt"
+
+                if wache_pids:
+                    haengt, haengt_grund = _pc_wache_haengt(
+                        ziel_repo,
+                        spec,
+                        wache_pids,
+                        liste,
+                        jetzt=jetzt_zeit,
+                        hang_min=hang_min,
+                        heim=heim_ordner,
+                    )
+                    if not haengt:
+                        ergebnisse.append(
+                            PcAufseherErgebnis(
+                                ziel_repo,
+                                spec,
+                                "laeuft",
+                                f"Aufseher läuft (PIDs {', '.join(str(p) for p in wache_pids)})",
+                                trocken=trocken,
+                            )
+                        )
+                        continue
+                    wurzeln, alle_pids = _pc_wache_teilbaum(liste, wache_pids, spec, eigene)
+                    if trocken:
+                        ergebnisse.append(
+                            PcAufseherErgebnis(
+                                ziel_repo,
+                                spec,
+                                "neugestartet_haengt",
+                                f"[trocken] würde hängenden Aufseher ({haengt_grund}) beenden und im Tab „wache {spec}“ neu starten",
+                                beendete_pids=alle_pids,
+                                trocken=True,
+                            )
+                        )
+                        continue
+                    if start_pruefen is not None and not start_pruefen(spec):
+                        ergebnisse.append(
+                            PcAufseherErgebnis(
+                                ziel_repo,
+                                spec,
+                                "uebersprungen",
+                                f"Start-Obergrenze ({START_MAX} Starts in {START_FENSTER_S // 3600} h) erreicht",
+                            )
+                        )
+                        continue
+                    ok_beendet = bool(wurzeln)
+                    for wurzel in wurzeln:
+                        if beenden is not None:
+                            ok_beendet = bool(beenden(wurzel, alle_pids)) and ok_beendet
+                        else:
+                            kinder_rest = [p for p in alle_pids if p != wurzel]
+                            ok_beendet = (
+                                prozessbaum.baum_beenden(wurzel, frist_s=5.0, hart_s=2.0, bekannte_kinder=kinder_rest)
+                                and ok_beendet
+                            )
+                    if not ok_beendet:
+                        ergebnisse.append(
+                            PcAufseherErgebnis(
+                                ziel_repo,
+                                spec,
+                                "fehler",
+                                f"hängender Aufseher ({haengt_grund}) konnte nicht beendet werden — kein Doppelstart",
+                                beendete_pids=alle_pids,
+                            )
+                        )
+                        continue
+                    if beenden is None and _pc_sperre_belegt(wache_sperre):
+                        ergebnisse.append(
+                            PcAufseherErgebnis(
+                                ziel_repo,
+                                spec,
+                                "fehler",
+                                f"Aufseher-Sperre nach Beenden noch belegt ({haengt_grund}) — kein Doppelstart",
+                                beendete_pids=alle_pids,
+                            )
+                        )
+                        continue
+                    war_haengend = True
+                    beendete = alle_pids
+                    anlass = f"hängend ({haengt_grund})"
+                else:
+                    if _pc_sperre_belegt(wache_sperre):
+                        ergebnisse.append(
+                            PcAufseherErgebnis(
+                                ziel_repo,
+                                spec,
+                                "laeuft",
+                                "Aufseher-Sperre belegt — kein Doppelstart",
+                                trocken=trocken,
+                            )
+                        )
+                        continue
+                    if start_pruefen is not None and not start_pruefen(spec):
+                        ergebnisse.append(
+                            PcAufseherErgebnis(
+                                ziel_repo,
+                                spec,
+                                "uebersprungen",
+                                f"Start-Obergrenze ({START_MAX} Starts in {START_FENSTER_S // 3600} h) erreicht",
+                                trocken=trocken,
+                            )
+                        )
+                        continue
+
+                resume_sid, laeuft_schon = _pc_wache_resume_id(ziel_repo, spec, heim_ordner)
+                if not war_haengend and laeuft_schon:
+                    ergebnisse.append(
+                        PcAufseherErgebnis(
+                            ziel_repo,
+                            spec,
+                            "laeuft",
+                            "Aufseher-Gespräch läuft bereits außerhalb — kein Doppelstart",
+                            trocken=trocken,
+                        )
+                    )
+                    continue
+
+                if tab_starten is None and not pc_fenster.wt_verfuegbar():
+                    ergebnisse.append(
+                        PcAufseherErgebnis(
+                            ziel_repo,
+                            spec,
+                            "fehler",
+                            "Windows Terminal (wt) fehlt — kein unsichtbarer Hintergrundstart am PC",
+                            beendete_pids=beendete,
+                            trocken=trocken,
+                        )
+                    )
+                    continue
+
+                if trocken:
+                    ergebnisse.append(
+                        PcAufseherErgebnis(
+                            ziel_repo,
+                            spec,
+                            "gestartet",
+                            f"[trocken] würde Tab „wache {spec}“ starten ({anlass})",
+                            resume=resume_sid or "",
+                            beendete_pids=beendete,
+                            trocken=True,
+                        )
+                    )
+                    continue
+
+                try:
+                    if tab_starten is not None:
+                        tab_starten(ziel_repo, spec, resume_sid)
+                    else:
+                        pc_wache_tab_starten(ziel_repo, spec, resume=resume_sid)
+                except OSError as fehler:
+                    ergebnisse.append(
+                        PcAufseherErgebnis(
+                            ziel_repo,
+                            spec,
+                            "fehler",
+                            f"Tab-Start fehlgeschlagen: {fehler}",
+                            resume=resume_sid or "",
+                            beendete_pids=beendete,
+                        )
+                    )
+                    continue
+
+                if start_merken is not None:
+                    start_merken(spec)
+
+                # Kurz warten, bis der gestartete Aufseher seine Sperre übernimmt (nur bei echtem Tab-Start).
+                if tab_starten is None and uebernahme_warte_s > 0 and pc_fenster.subprocess._ersatz_run() is None:
+                    frist = time.monotonic() + uebernahme_warte_s
+                    while time.monotonic() < frist:
+                        if _pc_sperre_belegt(wache_sperre):
+                            break
+                        time.sleep(0.1)
+
+                aktion = "neugestartet_haengt" if war_haengend else "gestartet"
+                wie = f"mit Gespräch {resume_sid[:8]}… fortgesetzt" if resume_sid else "gestartet"
+                grund_text = f"Aufseher #{spec} ({anlass}) im Tab „wache {spec}“ {wie}"
+                try:
+                    commit_wert = bau_log.git_kopf_kurz(ziel_repo, None)
+                    bau_log.schreibe(
+                        "start",
+                        repo=ziel_repo,
+                        ticket=spec,
+                        wer="aufpasser",
+                        was=grund_text,
+                        session=resume_sid or f"wache-{spec}",
+                        commit=commit_wert,
+                        grund=f"PC-Aufpasser: {anlass}",
+                        kontextstand=bau_log.kontextstand_aktuell(ziel_repo, spec),
+                        ausloeser="pc_aufseher_pruefen",
+                        idempotenz_schluessel=f"start:pc-aufpasser:{spec}:{aktion}:{resume_sid or 'frisch'}:{int(jetzt_zeit // 60)}",
+                    )
+                except (OSError, ValueError, TimeoutError) as fehler:
+                    log.warning("PC-Aufseher #%d: Ereignis-Protokoll nicht geschrieben: %s", spec, fehler)
+                ergebnisse.append(
+                    PcAufseherErgebnis(
+                        ziel_repo,
+                        spec,
+                        aktion,
+                        grund_text,
+                        resume=resume_sid or "",
+                        beendete_pids=beendete,
+                    )
+                )
+    return ergebnisse
+
+
 # --- Kommandozeile -------------------------------------------------------------
 
 
@@ -4687,10 +5537,15 @@ def lauf_mit_args(args: argparse.Namespace) -> int:
     if args.cron_einrichten:
         handler = _logging_einrichten(zustand, args.trocken)
         try:
-            print(cron_einrichten(zustand, trocken=args.trocken))
+            if pc_fenster.am_pc():
+                ausgabe = windows_aufgabe_einrichten(zustand=args.zustand, trocken=args.trocken)
+            else:
+                ausgabe = cron_einrichten(zustand, trocken=args.trocken)
+            if sys.stdout is not None:
+                print(ausgabe)
             return 0
-        except RuntimeError as fehler:
-            log.error("Cron einrichten: %s", fehler)
+        except (RuntimeError, ValueError) as fehler:
+            log.error("Cron/Windows-Aufgabe einrichten: %s", fehler)
             return 1
         finally:
             log.removeHandler(handler)
