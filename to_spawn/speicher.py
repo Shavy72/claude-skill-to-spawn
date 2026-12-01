@@ -62,6 +62,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Collection
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -1146,8 +1147,21 @@ def auf_platz_warten(
         schlafen(takt_s)
 
 
+def _windows_eigenes_repo(konfig: dict[str, Any] | None) -> Path | None:
+    """Repo-Wurzel aus ``konfig`` (``config.Konfig``) für den Windows-Start-Check (#1003)."""
+    if isinstance(konfig, config.Konfig) and konfig.datei is not None:
+        return konfig.datei.parent.parent
+    return None
+
+
 def _platte_pruefen(
-    loeschen: bool = True, nur_messen: bool = False, *, synchron_nur_bei_sperre: bool = False
+    loeschen: bool = True,
+    nur_messen: bool = False,
+    *,
+    synchron_nur_bei_sperre: bool = False,
+    zeitlimit_s: float | None = None,
+    nur_tickets: Collection[int] | None = None,
+    nur_repo: Path | None = None,
 ) -> tuple[bool, str]:
     """Start-Check der Platte — die Entscheidung trifft der Hausmeister (#1369).
 
@@ -1155,11 +1169,18 @@ def _platte_pruefen(
     ``nur_messen=True``: kein Rundgang (#617), nur Urteil aus der Messung.
     ``synchron_nur_bei_sperre=True`` (#781): synchrones Aufräumen nur, wenn die Platte
     tatsächlich sperrt — sonst blockiert der Start nicht durch einen Rundgang.
+    ``zeitlimit_s``/``nur_tickets``/``nur_repo`` (#1003): enge Zeitgrenze und Eingrenzung
+    auf Worktrees der aktuellen Spec bzw. des eigenen Repos unter Windows.
     """
     from to_spawn import hausmeister  # spät: hausmeister → aufpasser → speicher
 
     return hausmeister.start_erlaubt(
-        loeschen=loeschen, nur_messen=nur_messen, synchron_nur_bei_sperre=synchron_nur_bei_sperre
+        loeschen=loeschen,
+        nur_messen=nur_messen,
+        synchron_nur_bei_sperre=synchron_nur_bei_sperre,
+        zeitlimit_s=zeitlimit_s,
+        nur_tickets=nur_tickets,
+        nur_repo=nur_repo,
     )
 
 
@@ -1176,6 +1197,8 @@ def _platte_sperrt() -> bool:
 
 
 AUFRAEUM_ABSTAND_S = 600  # #617: so lange gilt „dieser Start hat schon geräumt“
+#: Optionale Konfig aus :func:`cli` für :func:`_platte_je_start` (hält dessen 1-Argument-Signatur stabil, #1003).
+_START_KONFIG: ContextVar[dict[str, Any] | None] = ContextVar("speicher_start_konfig", default=None)
 
 
 def _stempel(sitzung: str) -> Path:
@@ -1185,10 +1208,15 @@ def _stempel(sitzung: str) -> Path:
     return hausmeister._log_pfad().parent / f"start-geraeumt-{name}.stempel"
 
 
-def _platte_je_start(sitzung: str | None) -> tuple[bool, str]:
+def _platte_je_start(sitzung: str | None, konfig: dict[str, Any] | None = None) -> tuple[bool, str]:
     """Hausmeister räumt höchstens einmal je Start (#617): hat diese Sitzung vor kurzem
     geräumt (Stempel jünger als :data:`AUFRAEUM_ABSTAND_S`), misst die Prüfung nur und
-    räumt erst bei „voll“ erneut. Stempel unlesbar/unschreibbar ⇒ wie bisher räumen."""
+    räumt erst bei „voll“ erneut. Stempel unlesbar/unschreibbar ⇒ wie bisher räumen.
+
+    Unter Windows (#1003) läuft der Hausmeister-Start-Check nur über Worktrees der
+    aktuellen Spec (bzw. des eigenen Repos) und mit enger Gesamt-Zeitgrenze
+    (:data:`hausmeister.START_ZEITLIMIT_S`); Linux bleibt unverändert.
+    """
     if sitzung:
         try:
             stempel = _stempel(sitzung)
@@ -1198,7 +1226,19 @@ def _platte_je_start(sitzung: str | None) -> tuple[bool, str]:
                     return ok, grund
         except OSError:
             pass
-    ergebnis = _platte_pruefen()
+    from to_spawn import hausmeister  # spät: hausmeister → aufpasser → speicher
+
+    if sys.platform == "win32" or hausmeister._ist_windows():
+        effektiv_konfig = konfig if konfig is not None else _START_KONFIG.get()
+        win_tickets, _ = _windows_spec_kontext(effektiv_konfig, sitzung)
+        win_repo = _windows_eigenes_repo(effektiv_konfig)
+        ergebnis = _platte_pruefen(
+            zeitlimit_s=hausmeister.START_ZEITLIMIT_S,
+            nur_tickets=win_tickets,
+            nur_repo=win_repo,
+        )
+    else:
+        ergebnis = _platte_pruefen()
     if sitzung:
         try:
             stempel = _stempel(sitzung)
@@ -1282,7 +1322,14 @@ def cli(
     if nur_staffel:
         print(staffel_s(konfig))
         return 0
-    platte_ok, platte_grund = _platte_pruefen(loeschen=False) if trocken else _platte_je_start(sitzung)
+    if trocken:
+        platte_ok, platte_grund = _platte_pruefen(loeschen=False)
+    else:
+        konfig_token = _START_KONFIG.set(konfig)
+        try:
+            platte_ok, platte_grund = _platte_je_start(sitzung)
+        finally:
+            _START_KONFIG.reset(konfig_token)
     if not platte_ok:
         print(platte_grund)
         return EXIT_PLATTE

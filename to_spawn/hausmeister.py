@@ -140,7 +140,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -417,6 +417,14 @@ PT_RESTE_ALTER_S = 3600
 PT_RESTE_ALTER_KNAPP_S = 600
 #: Läuft gerade :func:`_start_pruefen`? Dann schreibt :func:`_alle_ordner` keine doppelte Inode-Warnung.
 _IM_STARTCHECK: ContextVar[bool] = ContextVar("hausmeister_im_startcheck", default=False)
+#: Gesamt-Zeitgrenze (Sekunden) für den Hausmeister-Lauf aus dem Windows-Start-Check (#1003).
+START_ZEITLIMIT_S: float = 12.0
+#: Optionale monotone Lauf-Frist (``time.monotonic()``-Zielzeit) für :func:`_alle_ordner` (#1003).
+_LAUF_FRIST: ContextVar[float | None] = ContextVar("hausmeister_lauf_frist", default=None)
+#: Optionale Ticket-Eingrenzung für den Windows-Start-Check (nur Worktrees der aktuellen Spec, #1003).
+_LAUF_NUR_TICKETS: ContextVar[frozenset[int] | None] = ContextVar("hausmeister_lauf_nur_tickets", default=None)
+#: Optionale Repo-Eingrenzung für den Windows-Start-Check (nur Worktrees des eigenen Repos, #1003).
+_LAUF_NUR_REPO: ContextVar[Path | None] = ContextVar("hausmeister_lauf_nur_repo", default=None)
 #: Sperrdatei gegen parallele Aufräum-Läufe, im Ordner des Hausmeister-Logs.
 SPERR_DATEI = "hausmeister.lock"
 #: #781: Mindestabstand (s) zwischen zwei Hintergrund-Anstößen bei Platznot im Start-Check.
@@ -647,7 +655,15 @@ def aufraeumen_alles(*, loeschen: bool = False, jetzt: float | None = None) -> l
     return list(_rundgang_sicher(loeschen=loeschen, jetzt=jetzt, docker=loeschen).ergebnisse)
 
 
-def rundgang(*, loeschen: bool, jetzt: float | None = None, docker: bool = False) -> Rundgang:
+def rundgang(
+    *,
+    loeschen: bool,
+    jetzt: float | None = None,
+    docker: bool = False,
+    zeitlimit_s: float | None = None,
+    nur_tickets: Collection[int] | None = None,
+    nur_repo: Path | None = None,
+) -> Rundgang:
     """Wie :func:`aufraeumen_alles`, sagt aber, ob überhaupt aufgeräumt wurde; wirft nie.
 
     Für Aufrufer, die „erledigt“ oder den Exit-Code des Gesamtlaufs festhalten
@@ -655,8 +671,16 @@ def rundgang(*, loeschen: bool, jetzt: float | None = None, docker: bool = False
     Ordnersuche und jeder unerwartete Fehler ergeben ``gelaufen=False`` mit Klartext-Grund
     statt einer leeren Liste, die wie „nichts zu tun“ aussieht. Mit ``docker=True`` gibt
     derselbe Lauf unter gehaltener Sperre einmal täglich Docker-Reste frei (#1372).
+    ``zeitlimit_s``/``nur_tickets``/``nur_repo`` begrenzen den Lauf (#1003, Windows-Start-Check).
     """
-    return _rundgang_sicher(loeschen=loeschen, jetzt=jetzt, docker=docker)
+    return _rundgang_sicher(
+        loeschen=loeschen,
+        jetzt=jetzt,
+        docker=docker,
+        zeitlimit_s=zeitlimit_s,
+        nur_tickets=nur_tickets,
+        nur_repo=nur_repo,
+    )
 
 
 def _testlauf_ohne_freigabe() -> bool:
@@ -665,19 +689,42 @@ def _testlauf_ohne_freigabe() -> bool:
     return starter.unter_test() and not os.environ.get("TO_SPAWN_HAUSMEISTER_WURZELN", "").strip()
 
 
-def _rundgang_sicher(*, loeschen: bool, jetzt: float | None, docker: bool) -> Rundgang:
+def _rundgang_sicher(
+    *,
+    loeschen: bool,
+    jetzt: float | None,
+    docker: bool,
+    zeitlimit_s: float | None = None,
+    nur_tickets: Collection[int] | None = None,
+    nur_repo: Path | None = None,
+) -> Rundgang:
     """Kern von :func:`rundgang`; ``docker=True`` nur aus :func:`aufraeumen_alles`."""
     if loeschen and _testlauf_ohne_freigabe():
         log.warning("Hausmeister: Löschlauf unter Test ohne TO_SPAWN_HAUSMEISTER_WURZELN blockiert")
         return Rundgang(False, "Testlauf ohne Test-Wurzel-Freigabe (TO_SPAWN_HAUSMEISTER_WURZELN)")
     try:
-        return _rundgang(loeschen=loeschen, jetzt=jetzt, docker=docker)
+        return _rundgang(
+            loeschen=loeschen,
+            jetzt=jetzt,
+            docker=docker,
+            zeitlimit_s=zeitlimit_s,
+            nur_tickets=nur_tickets,
+            nur_repo=nur_repo,
+        )
     except Exception as fehler:  # Vertrag: wirft nie
         log.exception("Hausmeister: Rundgang gescheitert")
         return Rundgang(False, f"unerwarteter Fehler ({type(fehler).__name__}: {fehler})")
 
 
-def _rundgang(*, loeschen: bool, jetzt: float | None, docker: bool) -> Rundgang:
+def _rundgang(
+    *,
+    loeschen: bool,
+    jetzt: float | None,
+    docker: bool,
+    zeitlimit_s: float | None = None,
+    nur_tickets: Collection[int] | None = None,
+    nur_repo: Path | None = None,
+) -> Rundgang:
     try:
         sperre = _sperre_nehmen()
     except OSError as fehler:
@@ -687,7 +734,13 @@ def _rundgang(*, loeschen: bool, jetzt: float | None, docker: bool) -> Rundgang:
         log.info("Hausmeister: anderer Lauf läuft schon — dieser räumt nicht auf")
         return Rundgang(False, "ein anderer Lauf räumt gerade auf (Sperre belegt)", wartet=True)
     try:
-        ergebnis = _alle_ordner(loeschen=loeschen, jetzt=jetzt)
+        ergebnis = _alle_ordner(
+            loeschen=loeschen,
+            jetzt=jetzt,
+            zeitlimit_s=zeitlimit_s,
+            nur_tickets=nur_tickets,
+            nur_repo=nur_repo,
+        )
         if docker and sperre:  # nur unter gehaltener Sperre: nie zwei Docker-Läufe
             docker_reste.freigeben(_log_pfad().parent, jetzt=jetzt)
         return ergebnis
@@ -696,37 +749,162 @@ def _rundgang(*, loeschen: bool, jetzt: float | None, docker: bool) -> Rundgang:
             sperre.close()  # gibt die Sperre frei
 
 
-def _alle_ordner(*, loeschen: bool, jetzt: float | None) -> Rundgang:
+def _restzeit_s(frist: float | None = None) -> float | None:
+    """Verbleibende Laufzeit bis zur Frist in Sekunden, oder ``None`` ohne Frist (#1003)."""
+    ziel = _LAUF_FRIST.get() if frist is None else frist
+    if ziel is None:
+        return None
+    return max(0.0, ziel - time.monotonic())
+
+
+def _frist_abgelaufen(frist: float | None = None) -> bool:
+    """``True``, wenn eine gesetzte Lauf-Frist überschritten ist (#1003)."""
+    rest = _restzeit_s(frist)
+    return rest is not None and rest <= 0.0
+
+
+def _gh_zeitlimit() -> float:
+    """Wirksames ``gh``-Zeitlimit in Sekunden — auf die laufende Restzeit begrenzt (#1003)."""
+    rest = _restzeit_s()
+    if rest is None:
+        return float(GH_ZEITLIMIT_S)
+    return max(0.1, min(float(GH_ZEITLIMIT_S), rest))
+
+
+def _git_gemeinsam_schluessel(echt: Path) -> str | None:
+    """Normalisierter Pfad des gemeinsamen ``.git``-Ordners für lokale Repos ohne GitHub-origin (#1003)."""
+    gemeinsam = _git_oder_none(echt, "rev-parse", "--git-common-dir")
+    if not gemeinsam:
+        return None
+    pfad = Path(gemeinsam)
+    if not pfad.is_absolute():
+        pfad = echt / pfad
+    try:
+        return _pfad_schluessel(pfad.resolve())
+    except OSError:
+        return _pfad_schluessel(pfad)
+
+
+def _kandidaten_filtern(
+    kandidaten: list[Path],
+    *,
+    nur_tickets: frozenset[int] | None,
+    nur_repo: Path | None,
+    frist: float | None,
+) -> tuple[list[Path], bool]:
+    """Begrenzt ``kandidaten`` auf Worktrees der aktuellen Spec bzw. des eigenen Repos (#1003).
+
+    Gibt ``(gefiltert, abgebrochen)`` zurück. Im Zweifel werden fremde Worktrees ausgelassen.
+    """
+    eigen_slug = ""
+    eigen_haupt: str | None = None
+    if nur_repo is not None:
+        try:
+            repo_echt = nur_repo.resolve()
+        except OSError:
+            repo_echt = nur_repo
+        eigen_slug = _origin_slug(repo_echt).lower()
+        if not eigen_slug:
+            eigen_haupt = _git_gemeinsam_schluessel(repo_echt)
+
+    gefiltert: list[Path] = []
+    for ordner in kandidaten:
+        if _frist_abgelaufen(frist):
+            return gefiltert, True
+        if nur_tickets is not None:
+            aus_name = _nummer(ordner.name, _name_muster())
+            if aus_name is not None:
+                if aus_name not in nur_tickets:
+                    continue
+            else:
+                zweig = _git_oder_none(ordner, "symbolic-ref", "--short", "-q", "HEAD") or ""
+                aus_zweig = _nummer(zweig, _ZWEIG_FORMEN)
+                if aus_zweig is None or aus_zweig not in nur_tickets:
+                    continue
+        if eigen_slug or eigen_haupt is not None:
+            try:
+                echt = ordner.resolve()
+            except OSError:
+                continue
+            if eigen_slug:
+                if _origin_slug(echt).lower() != eigen_slug:
+                    continue
+            elif eigen_haupt is not None and _git_gemeinsam_schluessel(echt) != eigen_haupt:
+                continue
+        gefiltert.append(ordner)
+    return gefiltert, False
+
+
+def _alle_ordner(
+    *,
+    loeschen: bool,
+    jetzt: float | None,
+    zeitlimit_s: float | None = None,
+    nur_tickets: Collection[int] | None = None,
+    nur_repo: Path | None = None,
+) -> Rundgang:
+    frist = (time.monotonic() + zeitlimit_s) if zeitlimit_s is not None else _LAUF_FRIST.get()
+    tickets_filter = frozenset(nur_tickets) if nur_tickets is not None else _LAUF_NUR_TICKETS.get()
+    repo_filter = nur_repo if nur_repo is not None else _LAUF_NUR_REPO.get()
+    eingegrenzt = tickets_filter is not None or repo_filter is not None
+    abgebrochen = False
+
     wt_token = _WORKTREE_CACHE.set({})
     origin_token = _ORIGIN_BAEUME_CACHE.set({})
     ticket_token = _TICKET_DATEN_CACHE.set({})
+    frist_token = _LAUF_FRIST.set(frist) if zeitlimit_s is not None else None
     try:
         try:
             kandidaten = _kandidaten()
+            if eingegrenzt:
+                kandidaten, abgebrochen = _kandidaten_filtern(
+                    kandidaten,
+                    nur_tickets=tickets_filter,
+                    nur_repo=repo_filter,
+                    frist=frist,
+                )
             anteil = _frei_anteil()
-            if _ist_platznot(anteil):
+            if not abgebrochen and _ist_platznot(anteil):
                 # #781: Ticket-Daten aus _schliesszeit bleiben über _TICKET_DATEN_CACHE für _regeln erhalten.
-                zeiten = {k: _schliesszeit(k) for k in kandidaten}
-                kandidaten.sort(key=lambda k: (zeiten[k] is None, zeiten[k] or 0.0, str(k)))
+                zeiten: dict[Path, float | None] = {}
+                for k in kandidaten:
+                    if _frist_abgelaufen(frist):
+                        abgebrochen = True
+                        break
+                    zeiten[k] = _schliesszeit(k)
+                if not abgebrochen:
+                    kandidaten.sort(key=lambda k: (zeiten[k] is None, zeiten[k] or 0.0, str(k)))
         except Exception as fehler:  # Vertrag: wirft nie
             log.exception("Hausmeister: Aufräumen gescheitert (Ordnersuche/Reihenfolge)")
-            _zweige_im_takt(loeschen, jetzt)
+            if not eingegrenzt and not _frist_abgelaufen(frist):
+                _zweige_im_takt(loeschen, jetzt)
             return Rundgang(False, f"Ordnersuche gescheitert ({type(fehler).__name__}: {fehler})")
         ergebnisse: list[Ergebnis] = []
-        with (
-            prozessbaum.arbeitsordner_lauf_cache() if _ist_windows() else nullcontext(),
-            hausmeister_windows.prozess_lauf_cache() if _ist_windows() else nullcontext(),
-        ):
-            for ordner in kandidaten:
-                erg = _aufraeumen(ordner, loeschen=loeschen, jetzt=jetzt, platznot=_ist_platznot(anteil))
-                ergebnisse.append(erg)
-                if erg.art != "bleibt" and not erg.trocken:
-                    anteil = _frei_anteil()
+        if not abgebrochen:
+            with (
+                prozessbaum.arbeitsordner_lauf_cache() if _ist_windows() else nullcontext(),
+                hausmeister_windows.prozess_lauf_cache(frist=frist) if _ist_windows() else nullcontext(),
+            ):
+                for ordner in kandidaten:
+                    if _frist_abgelaufen(frist):
+                        abgebrochen = True
+                        log.warning("Hausmeister: Zeitgrenze erreicht — Rundgang sauber abgebrochen")
+                        break
+                    erg = _aufraeumen(ordner, loeschen=loeschen, jetzt=jetzt, platznot=_ist_platznot(anteil))
+                    ergebnisse.append(erg)
+                    if erg.art != "bleibt" and not erg.trocken:
+                        anteil = _frei_anteil()
     finally:
+        if frist_token is not None:
+            _LAUF_FRIST.reset(frist_token)
         _TICKET_DATEN_CACHE.reset(ticket_token)
         _ORIGIN_BAEUME_CACHE.reset(origin_token)
         _WORKTREE_CACHE.reset(wt_token)
     _kennzahl_schreiben(ergebnisse, trocken=not loeschen)
+    if abgebrochen or _frist_abgelaufen(frist):
+        return Rundgang(True, "Zeitgrenze erreicht — Rundgang abgebrochen", tuple(ergebnisse))
+    if eingegrenzt:
+        return Rundgang(True, "", tuple(ergebnisse))
     _agy_session_heime_im_takt(loeschen=loeschen, jetzt=jetzt)  # #1001: verwaiste agy-Session-Heime, wirft nie
     temp_ordner.aufraeumen(loeschen=loeschen, jetzt=jetzt)  # #136: Temp-Reste, wirft nie
     _pt_reste_im_takt(loeschen=loeschen, jetzt=jetzt)  # #355: tote markierte pt-*-Reste räumen (Linux)
@@ -792,7 +970,13 @@ def _zweige_im_takt(loeschen: bool, jetzt: float | None) -> None:
 
 
 def start_erlaubt(
-    *, loeschen: bool = True, nur_messen: bool = False, synchron_nur_bei_sperre: bool = False
+    *,
+    loeschen: bool = True,
+    nur_messen: bool = False,
+    synchron_nur_bei_sperre: bool = False,
+    zeitlimit_s: float | None = None,
+    nur_tickets: Collection[int] | None = None,
+    nur_repo: Path | None = None,
 ) -> tuple[bool, str]:
     """Start-Check: (darf eine neue Session starten?, Satz für Menschen); wirft nie.
 
@@ -805,9 +989,19 @@ def start_erlaubt(
     ``synchron_nur_bei_sperre=True`` (#781): synchroner Rundgang nur unterhalb der Startsperre
     (bzw. bei vollen Temp-Inodes); bei bloßer Platznot darüber stößt Linux nur gedrosselt im
     Hintergrund an, sodass der Session-Start nicht minutenlang blockiert.
+    ``zeitlimit_s``/``nur_tickets``/``nur_repo`` (#1003): unter Windows greift im Start-Check
+    standardmäßig :data:`START_ZEITLIMIT_S` und die Eingrenzung auf Worktrees der aktuellen
+    Spec bzw. des eigenen Repos; Linux bleibt unverändert.
     """
     try:
-        return _start_pruefen(loeschen, nur_messen, synchron_nur_bei_sperre)
+        return _start_pruefen(
+            loeschen,
+            nur_messen,
+            synchron_nur_bei_sperre,
+            zeitlimit_s=zeitlimit_s,
+            nur_tickets=nur_tickets,
+            nur_repo=nur_repo,
+        )
     except Exception as fehler:  # Vertrag: wirft nie, im Zweifel starten
         log.exception("Hausmeister: Start-Check gescheitert")
         satz = f"Platte: Start-Check gescheitert ({fehler}) — Start erlaubt"
@@ -875,7 +1069,15 @@ def _hintergrund_anstossen() -> bool:
     return True
 
 
-def _start_pruefen(loeschen: bool, nur_messen: bool = False, synchron_nur_bei_sperre: bool = False) -> tuple[bool, str]:
+def _start_pruefen(
+    loeschen: bool,
+    nur_messen: bool = False,
+    synchron_nur_bei_sperre: bool = False,
+    *,
+    zeitlimit_s: float | None = None,
+    nur_tickets: Collection[int] | None = None,
+    nur_repo: Path | None = None,
+) -> tuple[bool, str]:
     if loeschen and _testlauf_ohne_freigabe():
         log.warning("Hausmeister: Start-Check-Löschlauf unter Test ohne TO_SPAWN_HAUSMEISTER_WURZELN blockiert")
         nur_messen = True
@@ -885,10 +1087,22 @@ def _start_pruefen(loeschen: bool, nur_messen: bool = False, synchron_nur_bei_sp
     knapp = _ist_platznot(anteil) or _ist_inode_knapp(inodes)
     gesperrt = _ist_start_gesperrt(anteil, inodes)
     if not nur_messen and (gesperrt if synchron_nur_bei_sperre else knapp):
+        # Unter Windows gilt für den Start-Check immer eine Gesamt-Zeitgrenze (#1003);
+        # Übergabe über ContextVars hält die Signatur von rundgang(loeschen=...) für Tests stabil.
+        effektiv_limit = START_ZEITLIMIT_S if (zeitlimit_s is None and _ist_windows()) else zeitlimit_s
         token = _IM_STARTCHECK.set(True)
+        frist_token = _LAUF_FRIST.set(time.monotonic() + effektiv_limit) if effektiv_limit is not None else None
+        tickets_token = _LAUF_NUR_TICKETS.set(frozenset(nur_tickets)) if nur_tickets is not None else None
+        repo_token = _LAUF_NUR_REPO.set(nur_repo) if nur_repo is not None else None
         try:
             rund = rundgang(loeschen=loeschen)
         finally:
+            if repo_token is not None:
+                _LAUF_NUR_REPO.reset(repo_token)
+            if tickets_token is not None:
+                _LAUF_NUR_TICKETS.reset(tickets_token)
+            if frist_token is not None:
+                _LAUF_FRIST.reset(frist_token)
             _IM_STARTCHECK.reset(token)
         if not rund.gelaufen and not rund.wartet:
             zusatz = " (Aufräumen gescheitert, siehe Log)"
@@ -2263,9 +2477,11 @@ def _kein_offenes_ticket_ohne_git(nr: int) -> None:
             fehler=True,
         )
     for repo in repos:
+        if _frist_abgelaufen():
+            raise _Bleibt(f"Ticket #{nr} nicht abfragbar (Zeitgrenze überschritten)", fehler=True)
         code, ausgabe = gh.lauf(
             ["issue", "view", str(nr), "-R", repo, "--json", "state,closedAt"],
-            timeout=GH_ZEITLIMIT_S,
+            timeout=_gh_zeitlimit(),
             fehlertext=True,
         )
         if code != 0:
@@ -2545,9 +2761,11 @@ def _kein_offener_pull_request(echt: Path, slug: str) -> None:
     zweig = _git_oder_none(echt, "symbolic-ref", "--short", "-q", "HEAD")
     if not zweig:
         return
+    if _frist_abgelaufen():
+        raise _Bleibt(f"Pull-Requests zu {zweig} nicht abfragbar (Zeitgrenze überschritten)", fehler=True)
     daten = gh.json_lauf(
         ["pr", "list", "-R", slug, "--head", zweig, "--state", "open", "--json", "number"],
-        timeout=GH_ZEITLIMIT_S,
+        timeout=_gh_zeitlimit(),
     )
     if not isinstance(daten, list):
         raise _Bleibt(f"Pull-Requests zu {zweig} nicht abfragbar", fehler=True)
@@ -2715,11 +2933,11 @@ def _gh_ticket_gecached(ticket: int, repo: str | None) -> object:
 
 
 def _gh_ticket(ticket: int, repo: str | None) -> object:
-    if repo is None:
+    if repo is None or _frist_abgelaufen():
         return None
     return gh.json_lauf(
         ["issue", "view", str(ticket), "-R", repo, "--json", "state,closedAt"],
-        timeout=GH_ZEITLIMIT_S,
+        timeout=_gh_zeitlimit(),
     )
 
 
@@ -3915,10 +4133,13 @@ def _kein_prozess(ordner: Path, *, probe: bool = False) -> None:
     CIM-Prozessliste, mit ``probe=True`` (nur echter Lauf, direkt vor dem Löschen)
     zusätzlich die Umbenennungs-Probe (siehe :mod:`to_spawn.hausmeister_windows`)."""
     if _ist_windows():
+        # Im zeitbegrenzten Start-Rundgang (#1003) die CIM-Prozessliste höchstens einmal je
+        # Rundgang abfragen; die Umbenennungs-Probe prüft offene Griffe atomar am Zielordner.
+        cache_pausieren = probe and _LAUF_FRIST.get() is None
         try:
             with (
-                prozessbaum.arbeitsordner_lauf_cache(aktiv=False) if probe else nullcontext(),
-                hausmeister_windows.prozess_lauf_cache(aktiv=False) if probe else nullcontext(),
+                prozessbaum.arbeitsordner_lauf_cache(aktiv=False) if cache_pausieren else nullcontext(),
+                hausmeister_windows.prozess_lauf_cache(aktiv=False) if cache_pausieren else nullcontext(),
             ):
                 hausmeister_windows.kein_prozess(ordner)
             if probe:
