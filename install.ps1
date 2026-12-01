@@ -4,11 +4,12 @@
 # Jeder vorhandene Skill-Ordner (to-spawn, Alias, Kette) wird nie gelöscht, sondern nach <Skills>\_alt\<name>-<zeit> verschoben.
 # Dazu die Kette: kette/skills/* → <Skills>/<name>, Regel-Blöcke kette/global/*.md → globale CLAUDE.md.
 # Linux/macOS: install.sh.
-# Aufruf: pwsh -File install.ps1 [-Repo <Pfad-zum-Repo>] [-Skills <Ordner>] [-ClaudeMd <Datei>] [-Erzwingen]
+# Aufruf: pwsh -File install.ps1 [-Repo <Pfad-zum-Repo>] [-Skills <Ordner>] [-ClaudeMd <Datei>] [-Profil <Datei>] [-Erzwingen]
 #   -Skills    Zielordner der Skills (Vorgabe %USERPROFILE%\.claude\skills)
 #   -ClaudeMd  globale CLAUDE.md für die Regel-Blöcke (Vorgabe %USERPROFILE%\.claude\CLAUDE.md)
+#   -Profil    PowerShell-Profil für bau/wache/sessions (Vorgabe $PROFILE.CurrentUserAllHosts)
 #   -Erzwingen Installations-Sperre bewusst überstimmen (roter/unbekannter Stand)
-param([string]$Repo = "", [string]$Skills = "", [string]$ClaudeMd = "", [switch]$Erzwingen)
+param([string]$Repo = "", [string]$Skills = "", [string]$ClaudeMd = "", [string]$Profil = "", [switch]$Erzwingen)
 $ErrorActionPreference = "Stop"
 # Ausgabe immer UTF-8 (Umlaute in Meldungen): sonst schreibt PowerShell umgeleitet in der OEM-Codepage.
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -86,12 +87,15 @@ try {
     if ($LASTEXITCODE -eq 0) { if ($tr) { Write-Host "$tr" } } else { Write-Warning "Maschinen-Liste nicht nachgezogen: $tr" }
 } catch { Write-Warning "Maschinen-Liste nicht nachgezogen: $_" }
 
-# PowerShell-Profil: bau / wache / sessions (nur ergänzen, nie überschreiben)
-$profilPfad = $PROFILE.CurrentUserAllHosts
+# PowerShell-Profil: bau / wache / sessions im Marker-Block (ersetzt bestehenden Marker-Block oder ältere Funktionen, idempotent; #1000)
+$profilPfad = if ($Profil) { $Profil } else { $PROFILE.CurrentUserAllHosts }
 if (-not (Test-Path $profilPfad)) { New-Item -ItemType File -Force $profilPfad | Out-Null }
 $profil = Get-Content $profilPfad -Raw
+if ($null -eq $profil) { $profil = "" }
+$markerStart = "# >>> to-spawn >>>"
+$markerEnde = "# <<< to-spawn <<<"
 $block = @'
-
+# >>> to-spawn >>>
 # --- to-spawn (github.com/Shavy72/claude-skill-to-spawn): läuft in jedem Repo mit ./scripts/bau.py ---
 function bau {
     # Rückfall ohne Repo-Weiterleitung: Skill-Skript direkt (L1 P4b).
@@ -113,13 +117,50 @@ function sessions {
     if (-not (Test-Path "./scripts/sessions_stand.py")) { Write-Error "sessions: kein ./scripts/sessions_stand.py im aktuellen Ordner"; return }
     $env:PYTHONIOENCODING = "utf-8"; python "./scripts/sessions_stand.py" @args
 }
+# <<< to-spawn <<<
 '@
-foreach ($fn in @("bau", "wache", "sessions")) {
-    if ($profil -match "function $fn\b") { Write-Host "Profil: function $fn existiert schon — unverändert" }
-}
-if ($profil -notmatch "function bau\b" -or $profil -notmatch "function wache\b" -or $profil -notmatch "function sessions\b") {
-    Add-Content -Path $profilPfad -Value $block
-    Write-Host "Profil ergänzt: $profilPfad (fehlende Funktionen angehängt; doppelte Definitionen bitte von Hand bereinigen)"
+$markerMuster = "(?sm)^" + [regex]::Escape($markerStart) + "\r?\n.*?^" + [regex]::Escape($markerEnde)
+if ([regex]::IsMatch($profil, $markerMuster)) {
+    $profilNeu = [regex]::Replace($profil, $markerMuster, { param($m) $block })
+    if ($profilNeu -ne $profil) {
+        Set-Content -Path $profilPfad -Value $profilNeu -Encoding utf8 -NoNewline
+        Write-Host "Profil aktualisiert (Marker-Block ersetzt): $profilPfad"
+    } else {
+        Write-Host "Profil aktuell (Marker-Block unverändert): $profilPfad"
+    }
+} else {
+    # Ältere Profile ohne Marker-Block: vorhandene function bau/wache/sessions per PowerShell-AST entfernen,
+    # fremder Profil-Inhalt bleibt unberührt.
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($profil, [ref]$null, [ref]$null)
+    $altFns = @($ast.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -in @("bau", "wache", "sessions")
+    }, $false)) | Sort-Object { $_.Extent.StartOffset } -Descending
+    $bereinigt = $profil
+    foreach ($fnAst in $altFns) {
+        $start = $fnAst.Extent.StartOffset
+        $ende = $fnAst.Extent.EndOffset
+        if ($ende -lt $bereinigt.Length -and $bereinigt[$ende] -eq "`r") { $ende++ }
+        if ($ende -lt $bereinigt.Length -and $bereinigt[$ende] -eq "`n") { $ende++ }
+        $bereinigt = $bereinigt.Substring(0, $start) + $bereinigt.Substring($ende)
+    }
+    if ($altFns.Count -gt 0) {
+        $bereinigt = [regex]::Replace($bereinigt, "(?m)^# --- to-spawn \([^\r\n]*\):[^\r\n]*\r?\n?", "")
+        $bereinigt = [regex]::Replace($bereinigt, "(\r?\n){3,}", "`n`n")
+    }
+    $bereinigt = $bereinigt.TrimEnd("`r", "`n")
+    if ($bereinigt.Length -gt 0) {
+        $profilNeu = $bereinigt + "`n`n" + $block + "`n"
+    } else {
+        $profilNeu = $block + "`n"
+    }
+    Set-Content -Path $profilPfad -Value $profilNeu -Encoding utf8 -NoNewline
+    if ($altFns.Count -gt 0) {
+        Write-Host "Profil aktualisiert (ältere Funktionen auf Marker-Block umgestellt): $profilPfad"
+    } else {
+        Write-Host "Profil ergänzt (Marker-Block angehängt): $profilPfad"
+    }
 }
 # aufseher <S>: startet den Aufseher der Spec (#428, gleiches Ziel wie wache — wache bleibt Alias).
 # Eigener Block, weil Profile mit bau/wache/sessions sonst nichts Neues bekommen.
