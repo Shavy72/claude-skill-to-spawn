@@ -182,9 +182,12 @@ def test_hausmeister_fangnetz_uebungs_live_nur_ohne_offene_spec_sitzung(
     haupt = welt.tmp / "probe-fangnetz"
     (haupt / ".git").mkdir(parents=True)
     marker = welt.tmp / "fangnetz_live.txt"
-    befehl = (
-        f'"{Path(sys.executable).as_posix()}" -c "from pathlib import Path; Path({str(marker)!r}).write_text(\'ok\')"'
+    skript = welt.tmp / "fangnetz_live.py"
+    skript.write_text(
+        f"from pathlib import Path\nPath({marker.as_posix()!r}).write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
     )
+    befehl = f'"{Path(sys.executable).as_posix()}" "{skript.as_posix()}"'
     konfig_datei = haupt / ".to-spawn" / "config.json"
     konfig_datei.parent.mkdir(parents=True, exist_ok=True)
     konfig_datei.write_text(
