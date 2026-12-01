@@ -37,6 +37,7 @@ from to_spawn import (
     sperre,
     starter,
     terminal_maus,
+    vertrauen,
     waechter_lauf,
 )
 
@@ -432,6 +433,8 @@ def sitzung(
         else (waechter_lauf.zahl_aus_umgebung("TO_SPAWN_AUFSICHT_TAKT", waechter_lauf.TAKT_S) or waechter_lauf.TAKT_S)
     )
     try:
+        # Vertrauens-Dialog für das Repo vorab bestätigen (#1002) — Fehler nur Warnung.
+        vertrauen.still_sicherstellen(ablage.repo)
         for runde in range(1, max_staffeln + 2):
             if runde > 1:
                 anweisung = schreibe_anweisung(ablage, python).as_posix()
