@@ -13,6 +13,12 @@ Schalter-Skript des App-Repos (Konfig ``staging.schalter``, Vorgabe
 
 Schnittstelle für capo: :func:`schalte_an` — liefert Zeilen für die Aufseher-Ausgabe
 und ob der Fall erledigt ist (dann merkt capo sich das und fragt nie wieder).
+
+Vorprüfung im Staging-Weg (#106, #982): :func:`vorpruefung_fuer_staging` prüft einen Stand
+vor dem Staging-Schritt in Stufe 0–3 über :func:`to_spawn.pruef.vorpruefung.staging_vorpruefen`
+und protokolliert ``weg="staging"`` samt ``push_zeit``/``urteil_zeit`` für M9/M13. Optional kann
+:func:`schalte_an` über ``vorpruefung_basis`` vor dem Einschalten des Staging-Schalters dieselbe
+Vorprüfung erzwingen.
 """
 
 from __future__ import annotations
@@ -24,9 +30,11 @@ import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from . import config, gh, prozessbaum
+from .pruef import vorpruefung
 
 log = logging.getLogger(__name__)
 
@@ -118,12 +126,49 @@ def befehl(name: str, spec: int, skript: str = SKRIPT) -> list[str]:
     ]
 
 
-def schalte_an(repo: Path, gh_repo: str, spec: int, dry_run: bool) -> Ergebnis:
+def vorpruefung_fuer_staging(
+    repo: Path,
+    basis: str,
+    ziel: str = "HEAD",
+    *,
+    push_zeit: str | datetime | None = None,
+    isoliert: bool = False,
+) -> vorpruefung.VorpruefUrteil:
+    """Führt die schnelle Vorprüfung (#106) gezielt im Staging-Weg aus (#982).
+
+    Protokolliert ``weg="staging"`` sowie ``push_zeit``/``urteil_zeit`` für M9/M13
+    und berührt niemals Live.
+    """
+    return vorpruefung.staging_vorpruefen(repo, basis, ziel, push_zeit=push_zeit, isoliert=isoliert)
+
+
+def schalte_an(
+    repo: Path,
+    gh_repo: str,
+    spec: int,
+    dry_run: bool,
+    *,
+    vorpruefung_basis: str | None = None,
+    push_zeit: str | datetime | None = None,
+) -> Ergebnis:
     """Staging-Hauptschalter der Spec AN; nichts tun (und das melden), wenn es keinen gibt.
 
-    Fehlschlag (Spec-Text oder Name nicht lesbar, Schalter-Skript fehlt oder rot) =
+    Fehlschlag (Vorprüfung rot, Spec-Text oder Name nicht lesbar, Schalter-Skript fehlt oder rot) =
     FEHLER-Zeile und ``erledigt=False``: der nächste Tick versucht es wieder.
     """
+    if vorpruefung_basis is not None:
+        urteil = vorpruefung_fuer_staging(repo, vorpruefung_basis, "HEAD", push_zeit=push_zeit)
+        if not urteil.zugelassen:
+            log.warning(
+                "Staging-Schalter: Vorprüfung gegen %s abgewiesen (%s): %s",
+                vorpruefung_basis,
+                urteil.zeile.get("urteil", ""),
+                urteil.grund,
+            )
+            return Ergebnis(
+                [f"FEHLER: Staging-Vorprüfung abgewiesen ({urteil.zeile.get('urteil', '')}): {urteil.grund}"],
+                False,
+            )
     text = _spec_text(gh_repo, spec)
     if text is None:
         return Ergebnis([f"FEHLER: Staging-Schalter — Spec-Text #{spec} nicht lesbar (gh)."], False)
