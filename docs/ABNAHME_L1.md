@@ -70,6 +70,26 @@ Windows-11-PC-Nachweis“: `pytest tests/test_taktgeber_pc_1404.py` 19 passed, `
 Nicht am PC belegbar ohne Sessions/App: M2, M5–M7 (Probe-Lauf mit Bau-Sessions, erst auf Wort des Nutzers),
 M8 + DuoPlus-Teil M9/M13 (App-Repo + Bau-Server-Schlange). Bau-Server-Hälfte M10 am 30.11.2026 nachgeholt (Zeile M10).
 
+## Probe-Lauf 9 (01.12.2026, Windows-PC)
+
+Spec A = #1, Spec B = #23 im Probe-Repo `Shavy72/to-spawn-probe-9-win`. Belege unter `C:/dev/probe9/lauf2/`. Aufräum-Stand (14:43): Übungs-Live gestoppt, Probe-Prozesse beendet, Skill-Worktree entfernt (M4-Commit `aa4bdce` nie gepusht), Probe-Repo archiviert; Live B 14:32:53 = 200 (Aufseher-Takt 60 min).
+
+| M | Urteil | Uhrzeit | Beleg | Befund |
+|---|---|---|---|---|
+| M1 | rot | 07:22–13:36 | `protokoll.md`, `wache_1.log`, `wache_23.log` | Eingriffe E1–E10 nötig (A2 Weiterleitungen, A3 Speicher-Gate, A5 Vertrauens-Dialog) |
+| M2 | rot | 07:22–13:36 | `protokoll.md`, `konsole_wache1*.txt`, `a4_specB_1150.txt` | PC-Besonderheiten: kein tmux/Wecker (A6), Sessions enden nicht (A4), alle Claude-Sessions im Gate (A3) |
+| M3 | grün | 10:40:46 → 10:41:21 | `spawn_B.log` | erstes `bau`-Fenster 35 s nach Spawn |
+| M4 | grün | 10:41 | `spawn_B.log` (Commit `aa4bdce`, nicht gepusht) | „gitignore: nachgezogen“, Baustein-Version 2 erkannt |
+| M5 Spec A | rot | Kill 07:40:40 / 08:15:53 | `protokoll.md` Z. 30–53 | Bau #4: Neustart 08:04:24 (23:44 min, erst nach Eingriff E3); Aufseher: kein Neustart, E5 08:45:35 |
+| M5 Spec B | rot | Kill 10:52:10 → Neustart 11:19:36 | `konsole_wache23_c.txt`, `protokoll.md` Z. 80–86 | ohne Eingriff, 27,5 min (Takt 1800 s), Ziel ≤ 15 min verfehlt; Ticket-Ende 11:23:17 |
+| M6 Spec A | rot | 10:35:25 | `m6_1.txt` | Worktrees wt-2…wt-6, 6+6 `ticket/*`-Zweige, Bau-Prozesse laufen, #1 offen (WinError 206, Speicherdruck) |
+| M6 Spec B | rot | 14:39:07 | `m6_23.txt`, `m6_23_prozesse.txt` | B11-Aufräumen brach erneut mit WinError 206 ab: Worktrees wt-19/20/21/31/38, 5+13 `ticket/*`-Zweige, #23 offen, wache/leitstand/Aufseher liefen (Eingriffe E9/E10 mitgewertet) |
+| M7 | grün | 08:50:48 / 13:30:47 | `m7_1.txt`, `m7_23.txt`, `protokolle_1/`, `protokolle_23/` | 0 Rückfragen an den Menschen; `abschluss_23.md` vorhanden |
+| M9 | grün | 07:30–12:57 | `m9.csv` | Push → Merge 3–5 s je PR (Ziel < 5 min) |
+
+Grenzwerte: Konsolen-Höchststand 90 (Grundlinie 69, +21) um 10:04; RAM-Tiefststand frei 2,3 GB um 10:04.
+Anomalien A1–A7 und Eingriffe E1–E10: siehe `C:/dev/probe9/BERICHT_PC.md`.
+
 ## Probe-Lauf 8 (29./30.11.2026, Bau-Server)
 
 Quellen: Issues `Shavy72/to-spawn-probe-8-mit` und `-ohne` (Spec #1, Tickets #2–#10, Abnahme #11, Folge-Tickets bis #40),
