@@ -73,6 +73,51 @@ def test_langpfad_respektiert_plattform(monkeypatch: pytest.MonkeyPatch) -> None
     assert hausmeister_windows.langpfad(r"C:\dev\wt-19") == r"\\?\C:\dev\wt-19"
 
 
+def test_langpfad_text_laesst_posix_pfad_auch_unter_windows_unveraendert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unter Windows (Python 3.13: ``ntpath.isabs('/tmp/...')`` ist ``False``) darf ein
+    POSIX-Pfad wie ``/tmp/wt-19/a/b`` nicht über ``os.path.abspath`` umgeschrieben werden (#995)."""
+    monkeypatch.setattr(hausmeister_windows.os, "name", "nt")
+    monkeypatch.setattr(
+        hausmeister_windows.os.path,
+        "abspath",
+        lambda p: r"C:\tmp\wt-19\a\b" if p == r"\tmp\wt-19\a\b" else p,
+    )
+    assert hausmeister_windows.langpfad_text("/tmp/wt-19/a/b") == "/tmp/wt-19/a/b"
+    assert (
+        hausmeister_windows.langpfad_text("//server/freigabe/wt-19/datei.txt")
+        == r"\\?\UNC\server\freigabe\wt-19\datei.txt"
+    )
+
+
+def test_pfad_schluessel_ignoriert_extended_length_praefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_pfad_schluessel`` liefert mit und ohne ``\\\\?\\``/``\\\\?\\UNC\\`` denselben
+    Vergleichs-Schlüssel (#995, #981)."""
+
+    class _RohPfad:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def resolve(self) -> _RohPfad:
+            return self
+
+        def __str__(self) -> str:
+            return self._text
+
+    assert hausmeister._pfad_schluessel(Path(hausmeister_windows.langpfad(tmp_path))) == hausmeister._pfad_schluessel(
+        tmp_path
+    )
+
+    monkeypatch.setattr(os.path, "normcase", lambda s: s.replace("/", "\\").lower())
+    assert hausmeister._pfad_schluessel(_RohPfad(r"\\?\C:\Dev\WT-995")) == hausmeister._pfad_schluessel(  # type: ignore[arg-type]
+        _RohPfad(r"C:\dev\wt-995")
+    )
+    assert hausmeister._pfad_schluessel(
+        _RohPfad(r"\\?\UNC\Server\Freigabe\WT-995")  # type: ignore[arg-type]
+    ) == hausmeister._pfad_schluessel(_RohPfad(r"\\server\freigabe\wt-995"))  # type: ignore[arg-type]
+
+
 def test_umbenennen_probe_nutzt_langpfad_unter_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     gesehen: list[tuple[str | Path, str | Path]] = []
     monkeypatch.setattr(hausmeister_windows.os, "name", "nt")

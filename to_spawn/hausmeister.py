@@ -1774,12 +1774,13 @@ def _eingetragene_worktrees() -> list[Path]:
 
 
 def _pfad_schluessel(pfad: Path) -> str:
-    """Vergleichs-Schlüssel eines Ordners: aufgelöst, unter Windows ohne Groß/klein."""
+    """Vergleichs-Schlüssel eines Ordners: aufgelöst, unter Windows ohne Groß/klein und
+    ohne ``\\\\?\\``-Langpfad-Vorsatz (#995)."""
     try:
         echt = pfad.resolve()
     except (OSError, RuntimeError):
         echt = pfad
-    return os.path.normcase(str(echt))
+    return os.path.normcase(hausmeister_windows.langpfad_entfernen(echt))
 
 
 def _ausgecheckt_in(repo: Path, zweig: str) -> str | None:

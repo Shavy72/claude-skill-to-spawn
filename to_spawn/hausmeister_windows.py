@@ -71,6 +71,8 @@ def langpfad_text(pfad: str | Path) -> str:
     roh = str(pfad)
     if roh.startswith(("\\\\?\\", "\\\\.\\")):
         return roh
+    if roh.startswith("/") and not roh.startswith("//"):
+        return roh
     mit_backslash = roh.replace("/", "\\")
     if mit_backslash.startswith(("\\\\?\\", "\\\\.\\")):
         return mit_backslash
@@ -91,14 +93,26 @@ def langpfad(pfad: str | Path) -> str:
     return str(pfad)
 
 
+def langpfad_entfernen(pfad: str | Path) -> str:
+    """Entfernt den Windows-Extended-Length-Vorsatz (``\\\\?\\`` bzw. ``\\\\?\\UNC\\`` → ``\\\\``) (#995)."""
+    text = str(pfad)
+    if text.startswith("\\\\?\\"):
+        rest = text[4:]
+        if rest[:4].lower() == "unc\\":
+            return "\\\\" + rest[4:]
+        return rest
+    if text.startswith("//?/"):
+        rest = text[4:]
+        if rest[:4].lower() == "unc/":
+            return "//" + rest[4:]
+        return rest
+    return text
+
+
 def pfad_norm(pfad: str | Path) -> str:
     """Text-Vergleichsform für Windows-Pfade: ``/`` statt Backslash, klein, ohne
     ``\\\\?\\``-Vorsatz und Schluss-``/``. Löst nichts auf (siehe :func:`pfad_echt`)."""
-    text = str(pfad).replace("\\", "/")
-    if text.startswith("//?/"):
-        text = text[4:]
-        if text[:4].lower() == "unc/":
-            text = "//" + text[4:]
+    text = langpfad_entfernen(str(pfad).replace("\\", "/"))
     return text.rstrip("/").lower()
 
 
