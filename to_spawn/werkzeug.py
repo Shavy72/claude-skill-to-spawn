@@ -14,12 +14,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import ntpath
 import os
+import posixpath
 import re
+import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any, Literal
@@ -53,14 +59,22 @@ AGY_EFFORT_MODELLE: dict[str, str] = {
 }
 #: Relativer Datenordner von Antigravity CLI unterhalb des Heimordners (#660).
 AGY_DATEN_REL = Path(".gemini") / "antigravity-cli"
+#: Relativer Konfigurationsordner von Antigravity CLI unterhalb des Heimordners (#1001).
+AGY_CONFIG_DIR_REL = Path(".gemini") / "config"
 #: Globale MCP-Konfiguration von Antigravity CLI unterhalb des Heimordners (#1001).
-AGY_MCP_CONFIG_REL = Path(".gemini") / "config" / "mcp_config.json"
+AGY_MCP_CONFIG_REL = AGY_CONFIG_DIR_REL / "mcp_config.json"
 #: Älterer Pfad der globalen MCP-Konfiguration (Fallback-Lesequelle, #1001).
 AGY_MCP_LEGACY_REL = Path(".gemini") / "antigravity" / "mcp_config.json"
-#: Projekt-/Worktree-MCP-Konfiguration mit Vorrang vor der globalen Datei (#1001).
-AGY_WORKSPACE_MCP_REL = Path(".agents") / "mcp_config.json"
-#: Exclude-Eintrag für die generierte Worktree-MCP-Konfiguration (#1001).
-_AGY_MCP_EXCLUDE_ZEILE = ".agents/mcp_config.json"
+#: Marker-Datei eines verwalteten temporären ``agy``-Session-Heimordners (#1001).
+AGY_SESSION_HEIM_MARKER = ".to-spawn-agy-home.json"
+#: Präfix eines temporären ``agy``-Session-Heimordners (#1001).
+AGY_SESSION_HEIM_PRAEFIX = "agy-home-"
+#: Größte akzeptierte Marker-Datei eines ``agy``-Session-Heimordners (#1001).
+_AGY_SESSION_MARKER_MAX = 4096
+#: Nutzer-Ordner, die per Symlink/Junction in das isolierte ``agy``-Session-Heim weitergereicht werden (#1001).
+_AGY_SESSION_WEITER_ORDNER: tuple[str, ...] = (".ssh", ".config", ".local", ".claude")
+#: Nutzer-Dateien, die ins isolierte ``agy``-Session-Heim weitergereicht werden (#1001).
+_AGY_SESSION_WEITER_DATEIEN: tuple[str, ...] = (".gitconfig", ".git-credentials")
 #: Ausdrücklicher Staffel-Übergabe-Marker im Handoff (wie ``staffel_stop.py``).
 _AGY_STAFFEL_MARKER = re.compile(r"^\s*\**\s*staffel\s*\**\s*:\s*\**\s*weiter", re.IGNORECASE | re.MULTILINE)
 _NANO_ZEIT = re.compile(r"(\.\d{6})\d+")
@@ -364,24 +378,26 @@ def agy_globale_mcp_server(heim: Path | None = None) -> dict[str, dict[str, Any]
     return server
 
 
+@dataclass(frozen=True)
+class AgySessionKontext:
+    """Temporärer, isolierter Heim-Kontext für eine ``agy``-Bau-Session (#1001)."""
+
+    session_heim: Path
+    echtes_heim: Path
+    mcp_config_pfad: Path
+    umgebung: dict[str, str]
+
+
 def agy_mcp_konfig_inhalt(
     erlaubte_server: Mapping[str, Mapping[str, Any]],
-    *,
-    globale_server: Mapping[str, Mapping[str, Any]] | None = None,
-    heim: Path | None = None,
 ) -> dict[str, dict[str, dict[str, Any]]]:
-    """Gefilterte ``mcp_config.json`` für einen ``agy``-Worktree (#1001).
+    """Gefilterte ``mcp_config.json`` für ein isoliertes ``agy``-Session-Heim (#1001).
 
-    Fremde globale MCP-Server erhalten ``"disabled": True``, damit Antigravity CLI sie
-    beim Session-Start nicht spawnt; fürs Ticket erlaubte MCP-Server bleiben aktiv.
+    Trägt ausschließlich die fürs Ticket erlaubten MCP-Server ein (leer ``{"mcpServers": {}}``
+    ohne Auswahl). Fremde globale MCP-Server werden bewusst gar nicht erst aufgenommen,
+    weil ``agy`` auch Einträge mit ``"disabled": True`` beim Start als Kindprozess spawnt.
     """
-    globale = globale_server if globale_server is not None else agy_globale_mcp_server(heim=heim)
     server: dict[str, dict[str, Any]] = {}
-    for name, definition in globale.items():
-        if name not in erlaubte_server:
-            kopie = dict(definition)
-            kopie["disabled"] = True
-            server[str(name)] = kopie
     for name, definition in erlaubte_server.items():
         server[str(name)] = {k: v for k, v in definition.items() if k != "disabled"}
     return {"mcpServers": server}
@@ -393,9 +409,10 @@ def agy_session_settings(
     globale_server: Mapping[str, Mapping[str, Any]] | None = None,
     heim: Path | None = None,
 ) -> dict[str, Any]:
-    """Session-``--settings``-Inhalt für ``agy`` zum Aussperren fremder MCP-Server (#1001).
+    """Session-``--settings``-Inhalt für ``agy`` als zweite Verteidigungslinie (#1001).
 
-    Gibt ``{}`` zurück, wenn keine globalen MCP-Server ausgeschlossen werden müssen.
+    Sperrt Werkzeug-Aufrufe fremder MCP-Server zur Laufzeit zusätzlich zur Prozess-Isolation
+    über das Session-Heim. Gibt ``{}`` zurück, wenn keine fremden globalen Server vorliegen.
     """
     globale = globale_server if globale_server is not None else agy_globale_mcp_server(heim=heim)
     ausgeschlossen = sorted(str(name) for name in globale if name not in erlaubte_server)
@@ -406,44 +423,67 @@ def agy_session_settings(
     return {"permissions": {"deny": [f"mcp({name}/*)" for name in ausgeschlossen]}}
 
 
-def _agy_mcp_exclude_ergaenzen(worktree: Path) -> bool:
-    """Trägt ``.agents/mcp_config.json`` lokal und idempotent in ``info/exclude`` ein (#1001)."""
-    ziel = config._git_exclude_pfad(worktree)
-    if ziel is None:
-        return False
-    datei, grenze = ziel
-    if not config._ist_unter_grenze_ohne_symlink(datei, grenze):
-        log.warning("info/exclude nicht sicher unter %s (%s) — nicht ergänzt", grenze, datei)
+def _ist_junction(pfad: Path) -> bool:
+    """Erkennt Windows-Ordner-Junctions/Reparse-Points ohne ihnen zu folgen (#1001)."""
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(pfad):
+                return True
+        except OSError:
+            return False
+    if os.name != "nt":
         return False
     try:
-        vorhanden = datei.read_text(encoding="utf-8") if datei.is_file() else ""
-    except OSError as fehler:
-        log.warning("info/exclude unlesbar (%s) — nicht ergänzt: %s", datei, fehler)
+        info = os.lstat(pfad)
+    except OSError:
         return False
-    zeilen = {zeile.strip() for zeile in vorhanden.splitlines()}
-    if _AGY_MCP_EXCLUDE_ZEILE in zeilen:
-        return False
-    trenner = "" if not vorhanden or vorhanden.endswith("\n") else "\n"
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    attrs = getattr(info, "st_file_attributes", 0)
+    return bool(attrs & reparse) and not stat.S_ISLNK(info.st_mode)
+
+
+def _ordner_verlinken(quelle: Path, ziel: Path, *, windows: bool = _WINDOWS) -> bool:
+    """Verlinkt den Ordner ``ziel`` → ``quelle`` (POSIX: Symlink, Windows: Junction mit Symlink-Rückfall)."""
+    echt_quelle = quelle.resolve()
+    if windows:
+        try:
+            import _winapi  # type: ignore[import-not-found]
+
+            create_junction = getattr(_winapi, "CreateJunction", None)
+            if create_junction is not None:
+                create_junction(str(echt_quelle), str(ziel))
+                return True
+        except (ImportError, OSError) as fehler:
+            log.debug("Windows-Junction %s -> %s nicht möglich (%s), versuche Symlink.", ziel, echt_quelle, fehler)
     try:
-        datei.parent.mkdir(parents=True, exist_ok=True)
-        with datei.open("a", encoding="utf-8") as strom:
-            strom.write(f"{trenner}{_AGY_MCP_EXCLUDE_ZEILE}\n")
+        os.symlink(echt_quelle, ziel, target_is_directory=True)
+        return True
     except OSError as fehler:
-        log.warning("info/exclude nicht schreibbar (%s): %s", datei, fehler)
+        log.warning("Ordner-Link %s -> %s fehlgeschlagen: %s", ziel, echt_quelle, fehler)
         return False
-    return True
 
 
-def agy_mcp_konfig_schreiben(
-    worktree: Path,
-    erlaubte_server: Mapping[str, Mapping[str, Any]],
-    *,
-    globale_server: Mapping[str, Mapping[str, Any]] | None = None,
-    heim: Path | None = None,
-) -> Path:
-    """Schreibt ``<worktree>/.agents/mcp_config.json`` atomar und schützt ``git status`` (#1001)."""
-    inhalt = agy_mcp_konfig_inhalt(erlaubte_server, globale_server=globale_server, heim=heim)
-    ziel = worktree / AGY_WORKSPACE_MCP_REL
+def _datei_verlinken_oder_kopieren(quelle: Path, ziel: Path, *, windows: bool = _WINDOWS) -> bool:
+    """Reicht eine kleine Konfigurationsdatei weiter (POSIX: Symlink, Windows: Symlink oder Kopie)."""
+    echt_quelle = quelle.resolve()
+    try:
+        os.symlink(echt_quelle, ziel)
+        return True
+    except OSError as fehler:
+        if not windows:
+            log.warning("Datei-Link %s -> %s fehlgeschlagen: %s", ziel, echt_quelle, fehler)
+            return False
+    try:
+        shutil.copy2(echt_quelle, ziel)
+        return True
+    except OSError as fehler:
+        log.warning("Datei-Kopie %s -> %s fehlgeschlagen: %s", ziel, echt_quelle, fehler)
+        return False
+
+
+def _schreibe_json_atomar(ziel: Path, inhalt: Mapping[str, Any]) -> None:
+    """Schreibt JSON atomar per Nachbardatei + ``os.replace``."""
     ziel.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(inhalt, ensure_ascii=False, indent=2) + "\n"
     tmp_name: str | None = None
@@ -452,7 +492,7 @@ def agy_mcp_konfig_schreiben(
             mode="w",
             encoding="utf-8",
             dir=ziel.parent,
-            prefix=".mcp_config.",
+            prefix=f".{ziel.name}.",
             suffix=".tmp",
             delete=False,
         ) as strom:
@@ -466,8 +506,279 @@ def agy_mcp_konfig_schreiben(
             except OSError:
                 pass
         raise
-    _agy_mcp_exclude_ergaenzen(worktree)
-    return ziel
+
+
+def agy_session_umgebung(
+    session_heim: Path | PurePath | str,
+    echtes_heim: Path | PurePath | str,
+    *,
+    basis_env: Mapping[str, str] | None = None,
+    plattform: str | None = None,
+    gitconfig_da: bool | None = None,
+) -> dict[str, str]:
+    """Umgebungs-Überschreibungen für eine isolierte ``agy``-Session (Linux + Windows, #1001).
+
+    Lenkt ``HOME`` (und unter Windows ``USERPROFILE``/``HOME``/``HOMEDRIVE``/``HOMEPATH``) auf
+    ``session_heim`` um, damit ``agy`` beim Laden von ``~/.gemini/config/mcp_config.json``
+    nur die ticket-gefilterte Datei sieht. Gleichzeitig bleiben ``git``, ``gh`` und
+    XDG-/AppData-Pfade über ``GIT_CONFIG_GLOBAL``, ``GH_CONFIG_DIR``, ``XDG_CONFIG_HOME`` und
+    ``XDG_DATA_HOME`` auf dem echten Heimordner erhalten, ohne bereits gesetzte Variablen zu
+    überschreiben.
+    """
+    ist_win = (plattform if plattform is not None else sys.platform) == "win32"
+    env_basis = os.environ if basis_env is None else basis_env
+    join = ntpath.join if ist_win else posixpath.join
+    session_str = os.fspath(session_heim)
+    echt_str = os.fspath(echtes_heim)
+
+    if gitconfig_da is None:
+        gitconfig_da = isinstance(echtes_heim, Path) and (echtes_heim / ".gitconfig").is_file()
+
+    neu: dict[str, str] = {}
+    if ist_win:
+        neu["USERPROFILE"] = session_str
+        neu["HOME"] = session_str
+        laufwerk, pfad_teil = ntpath.splitdrive(session_str)
+        if laufwerk and pfad_teil:
+            neu["HOMEDRIVE"] = laufwerk
+            neu["HOMEPATH"] = pfad_teil
+        appdata = (env_basis.get("APPDATA") or "").strip()
+        if not appdata:
+            appdata = join(echt_str, "AppData", "Roaming")
+            neu["APPDATA"] = appdata
+        if not (env_basis.get("LOCALAPPDATA") or "").strip():
+            neu["LOCALAPPDATA"] = join(echt_str, "AppData", "Local")
+        if not (env_basis.get("GH_CONFIG_DIR") or "").strip():
+            xdg_cfg_basis = (env_basis.get("XDG_CONFIG_HOME") or "").strip()
+            neu["GH_CONFIG_DIR"] = join(xdg_cfg_basis, "gh") if xdg_cfg_basis else join(appdata, "GitHub CLI")
+    else:
+        neu["HOME"] = session_str
+        if not (env_basis.get("GH_CONFIG_DIR") or "").strip():
+            xdg_cfg_basis = (env_basis.get("XDG_CONFIG_HOME") or "").strip() or join(echt_str, ".config")
+            neu["GH_CONFIG_DIR"] = join(xdg_cfg_basis, "gh")
+        if not (env_basis.get("XDG_CACHE_HOME") or "").strip():
+            neu["XDG_CACHE_HOME"] = join(echt_str, ".cache")
+        if not (env_basis.get("XDG_STATE_HOME") or "").strip():
+            neu["XDG_STATE_HOME"] = join(echt_str, ".local", "state")
+
+    if gitconfig_da and not (env_basis.get("GIT_CONFIG_GLOBAL") or "").strip():
+        neu["GIT_CONFIG_GLOBAL"] = join(echt_str, ".gitconfig")
+    if not (env_basis.get("XDG_CONFIG_HOME") or "").strip():
+        neu["XDG_CONFIG_HOME"] = join(echt_str, ".config")
+    if not (env_basis.get("XDG_DATA_HOME") or "").strip():
+        neu["XDG_DATA_HOME"] = join(echt_str, ".local", "share")
+    return neu
+
+
+def _sicher_verlinkbar(quelle: Path, session_heim: Path) -> bool:
+    """Verhindert Link-Schleifen, falls ``session_heim`` innerhalb von ``quelle`` liegt."""
+    try:
+        return not session_heim.resolve().is_relative_to(quelle.resolve())
+    except OSError:
+        return False
+
+
+def agy_session_heim_marker_lesen(ordner: Path) -> tuple[dict[str, Any], tuple[int, int]]:
+    """Liest und prüft den gebundenen Marker eines ``agy``-Session-Heims (#1001).
+
+    Wirft ``ValueError`` (ungültiger/fehlender Marker oder Symlink/Junction) bzw. ``OSError``.
+    """
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    info = os.lstat(ordner)
+    if stat.S_ISLNK(info.st_mode) or _ist_junction(ordner) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"agy-Session-Heim {ordner} ist kein echter Ordner (Symlink/Junction)")
+    if uid is not None and info.st_uid != uid:
+        raise ValueError(f"agy-Session-Heim {ordner} hat fremden Besitzer")
+    marker = ordner / AGY_SESSION_HEIM_MARKER
+    try:
+        m_vor = os.lstat(marker)
+    except FileNotFoundError:
+        raise ValueError(f"Marker {AGY_SESSION_HEIM_MARKER} fehlt in {ordner}") from None
+    if stat.S_ISLNK(m_vor.st_mode) or not stat.S_ISREG(m_vor.st_mode):
+        raise ValueError(f"Marker in {ordner} ist keine reguläre Datei")
+    if uid is not None and m_vor.st_uid != uid:
+        raise ValueError(f"Marker in {ordner} hat fremden Besitzer")
+    fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as datei:
+        m = os.fstat(datei.fileno())
+        if not stat.S_ISREG(m.st_mode) or (uid is not None and m.st_uid != uid):
+            raise ValueError(f"Marker in {ordner} ist keine eigene reguläre Datei")
+        if m.st_dev != m_vor.st_dev or m.st_ino != m_vor.st_ino or m.st_nlink != 1:
+            raise ValueError(f"Marker in {ordner} verändert oder mehrfach verlinkt")
+        roh = datei.read(_AGY_SESSION_MARKER_MAX + 1)
+    if len(roh) > _AGY_SESSION_MARKER_MAX:
+        raise ValueError(f"Marker in {ordner} zu groß")
+    try:
+        daten = json.loads(roh)
+    except ValueError:
+        raise ValueError(f"Marker in {ordner} enthält kein gültiges JSON") from None
+    eintraege = daten if isinstance(daten, dict) else {}
+    ordner_name = eintraege.get("ordner")
+    dev = eintraege.get("dev")
+    ino = eintraege.get("ino")
+    pid = eintraege.get("pid")
+    if (
+        not isinstance(ordner_name, str)
+        or ordner_name != ordner.name
+        or isinstance(dev, bool)
+        or not isinstance(dev, int)
+        or isinstance(ino, bool)
+        or not isinstance(ino, int)
+        or dev != info.st_dev
+        or ino != info.st_ino
+        or isinstance(pid, bool)
+        or not isinstance(pid, int)
+        or pid <= 0
+    ):
+        raise ValueError(f"Marker in {ordner} passt nicht zu diesem Session-Heim")
+    return eintraege, (info.st_dev, info.st_ino)
+
+
+def _baum_ohne_links_entfernen(pfad: Path) -> None:
+    """Entfernt ``pfad`` rekursiv; Symlinks und Windows-Junctions werden nur gelöst, NIE betreten (#1001)."""
+    with os.scandir(pfad) as eintraege:
+        for eintrag in eintraege:
+            kind = Path(eintrag.path)
+            if eintrag.is_symlink():
+                os.unlink(kind)
+            elif _ist_junction(kind):
+                os.rmdir(kind)
+            elif eintrag.is_dir(follow_symlinks=False):
+                _baum_ohne_links_entfernen(kind)
+            else:
+                try:
+                    os.unlink(kind)
+                except PermissionError:
+                    os.chmod(kind, stat.S_IWRITE | stat.S_IREAD)
+                    os.unlink(kind)
+    try:
+        os.rmdir(pfad)
+    except PermissionError:
+        os.chmod(pfad, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        os.rmdir(pfad)
+
+
+def agy_session_heim_entfernen(
+    session_heim: Path,
+    *,
+    erwartet: tuple[int, int] | None = None,
+) -> bool:
+    """Entfernt ein markiertes ``agy``-Session-Heim sicher ohne jemals Link-Ziele zu berühren (#1001).
+
+    Gibt ``False`` zurück, wenn der Ordner bereits fehlt; wirft ``ValueError`` bei fehlendem
+    oder ungültigem Marker und ``OSError`` bei TOCTOU-Abweichung oder Löschfehler.
+    """
+    if not os.path.lexists(session_heim):
+        return False
+    _, ordner_id = agy_session_heim_marker_lesen(session_heim)
+    if erwartet is not None and ordner_id != erwartet:
+        raise OSError(f"agy-Session-Heim {session_heim} wurde während der Prüfung ersetzt")
+    _baum_ohne_links_entfernen(session_heim)
+    return True
+
+
+def agy_session_heim_anlegen(
+    basis: Path,
+    erlaubte_server: Mapping[str, Mapping[str, Any]],
+    *,
+    echtes_heim: Path | None = None,
+    ticket: str | int | None = None,
+    basis_env: Mapping[str, str] | None = None,
+    plattform: str | None = None,
+) -> AgySessionKontext:
+    """Legt einen isolierten ``agy``-Session-Heimordner mit gefilterter ``mcp_config.json`` an (#1001).
+
+    Aufbau:
+    - ``<session_heim>/.gemini/antigravity-cli`` → Link/Junction auf den echten Datenordner
+      (bewahrt Login, ``trustedWorkspaces``, Datenbank und Transkripte).
+    - ``<session_heim>/.gemini/config/mcp_config.json`` → eigene Datei mit ausschließlich den
+      erlaubten MCP-Servern (leer ``{"mcpServers": {}}`` oder Manifest-Auswahl; fremde globale
+      Server fehlen komplett). Weitere Einträge aus ``~/.gemini/config/`` werden weitergereicht.
+    - ``.ssh``, ``.config``, ``.local``, ``.claude`` sowie ``.gitconfig``/``.git-credentials``
+      werden (sofern vorhanden) ohne Link-Schleife weitergereicht; zusätzlich setzt
+      :func:`agy_session_umgebung` ``GIT_CONFIG_GLOBAL``, ``GH_CONFIG_DIR`` und XDG-Variablen.
+    """
+    ist_win = (plattform if plattform is not None else sys.platform) == "win32"
+    heim = echtes_heim if echtes_heim is not None else config.heim_ordner()
+    basis.mkdir(parents=True, exist_ok=True)
+    praefix = (
+        f"{AGY_SESSION_HEIM_PRAEFIX}{ticket}-"
+        if ticket is not None and str(ticket).strip()
+        else AGY_SESSION_HEIM_PRAEFIX
+    )
+    session_heim = Path(tempfile.mkdtemp(prefix=praefix, dir=basis))
+    try:
+        info = os.lstat(session_heim)
+        marker_daten = {
+            "ordner": session_heim.name,
+            "dev": info.st_dev,
+            "ino": info.st_ino,
+            "pid": os.getpid(),
+            "pid_start": prozessbaum.startzeit(os.getpid()),
+            "angelegt": time.time(),
+            "ticket": str(ticket) if ticket is not None else "",
+        }
+        fd = os.open(
+            session_heim / AGY_SESSION_HEIM_MARKER,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as strom:
+            json.dump(marker_daten, strom, ensure_ascii=False)
+
+        # .gemini/antigravity-cli: echter Datenordner per Symlink/Junction (Auth, DB, Transkripte).
+        echt_daten = heim / AGY_DATEN_REL
+        echt_daten.mkdir(parents=True, exist_ok=True)
+        (session_heim / ".gemini").mkdir(parents=True, exist_ok=True)
+        if not _ordner_verlinken(echt_daten, session_heim / AGY_DATEN_REL, windows=ist_win):
+            raise OSError(f"antigravity-cli konnte nicht ins Session-Heim verlinkt werden: {echt_daten}")
+
+        # .gemini/config/: sonstige Konfig-Einträge weiterreichen, mcp_config.json exklusiv filtern.
+        session_cfg = session_heim / AGY_CONFIG_DIR_REL
+        session_cfg.mkdir(parents=True, exist_ok=True)
+        echt_cfg = heim / AGY_CONFIG_DIR_REL
+        if echt_cfg.is_dir():
+            for eintrag in sorted(echt_cfg.iterdir(), key=lambda p: p.name):
+                if eintrag.name.lower() == "mcp_config.json":
+                    continue
+                ziel = session_cfg / eintrag.name
+                if eintrag.is_dir() and _sicher_verlinkbar(eintrag, session_heim):
+                    _ordner_verlinken(eintrag, ziel, windows=ist_win)
+                elif eintrag.is_file():
+                    _datei_verlinken_oder_kopieren(eintrag, ziel, windows=ist_win)
+
+        mcp_pfad = session_heim / AGY_MCP_CONFIG_REL
+        _schreibe_json_atomar(mcp_pfad, agy_mcp_konfig_inhalt(erlaubte_server))
+
+        # Standard-Konfigordner und -dateien weiterreichen (ssh, git, gh, to-spawn).
+        for name in _AGY_SESSION_WEITER_ORDNER:
+            quelle = heim / name
+            if quelle.is_dir() and _sicher_verlinkbar(quelle, session_heim):
+                _ordner_verlinken(quelle, session_heim / name, windows=ist_win)
+        for name in _AGY_SESSION_WEITER_DATEIEN:
+            quelle = heim / name
+            if quelle.is_file():
+                _datei_verlinken_oder_kopieren(quelle, session_heim / name, windows=ist_win)
+
+        umgebung = agy_session_umgebung(
+            session_heim,
+            heim,
+            basis_env=basis_env,
+            plattform=plattform,
+            gitconfig_da=(heim / ".gitconfig").is_file(),
+        )
+        return AgySessionKontext(
+            session_heim=session_heim,
+            echtes_heim=heim,
+            mcp_config_pfad=mcp_pfad,
+            umgebung=umgebung,
+        )
+    except BaseException:
+        try:
+            _baum_ohne_links_entfernen(session_heim)
+        except OSError:
+            pass
+        raise
 
 
 def agy_transkript_pfad(conversation_id: str, *, agy_ordner: Path | None = None) -> Path:
