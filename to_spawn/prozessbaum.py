@@ -546,12 +546,12 @@ def baum_beenden(
     return not any(aktiv(p) for p in ziele)
 
 
-#: Shell-Programme, die lediglich ``bau.py`` bzw. einen Ticket-Tab umschließen.
-_SHELL_WRAPPER_NAMEN = frozenset({"pwsh", "powershell", "cmd", *("sh", "bash", "dash", "zsh", "env")})
-#: Tab-Shells unter Windows, die einen eigenen ``bau <N>``-Tab tragen können.
-_TAB_SHELL_NAMEN = frozenset({"pwsh", "powershell"})
-#: Prozesse, die ein Windows-Tab-``pwsh`` neben ``bau.py`` tragen darf (#782).
-_TAB_BEIWERK = ("conhost.exe", "openconsole.exe")
+#: Shell-Programme, die lediglich ``bau.py``/``wache.py`` bzw. einen Tab umschließen.
+SHELL_WRAPPER_NAMEN = frozenset({"pwsh", "powershell", "cmd", *("sh", "bash", "dash", "zsh", "env")})
+#: Tab-Shells unter Windows, die einen eigenen ``bau <N>``- oder ``wache <S>``-Tab tragen können.
+TAB_SHELL_NAMEN = frozenset({"pwsh", "powershell"})
+#: Prozesse, die ein Windows-Tab-``pwsh`` neben ``bau.py``/``wache.py`` tragen darf (#782).
+TAB_BEIWERK = ("conhost.exe", "openconsole.exe")
 _BAU_SKRIPT_TICKET_RE = re.compile(r"(?:^|[\s\"'/\\])bau\.py[\"']?\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
 _TICKET_TAB_RE = re.compile(r"(?:bau\.py[\"']?|(?:^|[\s\"'])bau)\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
 
@@ -567,7 +567,7 @@ class TicketProzessGruppe:
     tab_pids: tuple[int, ...]
 
 
-def _erstes_befehlswort(zeile: str) -> str:
+def erstes_befehlswort(zeile: str) -> str:
     """Erstes Befehls-Token einer Kommandozeile (auch bei Anführungszeichen mit Leerzeichen)."""
     sauber = zeile.lstrip()
     if not sauber:
@@ -583,8 +583,8 @@ def bau_ticket_aus_zeile(zeile: str) -> int | None:
     """Ticket-Nummer aus einer ``bau.py <N>``-Kommandozeile; ``None`` für Shells/Wrapper oder andere Skripte."""
     if not zeile or not zeile.strip() or ist_wrapper_zeile(zeile):
         return None
-    erstes = _erstes_befehlswort(zeile)
-    if programm_name(erstes, windows=True) in _SHELL_WRAPPER_NAMEN:
+    erstes = erstes_befehlswort(zeile)
+    if programm_name(erstes, windows=True) in SHELL_WRAPPER_NAMEN:
         return None
     treffer = _BAU_SKRIPT_TICKET_RE.search(zeile)
     return int(treffer.group(1)) if treffer else None
@@ -594,8 +594,8 @@ def ticket_tab_aus_zeile(zeile: str) -> int | None:
     """Ticket-Nummer eines eigenen ``bau <N>``-Tab-``pwsh``/``powershell``; sonst ``None`` (#782, #997)."""
     if not zeile or not zeile.strip():
         return None
-    erstes = _erstes_befehlswort(zeile)
-    if programm_name(erstes, windows=True) not in _TAB_SHELL_NAMEN:
+    erstes = erstes_befehlswort(zeile)
+    if programm_name(erstes, windows=True) not in TAB_SHELL_NAMEN:
         return None
     treffer = _TICKET_TAB_RE.search(zeile)
     return int(treffer.group(1)) if treffer else None
@@ -626,7 +626,7 @@ def ticket_bau_prozesse(
 
     def _ist_beiwerk(k_pid: int) -> bool:
         zeile = prozesse_liste.get(k_pid, (0, "", 0))[1].lower()
-        return any(b in zeile for b in _TAB_BEIWERK)
+        return any(b in zeile for b in TAB_BEIWERK)
 
     def _nachkommen_mit_wurzel(wurzel: int) -> list[int]:
         raus: list[int] = []

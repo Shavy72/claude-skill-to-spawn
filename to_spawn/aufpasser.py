@@ -4762,8 +4762,8 @@ def pc_wache_spec_aus_zeile(zeile: str) -> int | None:
     """Spec-Nummer aus einer laufenden ``wache.py <S>``-Kommandozeile; sonst ``None`` (#999)."""
     if not zeile or not zeile.strip() or prozessbaum.ist_wrapper_zeile(zeile) or _WACHE_NICHT_LAUF_RE.search(zeile):
         return None
-    erstes = prozessbaum._erstes_befehlswort(zeile)
-    if prozessbaum.programm_name(erstes, windows=True) in prozessbaum._SHELL_WRAPPER_NAMEN:
+    erstes = prozessbaum.erstes_befehlswort(zeile)
+    if prozessbaum.programm_name(erstes, windows=True) in prozessbaum.SHELL_WRAPPER_NAMEN:
         return None
     treffer = _WACHE_SKRIPT_SPEC_RE.search(zeile)
     return int(treffer.group(1)) if treffer else None
@@ -4780,8 +4780,8 @@ def pc_wache_pids(prozesse: Mapping[int, tuple[int, str, int]], spec: int | str)
 def _pc_wache_tab_spec_aus_zeile(zeile: str) -> int | None:
     if not zeile or not zeile.strip():
         return None
-    erstes = prozessbaum._erstes_befehlswort(zeile)
-    if prozessbaum.programm_name(erstes, windows=True) not in prozessbaum._TAB_SHELL_NAMEN:
+    erstes = prozessbaum.erstes_befehlswort(zeile)
+    if prozessbaum.programm_name(erstes, windows=True) not in prozessbaum.TAB_SHELL_NAMEN:
         return None
     treffer = _WACHE_TAB_RE.search(zeile)
     return int(treffer.group(1)) if treffer else None
@@ -4811,7 +4811,7 @@ def _pc_wache_teilbaum(
 
     def _ist_beiwerk(k_pid: int) -> bool:
         zeile = prozesse.get(k_pid, (0, "", 0))[1].lower()
-        return any(b in zeile for b in prozessbaum._TAB_BEIWERK)
+        return any(b in zeile for b in prozessbaum.TAB_BEIWERK)
 
     aussen: list[int] = []
     for w_pid in sorted(wache_menge):
@@ -5431,7 +5431,7 @@ def pc_aufseher_pruefen(
                     while time.monotonic() < frist:
                         if _pc_sperre_belegt(wache_sperre):
                             break
-                        time.sleep(0.05)
+                        time.sleep(0.1)
 
                 aktion = "neugestartet_haengt" if war_haengend else "gestartet"
                 wie = f"mit Gespräch {resume_sid[:8]}… fortgesetzt" if resume_sid else "gestartet"
