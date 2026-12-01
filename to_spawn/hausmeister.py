@@ -469,7 +469,7 @@ def ist_test_db(repo: Path, pfad: str) -> bool:
     if pfad_db not in TEST_DB_PFADE:
         return False
     try:
-        return (repo / pfad).lstat().st_size <= TEST_DB_GRENZE_BYTES
+        return os.lstat(hausmeister_windows.langpfad(repo / pfad)).st_size <= TEST_DB_GRENZE_BYTES
     except OSError:
         return False
 
@@ -1110,7 +1110,7 @@ def sicherungen_aufraeumen(*, loeschen: bool = False, jetzt: float | None = None
 def _git_ohne_frage(cwd: Path, *args: str) -> str:
     """git ohne Passwort-Abfrage: ohne Zugang scheitert der Aufruf, statt 300 s zu warten."""
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
-    return aufpasser.git_lauf(cwd, *args, env=env)
+    return aufpasser.git_lauf(cwd, *_win_git_args(*args), env=env)
 
 
 def _sicherung_remotes() -> list[str]:
@@ -1774,12 +1774,13 @@ def _eingetragene_worktrees() -> list[Path]:
 
 
 def _pfad_schluessel(pfad: Path) -> str:
-    """Vergleichs-Schlüssel eines Ordners: aufgelöst, unter Windows ohne Groß/klein."""
+    """Vergleichs-Schlüssel eines Ordners: aufgelöst, unter Windows ohne Groß/klein und
+    ohne ``\\\\?\\``-Langpfad-Vorsatz (#995)."""
     try:
         echt = pfad.resolve()
     except (OSError, RuntimeError):
         echt = pfad
-    return os.path.normcase(str(echt))
+    return os.path.normcase(hausmeister_windows.langpfad_entfernen(echt))
 
 
 def _ausgecheckt_in(repo: Path, zweig: str) -> str | None:
@@ -2074,16 +2075,18 @@ def _git_baum_sha(echt: Path, *, ohne_erzeugnisse: bool) -> str | None:
     Leerer Ordner oder unbekannte Dateitypen ⇒ ``None``.
     """
 
+    echt_os = Path(hausmeister_windows.langpfad(echt))
+
     def baum(d: Path) -> bytes | None:
         eintraege: list[tuple[str, bytes]] = []
         with os.scandir(d) as it:
             items = list(it)
         for e in items:
-            if d == echt and e.name == ".git" and e.is_file(follow_symlinks=False):
+            if d == echt_os and e.name == ".git" and e.is_file(follow_symlinks=False):
                 continue
             info = e.stat(follow_symlinks=False)
             art = info.st_mode
-            rel = Path(e.path).relative_to(echt).as_posix()
+            rel = Path(e.path).relative_to(echt_os).as_posix()
             if stat.S_ISDIR(art):
                 sub = baum(Path(e.path))
                 if sub is not None:
@@ -2109,7 +2112,7 @@ def _git_baum_sha(echt: Path, *, ohne_erzeugnisse: bool) -> str | None:
         return hashlib.sha1(f"tree {len(inhalt)}\0".encode() + inhalt).digest()
 
     try:
-        roh = baum(echt)
+        roh = baum(echt_os)
     except OSError as fehler:
         raise _Bleibt(f"Ordner nicht lesbar: {_kurz(fehler)}", fehler=True) from None
     return roh.hex() if roh is not None else None
@@ -2117,19 +2120,20 @@ def _git_baum_sha(echt: Path, *, ohne_erzeugnisse: bool) -> str | None:
 
 def _datei_blobs(echt: Path, *, ohne_erzeugnisse: bool) -> dict[str, str] | None:
     """#241 (Windows-Rückfall ohne POSIX-Ausführbit): ``{rel_posix: blob_sha_hex}`` aller Dateien."""
+    echt_os = Path(hausmeister_windows.langpfad(echt))
     blobs: dict[str, str] = {}
-    stapel = [echt]
+    stapel = [echt_os]
     try:
         while stapel:
             d = stapel.pop()
             with os.scandir(d) as it:
                 items = list(it)
             for e in items:
-                if d == echt and e.name == ".git" and e.is_file(follow_symlinks=False):
+                if d == echt_os and e.name == ".git" and e.is_file(follow_symlinks=False):
                     continue
                 info = e.stat(follow_symlinks=False)
                 art = info.st_mode
-                rel = Path(e.path).relative_to(echt).as_posix()
+                rel = Path(e.path).relative_to(echt_os).as_posix()
                 if stat.S_ISDIR(art):
                     stapel.append(Path(e.path))
                 elif stat.S_ISREG(art):
@@ -2284,13 +2288,14 @@ def _ohne_git_baum_pruefen(echt: Path, jetzt: float) -> None:
     Geheimnis-Verdacht (:data:`OHNE_GIT_GEHEIMNISSE` ohne :func:`_neu_erzeugbar`),
     unbekannten/zu großen Datenbanken sowie jedem ``OSError``.
     """
+    echt_os = Path(hausmeister_windows.langpfad(echt))
     try:
-        wurzel_stat = os.lstat(echt)
+        wurzel_stat = os.lstat(echt_os)
     except OSError as fehler:
         raise _Bleibt(f"Ordner nicht lesbar: {_kurz(fehler)}", fehler=True) from None
     if jetzt - wurzel_stat.st_mtime < OHNE_GIT_ALTER_SEKUNDEN:
         raise _Bleibt("frisch geändert (ohne Git)")
-    stapel = [echt]
+    stapel = [echt_os]
     while stapel:
         d = stapel.pop()
         try:
@@ -2298,17 +2303,17 @@ def _ohne_git_baum_pruefen(echt: Path, jetzt: float) -> None:
                 eintraege = list(it)
         except OSError as fehler:
             raise _Bleibt(f"Ordner nicht lesbar: {_kurz(fehler)}", fehler=True) from None
-        if d != echt:
+        if d != echt_os:
             namen = {e.name for e in eintraege}
             if ".git" in namen or {"HEAD", "objects", "refs"} <= namen:
-                rel_d = d.relative_to(echt).as_posix()
+                rel_d = d.relative_to(echt_os).as_posix()
                 raise _Bleibt(f"eingebettetes Repo {rel_d}", fuer_mensch=True)
         for e in eintraege:
             try:
                 info = e.stat(follow_symlinks=False)
             except OSError as fehler:
                 raise _Bleibt(f"Eintrag nicht lesbar ({e.name}): {_kurz(fehler)}", fehler=True) from None
-            rel = Path(e.path).relative_to(echt).as_posix()
+            rel = Path(e.path).relative_to(echt_os).as_posix()
             art = info.st_mode
             if stat.S_ISSOCK(art) or stat.S_ISFIFO(art):
                 raise _Bleibt(f"Socket/FIFO im Ordner ({rel}) — ein Prozess lebt evtl.")
@@ -2325,7 +2330,7 @@ def _ohne_git_baum_pruefen(echt: Path, jetzt: float) -> None:
 def _ist_leerer_ordner(echt: Path) -> bool:
     """``True``, wenn ``echt`` keinen einzigen Eintrag enthält (fail-closed bei Lesefehler, #981)."""
     try:
-        with os.scandir(echt) as it:
+        with os.scandir(hausmeister_windows.langpfad(echt)) as it:
             return next(it, None) is None
     except OSError as fehler:
         raise _Bleibt(f"Ordner nicht lesbar: {_kurz(fehler)}", fehler=True) from None
@@ -2583,11 +2588,15 @@ def _juengste_aenderung(echt: Path) -> float:
     ponytail: läuft durch den ganzen Baum; bei riesigen Ordnern (node_modules) teuer —
     dann auf ``git status``-Pfade plus Git-Ordner begrenzen."""
     neu = 0.0
-    pfade: list[str] = [str(echt)]
+    echt_os = hausmeister_windows.langpfad(echt)
+    pfade: list[str] = [echt_os]
     git_ordner = _git_oder_none(echt, "rev-parse", "--absolute-git-dir")
     if git_ordner:
-        pfade += [os.path.join(git_ordner, n) for n in ("index", "HEAD", os.path.join("logs", "HEAD"))]
-    for wurzel, unter, dateien in os.walk(echt):
+        pfade += [
+            hausmeister_windows.langpfad(os.path.join(git_ordner, n))
+            for n in ("index", "HEAD", os.path.join("logs", "HEAD"))
+        ]
+    for wurzel, unter, dateien in os.walk(echt_os):
         unter[:] = [u for u in unter if u != ".git"]
         pfade += [os.path.join(wurzel, n) for n in (*unter, *dateien)]
     for pfad in pfade:
@@ -3154,9 +3163,19 @@ def _zeitpunkt(text: object) -> float | None:
 # --- Git ------------------------------------------------------------------------
 
 
+def _win_git_args(*args: str) -> tuple[str, ...]:
+    """Ergänzt unter Windows ``-c core.longpaths=true`` gegen ``WinError 206`` (#995).
+
+    Linux-Aufrufe bleiben unverändert.
+    """
+    if _ist_windows():
+        return ("-c", "core.longpaths=true", *args)
+    return args
+
+
 def _git_oder_none(cwd: Path, *args: str) -> str | None:
     try:
-        return aufpasser.git_lauf(cwd, *args).strip()
+        return aufpasser.git_lauf(cwd, *_win_git_args(*args)).strip()
     except RuntimeError:
         return None
 
@@ -3196,13 +3215,15 @@ def _status(repo: Path, *pathspec: str) -> list[tuple[str, str]]:
     """``(XY, Pfad)`` aller geänderten, neuen und ignorierten Dateien (einzeln)."""
     roh = aufpasser.git_lauf(
         repo,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignored",
-        "--",
-        *pathspec,
+        *_win_git_args(
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            *pathspec,
+        ),
     )
     teile = roh.split("\0")
     eintraege: list[tuple[str, str]] = []
@@ -3247,7 +3268,7 @@ def _ungesichertes(
     auf_server = list(server_zweige.values())
     if _nur_im_reflog(repo, ist_worktree, auf_server):
         raise _Bleibt("ungesicherte Commits im Verlauf (Reflog, auf keinem Zweig)", fuer_mensch=True)
-    for zeile in aufpasser.git_lauf(repo, "ls-files", "-s").splitlines():
+    for zeile in aufpasser.git_lauf(repo, *_win_git_args("ls-files", "-s")).splitlines():
         if zeile.startswith("160000 "):
             raise _Bleibt(f"Submodul {zeile.split(chr(9), 1)[-1]}", fuer_mensch=True)
 
@@ -3329,7 +3350,7 @@ def _git_bytes(cwd: Path, *args: str, eingabe: bytes | None = None) -> bytes:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
     try:
         ergebnis = subprocess.run(
-            ["git", *args],
+            ["git", *_win_git_args(*args)],
             cwd=str(cwd),
             input=eingabe,
             env=env,
@@ -3505,7 +3526,7 @@ def _verwaist_auf_server(repo: Path, verwaist: set[str], server: list[str]) -> b
 def _existiert_streng(pfad: Path) -> bool:
     """``True`` wenn ``pfad`` existiert, ``False`` nur bei ``FileNotFoundError`` (``PermissionError`` steigt auf)."""
     try:
-        os.lstat(pfad)
+        os.lstat(hausmeister_windows.langpfad(pfad))
     except FileNotFoundError:
         return False
     return True
@@ -3523,7 +3544,7 @@ def _reflog_dateien(git_dir: Path, ist_worktree: bool) -> list[Path]:
         wurzeln.append(logs_dir)
     wt_dir = git_dir / "worktrees"
     if not ist_worktree and _existiert_streng(wt_dir):
-        with os.scandir(wt_dir) as it:
+        with os.scandir(hausmeister_windows.langpfad(wt_dir)) as it:
             eintraege = sorted(it, key=lambda e: e.name)
         for eintrag in eintraege:
             if eintrag.is_dir(follow_symlinks=False):
@@ -3534,7 +3555,7 @@ def _reflog_dateien(git_dir: Path, ist_worktree: bool) -> list[Path]:
     stapel = list(wurzeln)
     while stapel:
         ordner = stapel.pop()
-        with os.scandir(ordner) as it:
+        with os.scandir(hausmeister_windows.langpfad(ordner)) as it:
             for eintrag in it:
                 if eintrag.is_dir(follow_symlinks=False):
                     stapel.append(Path(eintrag.path))
@@ -3864,7 +3885,7 @@ def halb_angelegt_entfernen(hauptrepo: Path, worktree: Path, neuer_zweig: str | 
     try:
         # Bekanntes Hauptrepo statt Ableitung aus dem halben Ordner: ist er kein
         # Worktree, liefe git sonst die Eltern hoch und träfe ein fremdes Repo.
-        aufpasser.git_lauf(hauptrepo, "worktree", "remove", "--force", str(worktree))
+        _worktree_entfernen(hauptrepo, worktree, force=True)
     except (RuntimeError, OSError) as fehler:
         _log_schreiben(
             Ergebnis(
@@ -3879,7 +3900,7 @@ def halb_angelegt_entfernen(hauptrepo: Path, worktree: Path, neuer_zweig: str | 
         log.error("Halber Worktree %s ließ sich nicht entfernen: %s", worktree, fehler)
         return False
     try:
-        aufpasser.git_lauf(hauptrepo, "worktree", "prune")
+        aufpasser.git_lauf(hauptrepo, *_win_git_args("worktree", "prune"))
     except (RuntimeError, OSError) as fehler:
         log.warning("git worktree prune nach %s scheiterte: %s", worktree, fehler)
     # Zeile erst nach dem Entfernen: je Ordner genau eine Zeile „gelöscht“ oder „bleibt“.
@@ -3924,26 +3945,88 @@ def _als_worktree_eingetragen(hauptrepo: Path, worktree: Path) -> bool:
 # --- Löschen + Log --------------------------------------------------------------
 
 
+def rmtree_sicher(ordner: str | Path) -> None:
+    """Entfernt ``ordner`` rekursiv; nutzt unter Windows Extended-Length-Pfade (``\\\\?\\…``)
+    gegen ``WinError 206`` (#995) und hebt Schreibschutz über
+    :func:`hausmeister_windows.schreibschutz_weg` auf.
+
+    Lebt bewusst im Hausmeister-Hauptmodul, damit alle Lösch-Aufrufe zentral an einer Stelle
+    bleiben (#1368).
+    """
+    ziel = hausmeister_windows.langpfad(ordner)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(ziel, onexc=hausmeister_windows.schreibschutz_weg)
+    else:
+        shutil.rmtree(ziel, onerror=hausmeister_windows.schreibschutz_weg)
+
+
+def _worktree_entfernen(
+    hauptrepo: Path,
+    worktree: Path,
+    *,
+    force: bool = True,
+    via_spec_git: bool = False,
+) -> None:
+    """Entfernt einen verknüpften Worktree; unter Windows mit ``-c core.longpaths=true``
+    und langpfad-sicherem Rückfall (``rmtree_sicher`` + ``git worktree prune``) gegen
+    ``WinError 206`` (#995). Linux-Verhalten bleibt unverändert."""
+    remove_args = ("worktree", "remove", "--force", str(worktree)) if force else ("worktree", "remove", str(worktree))
+    if not _ist_windows():
+        if via_spec_git:
+            weg = _git_spec_aufraeumen(hauptrepo, *remove_args)
+            if weg.returncode != 0:
+                raise RuntimeError(weg.stderr.strip()[:160])
+            return
+        aufpasser.git_lauf(hauptrepo, *remove_args)
+        return
+
+    fehler_text = ""
+    try:
+        if via_spec_git:
+            weg = _git_spec_aufraeumen(hauptrepo, *remove_args)
+            if weg.returncode == 0:
+                return
+            fehler_text = weg.stderr.strip()[:160]
+        else:
+            aufpasser.git_lauf(hauptrepo, *_win_git_args(*remove_args))
+            return
+    except (RuntimeError, OSError, subprocess.SubprocessError) as fehler:
+        fehler_text = str(fehler)
+
+    log.warning(
+        "Hausmeister (Windows): git worktree remove für %s gescheitert (%s) — "
+        "Fallback über langpfad-sicheres rmtree + worktree prune (#995)",
+        worktree,
+        fehler_text,
+    )
+    ziel_os = hausmeister_windows.langpfad(worktree)
+    if os.path.lexists(ziel_os):
+        rmtree_sicher(worktree)
+    if via_spec_git:
+        _git_spec_aufraeumen(hauptrepo, "worktree", "prune")
+    else:
+        aufpasser.git_lauf(hauptrepo, *_win_git_args("worktree", "prune"))
+
+
 def _loeschen(ordner: Path, ist_worktree: bool, nur_leer: bool = False) -> None:
     if nur_leer:
+        ziel_os = hausmeister_windows.langpfad(ordner)
         try:
-            os.rmdir(ordner)
+            os.rmdir(ziel_os)
         except PermissionError as fehler:
-            hausmeister_windows.schreibschutz_weg(os.rmdir, str(ordner), fehler)
+            hausmeister_windows.schreibschutz_weg(os.rmdir, ziel_os, fehler)
         return
     if ist_worktree:
         hauptrepo = _hauptrepo(ordner)
         zweig = _git_oder_none(ordner, "symbolic-ref", "--short", "-q", "HEAD")
-        aufpasser.git_lauf(hauptrepo, "worktree", "remove", "--force", str(ordner))
-        aufpasser.git_lauf(hauptrepo, "worktree", "prune")
+        _worktree_entfernen(hauptrepo, ordner, force=True)
+        aufpasser.git_lauf(hauptrepo, *_win_git_args("worktree", "prune"))
         if zweig and zweig.startswith("ticket/"):  # #1439: wirft nie, entscheidet selbst
             erg = zweig_aufraeumen(hauptrepo, zweig, loeschen=True, ort="lokal")
             if erg.fehler or (erg.art == "bleibt" and erg.fuer_mensch):
                 log.warning("Hausmeister: %s entfernt, Zweig %s bleibt: %s", ordner, zweig, erg.grund)
-    elif sys.version_info >= (3, 12):
-        shutil.rmtree(ordner, onexc=hausmeister_windows.schreibschutz_weg)
     else:
-        shutil.rmtree(ordner, onerror=hausmeister_windows.schreibschutz_weg)
+        rmtree_sicher(ordner)
 
 
 def helfer_ordner_loeschen(ort: Path, name: str) -> bool:
@@ -3986,13 +4069,14 @@ def _baum_alter_pruefen(
     uhr: Callable[[], float] = time.monotonic,
 ) -> None:
     """Prüft ohne Symlink-Verfolgung, dass weder ``ordner`` noch ein Eintrag darin zu jung ist."""
+    ordner_os = Path(hausmeister_windows.langpfad(ordner))
     try:
-        wurzel_info = os.lstat(ordner)
+        wurzel_info = os.lstat(ordner_os)
     except OSError as fehler:
         raise _Bleibt(f"Ordner nicht lesbar: {_kurz(fehler)}", fehler=True) from None
     if jetzt - wurzel_info.st_mtime < mindestalter_s:
         raise _Bleibt("frisch (jünger als Mindestalter)")
-    stapel: list[str] = [str(ordner)]
+    stapel: list[str] = [str(ordner_os)]
     while stapel:
         if frist is not None and uhr() >= frist:
             raise _ZeitgrenzeErreicht()
@@ -4010,7 +4094,7 @@ def _baum_alter_pruefen(
             except OSError as fehler:
                 raise _Bleibt(f"Eintrag nicht lesbar ({eintrag.name}): {_kurz(fehler)}", fehler=True) from None
             if jetzt - info.st_mtime < mindestalter_s:
-                rel = Path(eintrag.path).relative_to(ordner).as_posix()
+                rel = Path(eintrag.path).relative_to(ordner_os).as_posix()
                 raise _Bleibt(f"frisch ({rel})")
             if stat.S_ISDIR(info.st_mode):
                 stapel.append(eintrag.path)
@@ -4183,7 +4267,7 @@ def temp_ordner_loeschen(ordner: Path, *, erwartet: tuple[int, int] | None = Non
     Löschen wird per ``os.lstat`` erneut gegen Symlink-Tausch und (mit ``erwartet``) gegen
     ``(st_dev, st_ino)``-Wechsel geprüft (TOCTOU-Schutz).
     """
-    info = os.lstat(ordner)
+    info = os.lstat(hausmeister_windows.langpfad(ordner))
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise OSError(f"Temp-Rest {ordner} ist kein echter Ordner mehr (Symlink?)")
     if erwartet is not None and (info.st_dev, info.st_ino) != erwartet:
@@ -4195,8 +4279,8 @@ def temp_ordner_loeschen(ordner: Path, *, erwartet: tuple[int, int] | None = Non
         except RuntimeError:
             haupt = None
         if haupt is not None and _als_worktree_eingetragen(haupt, ordner):
-            aufpasser.git_lauf(haupt, "worktree", "remove", "--force", str(ordner))
-            aufpasser.git_lauf(haupt, "worktree", "prune")
+            _worktree_entfernen(haupt, ordner, force=True)
+            aufpasser.git_lauf(haupt, *_win_git_args("worktree", "prune"))
             return
     _loeschen(ordner, False)
 
@@ -4503,7 +4587,7 @@ def _git_spec_aufraeumen(cwd: Path, *args: str) -> subprocess.CompletedProcess[s
     """Git-Aufruf für :func:`spec_aufraeumen` (fensterlos unter Windows, ohne interaktive Abfrage)."""
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.run(
-        ["git", "-C", str(cwd), *args],
+        ["git", "-C", str(cwd), *_win_git_args(*args)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -4585,7 +4669,7 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         if eintrag.gesperrt:
             wt_bleibt.append((wt_pfad, "gesperrt"))
             continue
-        if not wt_pfad.is_dir():
+        if not os.path.isdir(hausmeister_windows.langpfad(wt_pfad)):
             continue
         try:
             status = _git_spec_aufraeumen(wt_pfad, "status", "--porcelain", "--untracked-files=all")
@@ -4612,14 +4696,11 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
             wt_weg.append(wt_pfad)
             continue
         try:
-            weg = _git_spec_aufraeumen(haupt, "worktree", "remove", str(wt_pfad))
-        except (OSError, subprocess.SubprocessError) as err:
+            _worktree_entfernen(haupt, wt_pfad, force=False, via_spec_git=True)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as err:
             fehler.append(f"worktree remove {wt_pfad.name}: {err}")
             continue
-        if weg.returncode == 0:
-            wt_weg.append(wt_pfad)
-        else:
-            fehler.append(f"worktree remove {wt_pfad.name}: {weg.stderr.strip()[:160]}")
+        wt_weg.append(wt_pfad)
 
     if loeschen:
         try:
