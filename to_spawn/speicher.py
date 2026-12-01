@@ -57,10 +57,11 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -434,16 +435,147 @@ def _claude_eintraege(ordner: Path) -> list[Path] | None:
     return treffer
 
 
+#: Muster für Vorfahren einer Windows-Session: Bau-Starter vs. Steuer-Skripte (#996).
+_BAU_SKRIPT_RE = re.compile(r"(?:^|[\s\"'\\/])bau\.py(?:[\"'\s]|$)", re.IGNORECASE)
+_BAU_TICKET_RE = re.compile(
+    r"(?:^|[\s\"'\\/])bau\.py[\"']?(?:\s+--?[a-zA-Z0-9_-]+(?:=\S+)?)*\s+(\d+)(?:[\s\"']|$)",
+    re.IGNORECASE,
+)
+_NICHT_BAU_SKRIPT_RE = re.compile(
+    r"(?:^|[\s\"'\\/])(?:wache|leitstand|leitstand_fenster|hausmeister|hausmeister_windows)\.py(?:[\"'\s]|$)"
+    r"|(?:^|[\s\"'\\/])to_spawn\.py[\"']?\s+hausmeister(?:[\s\"']|$)",
+    re.IGNORECASE,
+)
+_SPEC_NAME_RE = re.compile(r"^spec-(\d+)$")
+
+
+def _windows_vorfahren(liste: dict[int, tuple[int, str, int]], pid: int) -> list[int]:
+    """Vorfahren-PIDs von ``pid`` in einer Windows-Prozessliste (nächster Elternteil zuerst, #996).
+
+    Recycelte Eltern-PIDs (Elternteil startete nach dem Kind) und Kreise beenden die Kette.
+    """
+    vorfahren: list[int] = []
+    gesehen = {pid}
+    aktuell = pid
+    for _ in range(64):
+        eintrag = liste.get(aktuell)
+        if eintrag is None:
+            break
+        eltern, _zeile, start = eintrag
+        if eltern in gesehen or eltern not in liste:
+            break
+        eltern_start = liste[eltern][2]
+        if start and eltern_start and eltern_start > start:
+            break
+        vorfahren.append(eltern)
+        gesehen.add(eltern)
+        aktuell = eltern
+    return vorfahren
+
+
+def _windows_bau_ticket(liste: dict[int, tuple[int, str, int]], pid: int) -> tuple[bool, int | None]:
+    """Erkennt, ob ``pid`` unter Windows eine aktive ``bau.py``-Session ist, und nennt ggf. ihr Ticket (#996).
+
+    Fremde Claude-Prozesse sowie Leitstand-, Aufseher- (``wache.py``) und Hausmeister-Sessions
+    liefern ``(False, None)``.
+    """
+    for vorfahr in _windows_vorfahren(liste, pid):
+        zeile = liste[vorfahr][1]
+        if not zeile:
+            continue
+        if _NICHT_BAU_SKRIPT_RE.search(zeile):
+            return False, None
+        if _BAU_SKRIPT_RE.search(zeile):
+            treffer = _BAU_TICKET_RE.search(zeile)
+            return True, (int(treffer.group(1)) if treffer else None)
+    return False, None
+
+
+def _manifest_tickets(datei: Path) -> set[int] | None:
+    """Liest die Ticket-Nummern aus einer Spec-Manifest-Datei; Fehler → ``None`` (#996)."""
+    try:
+        roh = json.loads(datei.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(roh, dict):
+        return None
+    tickets = roh.get("tickets")
+    if not isinstance(tickets, dict):
+        return None
+    return {int(k) for k in tickets if str(k).isdigit()}
+
+
+def _erste_zahl_arg(argv: list[str]) -> str | None:
+    """Erstes reines Zahlen-Argument in ``argv[1:]`` (überspringt Schalter mit ``-``)."""
+    for arg in argv[1:]:
+        if arg.startswith("-"):
+            continue
+        if arg.isdigit():
+            return arg
+    return None
+
+
+def _windows_spec_kontext(konfig: dict[str, Any] | None, wo: str | None) -> tuple[set[int] | None, str | None]:
+    """Ticket-Menge und Name der laufenden Spec unter Windows aus Manifest + Kontext (#996).
+
+    Liefert ``(None, None)``, wenn kein Repo-Kontext (``config.Konfig``) oder kein passendes
+    Manifest bekannt ist — dann zählen weiterhin nur aktive ``bau.py``-Sessions ohne fremde
+    oder Steuer-Sessions.
+    """
+    if not isinstance(konfig, config.Konfig) or konfig.datei is None:
+        return None, None
+    man_dir = config.pfad(konfig, "manifeste")
+    if not man_dir.is_dir():
+        return None, None
+
+    spec_nr: str | None = None
+    if wo:
+        m = _SPEC_NAME_RE.match(wo.strip())
+        if m:
+            spec_nr = m.group(1)
+    if spec_nr is None:
+        for var in ("TO_SPAWN_SPEC", "TO_SPAWN_WACHE_SPEC"):
+            wert = (os.environ.get(var) or "").strip()
+            if wert.isdigit():
+                spec_nr = wert
+                break
+    skript_name = Path(sys.argv[0]).name.lower() if sys.argv else ""
+    if spec_nr is None and skript_name == "wache.py":
+        spec_nr = _erste_zahl_arg(sys.argv)
+
+    if spec_nr is not None:
+        tickets = _manifest_tickets(man_dir / f"spec-{spec_nr}.json")
+        if tickets is not None:
+            return tickets, f"spec-{spec_nr}"
+
+    ticket_text = (os.environ.get("TO_SPAWN_TICKET") or "").strip()
+    ticket_nr: int | None = int(ticket_text) if ticket_text.isdigit() else None
+    if ticket_nr is None and skript_name == "bau.py":
+        zahl = _erste_zahl_arg(sys.argv)
+        if zahl is not None:
+            ticket_nr = int(zahl)
+    if ticket_nr is not None:
+        for datei in sorted(man_dir.glob("spec-*.json")):
+            tickets = _manifest_tickets(datei)
+            if tickets is not None and ticket_nr in tickets:
+                return tickets, datei.stem
+    return None, None
+
+
 def _windows_sessions_aus(
     liste: dict[int, tuple[int, str, int]],
     *,
     mit_stillen: bool = False,
+    nur_bau: bool = False,
+    tickets: Collection[int] | None = None,
 ) -> int | None:
     """Zählt laufende Bau-Sessions (``claude``/``agy``, ohne ``-p``/``--print``) aus einer
-    Windows-Prozessliste (:func:`prozessbaum.prozesse`, #284).
+    Windows-Prozessliste (:func:`prozessbaum.prozesse`, #284, #996).
 
     Leere Prozessliste heißt unlesbar (``None``). Eltern-Kind-Paare aus Hülle + Zielprozess
     (z. B. ``cmd.exe /c claude.cmd`` → ``node.exe … claude-code/cli.js``) zählen nur einmal.
+    Mit ``nur_bau=True`` (oder ``tickets``) zählen nur aktive ``bau.py``-Sessions — fremde
+    Claude-Prozesse sowie Leitstand-, Aufseher- und Hausmeister-Sessions werden ausgeschlossen.
     """
     if not liste:
         return None
@@ -455,10 +587,17 @@ def _windows_sessions_aus(
         if any(_ist_einmal_helfer_arg(t) for t in teile[1:]):
             continue  # Einmal-Helfer (``claude -p`` / ``agy -p`` / ``agy -p=``) — keine eigene Sitzung
         treffer[pid] = eltern
+    bau_filter = nur_bau or tickets is not None
     anzahl = 0
     for pid, eltern in treffer.items():
         if eltern in treffer:
             continue  # Kindprozess derselben Session-Hülle nicht doppelt zählen
+        if bau_filter:
+            ist_bau, ticket = _windows_bau_ticket(liste, pid)
+            if not ist_bau:
+                continue  # fremde oder Leitstand-/Aufseher-/Hausmeister-Session (#996)
+            if tickets is not None and ticket not in tickets:
+                continue  # Bau-Session einer anderen Spec (#996)
         if not mit_stillen:
             roh = session_json_lesen(pid)
             if roh is not None and roh.get("status") == "idle":
@@ -467,14 +606,27 @@ def _windows_sessions_aus(
     return anzahl
 
 
-def windows_sessions(*, mit_stillen: bool = False) -> int | None:
-    """Zahl laufender Bau-Sessions unter Windows über :func:`prozessbaum.prozesse` (#284).
+def windows_sessions(
+    *,
+    mit_stillen: bool = False,
+    nur_bau: bool | None = None,
+    tickets: Collection[int] | None = None,
+) -> int | None:
+    """Zahl laufender Bau-Sessions unter Windows über :func:`prozessbaum.prozesse` (#284, #996).
 
-    Außerhalb von Windows (oder ohne Kernel-Zugriff) ``None``.
+    Außerhalb von Windows (oder ohne Kernel-Zugriff) ``None``. Ohne explizites ``nur_bau``
+    zählen für aktive Sessions (``mit_stillen=False``) nur ``bau.py``-Sessions (optional auf
+    ``tickets`` der eigenen Spec eingegrenzt); mit ``mit_stillen=True`` alle Sessions.
     """
     if sys.platform != "win32" or getattr(ctypes, "windll", None) is None:
         return None
-    return _windows_sessions_aus(prozessbaum.prozesse(), mit_stillen=mit_stillen)
+    bau_filter = (not mit_stillen) if nur_bau is None else nur_bau
+    return _windows_sessions_aus(
+        prozessbaum.prozesse(),
+        mit_stillen=mit_stillen,
+        nur_bau=bau_filter,
+        tickets=tickets,
+    )
 
 
 def claude_sessions(
@@ -483,6 +635,7 @@ def claude_sessions(
     *,
     mit_stillen: bool = False,
     ohne_wache: bool = False,
+    tickets: Collection[int] | None = None,
 ) -> int | None:
     """Zahl der arbeitenden Claude-Prozesse (``argv[0]``-Basename ``claude``), ``None`` = unbekannt.
 
@@ -493,9 +646,12 @@ def claude_sessions(
     ``proc`` = Ordner im Aufbau von ``/proc`` (Unterordner je PID mit ``cmdline``, ``environ``);
     ohne Angabe gilt ``TO_SPAWN_SPEICHER_PROC`` bzw. ``/proc`` (Linux) oder die
     Windows-Kernel-Prozessliste (:func:`windows_sessions`, #284). ``sitzung`` = nur Prozesse
-    dieser tmux-Sitzung zählen (#409); ``None`` = alle der Maschine.
+    dieser tmux-Sitzung zählen (#409); ``None`` = alle der Maschine. ``tickets`` begrenzt unter
+    Windows zusätzlich auf aktive Bau-Sessions dieser Spec (#996).
     """
     if proc is None and not os.environ.get("TO_SPAWN_SPEICHER_PROC") and sys.platform == "win32":
+        if tickets is not None:
+            return windows_sessions(mit_stillen=mit_stillen, tickets=tickets)
         return windows_sessions(mit_stillen=mit_stillen)
     eintraege = _claude_eintraege(proc if proc is not None else _proc_pfad())
     if eintraege is None:
@@ -840,15 +996,22 @@ def _urteil_art(
     alle: int | None = None
     mit_proc_tuer = bool(os.environ.get("TO_SPAWN_SPEICHER_PROC"))
     if sessions is None and (linux or sys.platform == "win32" or mit_proc_tuer):
-        sitzung = welche() if (linux or mit_proc_tuer) else None
-        sessions = _mit_vergebenen(claude_sessions(sitzung=sitzung), sitzung)
-        if sitzung is None:
-            wo = None  # keine/unbekannte Sitzung → der ganze Rechner zählt gegen max_sessions
+        if linux or mit_proc_tuer:
+            sitzung = welche()
+            sessions = _mit_vergebenen(claude_sessions(sitzung=sitzung), sitzung)
+            if sitzung is None:
+                wo = None  # keine/unbekannte Sitzung → der ganze Rechner zählt gegen max_sessions
+            else:
+                # Fremde arbeitende Sessions zählen bewusst hart mit (#460): der Rechner-Speicher ist
+                # einer für alle Specs, eine Sitzung allein schützt nicht vor dem OOM-Kill (21.09.).
+                rechner = _mit_vergebenen(claude_sessions(), None)
+                alle = _mit_vergebenen(claude_sessions(mit_stillen=True), None)
         else:
-            # Fremde arbeitende Sessions zählen bewusst hart mit (#460): der Rechner-Speicher ist
-            # einer für alle Specs, eine Sitzung allein schützt nicht vor dem OOM-Kill (21.09.).
-            rechner = _mit_vergebenen(claude_sessions(), None)
-            alle = _mit_vergebenen(claude_sessions(mit_stillen=True), None)
+            # Windows ohne tmux (#996): nur aktive Bau-Sessions (dieser Spec, falls bekannt) zählen
+            # gegen max_sessions; fremde und Steuer-Sessions bremsen nur über min_frei_mib.
+            win_tickets, win_wo = _windows_spec_kontext(konfig, wo)
+            sessions = _mit_vergebenen(claude_sessions(tickets=win_tickets), None)
+            wo = win_wo
     if frei is None and sessions is None:
         grund = "/proc nicht lesbar" if linux else "Messung nicht verfügbar"
         return True, f"Speicher: kein Urteil ({grund}) — Start erlaubt", False
