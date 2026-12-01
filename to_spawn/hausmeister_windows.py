@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+import ntpath
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -33,7 +35,7 @@ log = logging.getLogger("to_spawn.hausmeister.windows")
 #: Zeitlimit der PowerShell-Prozessliste in Sekunden.
 PS_ZEITLIMIT_S = 60
 _POWERSHELL = "powershell"
-_umbenennen: Callable[[Path, Path], None] = os.rename
+_umbenennen: Callable[[str | Path, str | Path], None] = os.rename
 _msvcrt: Any = None
 
 
@@ -57,6 +59,37 @@ class Bleibt(Exception):
     def fuer_david(self) -> bool:  # Übergangs-Alias (#325)
         """Übergangs-Alias für :attr:`fuer_mensch` (#325)."""
         return self.fuer_mensch
+
+
+def langpfad_text(pfad: str | Path) -> str:
+    """Wandelt einen absoluten Windows-Pfad in Extended-Length-Form (``\\\\?\\…`` bzw.
+    ``\\\\?\\UNC\\…``) um (#995), damit Windows-API-Aufrufe nicht an ``MAX_PATH`` (260 Zeichen,
+    ``WinError 206``) scheitern.
+
+    Bereits präfigierte Pfade (``\\\\?\\``, ``\\\\.\\``) und Nicht-Windows-Pfade (z. B. POSIX
+    ``/…``) bleiben unverändert.
+    """
+    roh = str(pfad)
+    if roh.startswith(("\\\\?\\", "\\\\.\\")):
+        return roh
+    mit_backslash = roh.replace("/", "\\")
+    if mit_backslash.startswith(("\\\\?\\", "\\\\.\\")):
+        return mit_backslash
+    if os.name == "nt" and not ntpath.isabs(mit_backslash):
+        mit_backslash = os.path.abspath(mit_backslash)
+    norm = ntpath.normpath(mit_backslash)
+    if norm.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + norm[2:]
+    if len(norm) >= 3 and norm[1] == ":" and norm[2] == "\\" and norm[0].isalpha():
+        return "\\\\?\\" + norm
+    return roh
+
+
+def langpfad(pfad: str | Path) -> str:
+    """Liefert unter Windows die Extended-Length-Form (:func:`langpfad_text`), sonst ``str(pfad)``."""
+    if os.name == "nt":
+        return langpfad_text(pfad)
+    return str(pfad)
 
 
 def pfad_norm(pfad: str | Path) -> str:
@@ -229,16 +262,18 @@ def umbenennen_probe(ordner: Path) -> None:
     """Ordner kurz auf ``<name>.hausmeister-probe`` und zurück. Windows verweigert das
     Umbenennen, solange ein Prozess darin arbeitet oder eine Datei offen hat ⇒ bleibt."""
     probe = ordner.with_name(ordner.name + ".hausmeister-probe")
-    if os.path.lexists(probe):
+    ordner_os: str | Path = langpfad(ordner) if os.name == "nt" else ordner
+    probe_os: str | Path = langpfad(probe) if os.name == "nt" else probe
+    if os.path.lexists(probe_os):
         raise Bleibt(f"Probe-Ziel {probe} existiert schon", fehler=True)
     try:
-        _umbenennen(ordner, probe)
+        _umbenennen(ordner_os, probe_os)
     except PermissionError:
         raise Bleibt("Ordner in Benutzung (Windows verweigert das Umbenennen)") from None
     except OSError as fehler:
         raise Bleibt(f"Umbenennungs-Probe gescheitert: {fehler}", fehler=True) from None
     try:
-        _umbenennen(probe, ordner)
+        _umbenennen(probe_os, ordner_os)
     except OSError as fehler:
         log.error(
             "Hausmeister: Rückbenennen gescheitert — Ordner liegt jetzt unter %s "
@@ -267,7 +302,18 @@ def sperre_nehmen(datei: Path) -> ExitStack | bool:
 def schreibschutz_weg(funktion: Callable[[str], object], pfad: str, _: object) -> None:
     """rmtree-Handler: Schreibschutz von Elternordner und Eintrag nehmen (Windows:
     Nur-Lese-Dateien in ``.git/objects``), dann erneut; scheitert das, fliegt es."""
-    for ziel in (os.path.dirname(pfad), pfad):
-        if os.path.lexists(ziel) and not os.path.islink(ziel):
+    pfad_os = langpfad(pfad)
+    for ziel in (os.path.dirname(pfad_os), pfad_os):
+        if ziel and os.path.lexists(ziel) and not os.path.islink(ziel):
             os.chmod(ziel, os.stat(ziel).st_mode | stat.S_IWRITE)
-    funktion(pfad)
+    funktion(pfad_os)
+
+
+def rmtree_sicher(ordner: str | Path) -> None:
+    """Entfernt ``ordner`` rekursiv; nutzt unter Windows Extended-Length-Pfade (``\\\\?\\…``)
+    gegen ``WinError 206`` (#995) und hebt Schreibschutz über :func:`schreibschutz_weg` auf."""
+    ziel = langpfad(ordner)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(ziel, onexc=schreibschutz_weg)
+    else:
+        shutil.rmtree(ziel, onerror=schreibschutz_weg)
