@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePath, PureWindowsPath
@@ -52,6 +53,14 @@ AGY_EFFORT_MODELLE: dict[str, str] = {
 }
 #: Relativer Datenordner von Antigravity CLI unterhalb des Heimordners (#660).
 AGY_DATEN_REL = Path(".gemini") / "antigravity-cli"
+#: Globale MCP-Konfiguration von Antigravity CLI unterhalb des Heimordners (#1001).
+AGY_MCP_CONFIG_REL = Path(".gemini") / "config" / "mcp_config.json"
+#: Älterer Pfad der globalen MCP-Konfiguration (Fallback-Lesequelle, #1001).
+AGY_MCP_LEGACY_REL = Path(".gemini") / "antigravity" / "mcp_config.json"
+#: Projekt-/Worktree-MCP-Konfiguration mit Vorrang vor der globalen Datei (#1001).
+AGY_WORKSPACE_MCP_REL = Path(".agents") / "mcp_config.json"
+#: Exclude-Eintrag für die generierte Worktree-MCP-Konfiguration (#1001).
+_AGY_MCP_EXCLUDE_ZEILE = ".agents/mcp_config.json"
 #: Ausdrücklicher Staffel-Übergabe-Marker im Handoff (wie ``staffel_stop.py``).
 _AGY_STAFFEL_MARKER = re.compile(r"^\s*\**\s*staffel\s*\**\s*:\s*\**\s*weiter", re.IGNORECASE | re.MULTILINE)
 _NANO_ZEIT = re.compile(r"(\.\d{6})\d+")
@@ -162,6 +171,7 @@ def startbefehl(
     effort: str | None = None,
     settings_pfad: Path | str | None = None,
     mcp_pfad: Path | str | None = None,
+    agy_settings_pfad: Path | str | None = None,
     chrome: bool = False,
     probesitz: bool = False,
     probesitz_rechte: Sequence[str] = (),
@@ -173,9 +183,10 @@ def startbefehl(
 
     Für ``claude`` entspricht der Aufbau exakt der bisherigen ``bau.py``-Startzeile.
     Für ``agy`` werden nur agy-Schalter gesetzt: interaktiv ``-i <prompt>``, im
-    Print-/Probesitz-Modus ``-p <prompt> --output-format json``, jeweils mit ``--model``
-    und ``--dangerously-skip-permissions`` (ohne Claude-spezifische Flags wie
-    ``--settings``, ``--mcp-config``, ``--no-chrome`` oder ``--session-id``).
+    Print-/Probesitz-Modus ``-p <prompt> --output-format json``, jeweils mit ``--model``,
+    optionalem ``--settings <agy_settings_pfad>`` (#1001) und
+    ``--dangerously-skip-permissions`` (ohne Claude-spezifische Flags wie
+    ``--mcp-config``, ``--no-chrome`` oder ``--session-id``).
     """
     if runner not in WERKZEUGE:
         raise ValueError(f"Unbekanntes Werkzeug: {runner!r} (erlaubt: {', '.join(WERKZEUGE)})")
@@ -214,6 +225,8 @@ def startbefehl(
         cmd += ["-p" if druck else "-i", prompt]
     if eff_modell:
         cmd += ["--model", eff_modell]
+    if agy_settings_pfad:
+        cmd += ["--settings", str(agy_settings_pfad)]
     cmd.append("--dangerously-skip-permissions")
     if druck:
         cmd += ["--output-format", "json"]
@@ -325,6 +338,136 @@ def agy_daten_ordner(heim: Path | None = None) -> Path:
     """Antigravity-Datenordner unter ``~/.gemini/antigravity-cli`` (#660)."""
     basis = heim if heim is not None else config.heim_ordner()
     return basis / AGY_DATEN_REL
+
+
+def agy_globale_mcp_server(heim: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Globale ``agy``-MCP-Server aus ``~/.gemini/config/mcp_config.json`` (+ Legacy-Fallback, #1001)."""
+    basis = heim if heim is not None else config.heim_ordner()
+    server: dict[str, dict[str, Any]] = {}
+    for rel in (AGY_MCP_CONFIG_REL, AGY_MCP_LEGACY_REL):
+        pfad = basis / rel
+        if not pfad.is_file():
+            continue
+        try:
+            roh = json.loads(pfad.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as fehler:
+            log.warning("Globale agy-MCP-Konfig unlesbar (%s): %s", pfad, fehler)
+            continue
+        if not isinstance(roh, dict):
+            continue
+        eintraege = roh.get("mcpServers")
+        if not isinstance(eintraege, dict):
+            continue
+        for name, definition in eintraege.items():
+            if isinstance(definition, dict):
+                server.setdefault(str(name), dict(definition))
+    return server
+
+
+def agy_mcp_konfig_inhalt(
+    erlaubte_server: Mapping[str, Mapping[str, Any]],
+    *,
+    globale_server: Mapping[str, Mapping[str, Any]] | None = None,
+    heim: Path | None = None,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Gefilterte ``mcp_config.json`` für einen ``agy``-Worktree (#1001).
+
+    Fremde globale MCP-Server erhalten ``"disabled": True``, damit Antigravity CLI sie
+    beim Session-Start nicht spawnt; fürs Ticket erlaubte MCP-Server bleiben aktiv.
+    """
+    globale = globale_server if globale_server is not None else agy_globale_mcp_server(heim=heim)
+    server: dict[str, dict[str, Any]] = {}
+    for name, definition in globale.items():
+        if name not in erlaubte_server:
+            kopie = dict(definition)
+            kopie["disabled"] = True
+            server[str(name)] = kopie
+    for name, definition in erlaubte_server.items():
+        server[str(name)] = {k: v for k, v in definition.items() if k != "disabled"}
+    return {"mcpServers": server}
+
+
+def agy_session_settings(
+    erlaubte_server: Mapping[str, Mapping[str, Any]],
+    *,
+    globale_server: Mapping[str, Mapping[str, Any]] | None = None,
+    heim: Path | None = None,
+) -> dict[str, Any]:
+    """Session-``--settings``-Inhalt für ``agy`` zum Aussperren fremder MCP-Server (#1001).
+
+    Gibt ``{}`` zurück, wenn keine globalen MCP-Server ausgeschlossen werden müssen.
+    """
+    globale = globale_server if globale_server is not None else agy_globale_mcp_server(heim=heim)
+    ausgeschlossen = sorted(str(name) for name in globale if name not in erlaubte_server)
+    if not ausgeschlossen:
+        return {}
+    if not erlaubte_server:
+        return {"permissions": {"deny": ["mcp(*)"]}}
+    return {"permissions": {"deny": [f"mcp({name}/*)" for name in ausgeschlossen]}}
+
+
+def _agy_mcp_exclude_ergaenzen(worktree: Path) -> bool:
+    """Trägt ``.agents/mcp_config.json`` lokal und idempotent in ``info/exclude`` ein (#1001)."""
+    ziel = config._git_exclude_pfad(worktree)
+    if ziel is None:
+        return False
+    datei, grenze = ziel
+    if not config._ist_unter_grenze_ohne_symlink(datei, grenze):
+        log.warning("info/exclude nicht sicher unter %s (%s) — nicht ergänzt", grenze, datei)
+        return False
+    try:
+        vorhanden = datei.read_text(encoding="utf-8") if datei.is_file() else ""
+    except OSError as fehler:
+        log.warning("info/exclude unlesbar (%s) — nicht ergänzt: %s", datei, fehler)
+        return False
+    zeilen = {zeile.strip() for zeile in vorhanden.splitlines()}
+    if _AGY_MCP_EXCLUDE_ZEILE in zeilen:
+        return False
+    trenner = "" if not vorhanden or vorhanden.endswith("\n") else "\n"
+    try:
+        datei.parent.mkdir(parents=True, exist_ok=True)
+        with datei.open("a", encoding="utf-8") as strom:
+            strom.write(f"{trenner}{_AGY_MCP_EXCLUDE_ZEILE}\n")
+    except OSError as fehler:
+        log.warning("info/exclude nicht schreibbar (%s): %s", datei, fehler)
+        return False
+    return True
+
+
+def agy_mcp_konfig_schreiben(
+    worktree: Path,
+    erlaubte_server: Mapping[str, Mapping[str, Any]],
+    *,
+    globale_server: Mapping[str, Mapping[str, Any]] | None = None,
+    heim: Path | None = None,
+) -> Path:
+    """Schreibt ``<worktree>/.agents/mcp_config.json`` atomar und schützt ``git status`` (#1001)."""
+    inhalt = agy_mcp_konfig_inhalt(erlaubte_server, globale_server=globale_server, heim=heim)
+    ziel = worktree / AGY_WORKSPACE_MCP_REL
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(inhalt, ensure_ascii=False, indent=2) + "\n"
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=ziel.parent,
+            prefix=".mcp_config.",
+            suffix=".tmp",
+            delete=False,
+        ) as strom:
+            strom.write(text)
+            tmp_name = strom.name
+        os.replace(tmp_name, ziel)
+    except OSError:
+        if tmp_name is not None:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    _agy_mcp_exclude_ergaenzen(worktree)
+    return ziel
 
 
 def agy_transkript_pfad(conversation_id: str, *, agy_ordner: Path | None = None) -> Path:
