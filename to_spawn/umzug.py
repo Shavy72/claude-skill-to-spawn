@@ -1472,7 +1472,7 @@ def starte_mit_umzug_wache(
     sonst mit ``lokal_beendet`` (``False`` = die lokale Session ist nicht nachweislich
     weg, Doppel-Lauf möglich). Auf Windows bleibt der ``shell=True``-Notnagel für
     ``.cmd``-Shims — nur, wenn das Programm ohne Shell nicht gefunden wird. Nach Ende des
-    Kindprozesses (ob selbst beendet oder durch Fertig-Wache) werden überlebende Nachkommen
+    Kindprozesses (ob selbst beendet oder durch die Umzug-Wache) werden überlebende Nachkommen
     über ``prozessbaum`` sauber mitabgeräumt (#288, #997).
     """
     datei.unlink(missing_ok=True)

@@ -4488,7 +4488,7 @@ def _pc_ticket_fertig(
     Gleiche Regeln wie ``hooks.fertig_pruefen_und_melden``:
     - ``stand is None`` oder ``offen`` ⇒ ``None`` (nie auf Verdacht beenden).
     - ``endgueltig_zu`` (geschlossen/verworfen) ohne laufenden ``warten``-Job ⇒ Wortlaut.
-    - ``fertig_gebaut`` (``staging:fertig``) mit bekanntem ``repo``: nur ohne offene
+    - ``fertig_gebaut`` laut ``ticket_zustand`` mit bekanntem ``repo``: nur ohne offene
       Briefkasten-Frage, ohne Checkpoint-Label, ohne laufenden ``warten``-Job und bei
       ``wiederanlauf.feststellen(...).art == "nichts"``.
     """
