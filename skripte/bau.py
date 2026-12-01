@@ -34,7 +34,8 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -947,6 +948,24 @@ def umzug_anfragen_aufraeumen(ticket: str) -> Path:
     return anfrage
 
 
+@contextmanager
+def _temporaere_umgebung(ueberschreibungen: Mapping[str, str] | None) -> Iterator[None]:
+    """Setzt Umgebungsvariablen nur für den Aufrufblock und stellt vorherige Werte danach sauber wieder her (#1001)."""
+    if not ueberschreibungen:
+        yield
+        return
+    vorher: dict[str, str | None] = {k: os.environ.get(k) for k in ueberschreibungen}
+    os.environ.update(ueberschreibungen)
+    try:
+        yield
+    finally:
+        for k, alt in vorher.items():
+            if alt is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = alt
+
+
 def starte_session(cmd: list[str], umzug_datei: Path) -> tuple[int, dict | None]:
     """Interaktiv: stdin/stdout durchreichen, dabei auf Umzug- und Fertig-Datei achten (#212, #288, #997).
 
@@ -1289,11 +1308,6 @@ def main() -> int:
     # Vertrauens-Dialog vorab bestätigen (#257 Claude ~/.claude.json, #855 agy settings.json).
     wt_pfad_start = Path(worktree_pfad(ticket)).expanduser()
     vertrauen.still_sicherstellen(wt_pfad_start, REPO, Path.cwd(), runner=runner)
-    if runner == "agy":
-        try:
-            werkzeug.agy_mcp_konfig_schreiben(wt_pfad_start, mcp_servers, globale_server=agy_globale_mcps)
-        except OSError as fehler:
-            log.warning("agy MCP-Konfiguration im Worktree nicht schreibbar: %s", fehler)
 
     # Aus einer Claude-Session gestartet erben Kind-Sessions die Markierung
     # CLAUDE_CODE_CHILD_SESSION und speichern kein Transkript (kein Resume nach
@@ -1305,188 +1319,220 @@ def main() -> int:
     os.environ.pop("TO_SPAWN_REPO", None)
     os.environ["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"] = "1"
     os.environ.update(temp_umg)  # #136/#177: markierter Ticket-Temp auf der Platte, nie die RAM-Platte
-    # Klick-Sperre nur für lokal gespawnte Sessions (Windows, Maus-Müll im Eingabefeld).
-    terminal_maus.maus_ruhig()
 
-    # Umzug (#212): bau.py beendet die Session, sobald ``umzug.json`` auftaucht; der
-    # Stop-Hook ``hook-umzug`` liest die Anfrage des Aufsehers.
-    umzug_datei = out / "umzug.json"
-    os.environ["BAU_UMZUG_DATEI"] = str(umzug_datei)
-    os.environ["BAU_UMZUG_ANFRAGE"] = str(umzug_anfragen_aufraeumen(ticket))
-    # Fertig-Abschluss (Linux + Windows, #288, #997): Stop-Hook oder Poller meldet
-    # geschlossenes/erledigtes Ticket über ``fertig.json``; bau.py beendet die stille
-    # Session samt Kind-Prozessbaum dann mit Exit 0 (Fenster/Tab schließt sich).
-    fertig_datei: Path | None = None
-    if not args.probesitz:
-        fertig_datei = out / "fertig.json"
-        os.environ["BAU_FERTIG_DATEI"] = str(fertig_datei)
-    else:
-        os.environ.pop("BAU_FERTIG_DATEI", None)
+    # #1001: Isoliertes Session-Heim für agy, damit fremde globale MCP-Server nicht gespawnt werden.
+    agy_kontext: werkzeug.AgySessionKontext | None = None
+    if runner == "agy":
+        agy_heim_basis = Path(temp_umg.get("TMPDIR") or tempfile.gettempdir())
+        try:
+            agy_kontext = werkzeug.agy_session_heim_anlegen(
+                agy_heim_basis,
+                mcp_servers,
+                ticket=ticket,
+                basis_env=os.environ,
+            )
+            log.info("agy Session-Heim isoliert: %s", agy_kontext.session_heim)
+        except OSError as fehler:
+            log.error("agy Session-Heim nicht anlegbar (%s) — Abbruch statt ungefiltertem Start.", fehler)
+            return 2
 
-    if args.probesitz:
-        # ``claude -p`` liest eine Pipe auf stdin bis zum Ende — ohne Terminal würde die
-        # Session hängen. Deshalb stdin fest auf /dev/null (#214).
-        leer = os.open(os.devnull, os.O_RDONLY)
-        os.dup2(leer, sys.stdin.fileno())
-        os.close(leer)
+    try:
+        # Klick-Sperre nur für lokal gespawnte Sessions (Windows, Maus-Müll im Eingabefeld).
+        terminal_maus.maus_ruhig()
 
-    # Staffel-Schleife: jede Runde eine eigene Session, Übergabe über die Staffel-Datei.
-    staffel_datei.unlink(missing_ok=True)
-    runde = 1
-    fingerabdruck = ""
-    handoff_aktuell: Path | None = None
-    session_id_setzen(cmd, out, ticket=ticket, runde=runde)
-    while True:
-        umgebung = staffel_umgebung(ticket, staffel_datei, runde, fingerabdruck, args.staffel_max)
-        umgebung.update(bau_log_umgebung(ticket, runde, float(umgebung["BAU_SESSION_START"]), effort, spec))
-        os.environ.update(umgebung)
-        # Ticket während Blocker-Wartezeit oder Vorrunde geschlossen → keine neue Runde (#97);
-        # Stand unbekannt → laut Exit 2, nie still wie „geschlossen“ (#191);
-        # Wiederanlauf-Lage je Runde frisch als Vorsatz-Block (#282).
-        weiter: startstelle.Entscheidung | None = None
+        # Umzug (#212): bau.py beendet die Session, sobald ``umzug.json`` auftaucht; der
+        # Stop-Hook ``hook-umzug`` liest die Anfrage des Aufsehers.
+        umzug_datei = out / "umzug.json"
+        os.environ["BAU_UMZUG_DATEI"] = str(umzug_datei)
+        os.environ["BAU_UMZUG_ANFRAGE"] = str(umzug_anfragen_aufraeumen(ticket))
+        # Fertig-Abschluss (Linux + Windows, #288, #997): Stop-Hook oder Poller meldet
+        # geschlossenes/erledigtes Ticket über ``fertig.json``; bau.py beendet die stille
+        # Session samt Kind-Prozessbaum dann mit Exit 0 (Fenster/Tab schließt sich).
+        fertig_datei: Path | None = None
         if not args.probesitz:
-            weiter = startstelle.weiter_entscheidung(ticket, REPO)
-            if not weiter.erlaubt:
-                print(weiter.grund, file=sys.stderr if weiter.exit_code else sys.stdout, flush=True)
-                return weiter.exit_code
-        lage_hinweis = weiter.hinweis if weiter is not None else ""
-        lage_art = weiter.art if weiter is not None else ""
-        if runde == 1:
-            if lage_hinweis:
-                runden_grund, runden_erster = start_texte(lage_hinweis, lage_art)
-                (out / "prompt.txt").write_text(runden_grund, encoding="utf-8")
-                if mit_prompt:
-                    if args.resume:
-                        aktueller_prompt = (
-                            f"{lage_hinweis}\n\n{resume_prompt(ticket)}"
-                            if lage_art == "abschluss"
-                            else resume_prompt(ticket)
+            fertig_datei = out / "fertig.json"
+            os.environ["BAU_FERTIG_DATEI"] = str(fertig_datei)
+        else:
+            os.environ.pop("BAU_FERTIG_DATEI", None)
+
+        if args.probesitz:
+            # ``claude -p`` liest eine Pipe auf stdin bis zum Ende — ohne Terminal würde die
+            # Session hängen. Deshalb stdin fest auf /dev/null (#214).
+            leer = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(leer, sys.stdin.fileno())
+            os.close(leer)
+
+        # Staffel-Schleife: jede Runde eine eigene Session, Übergabe über die Staffel-Datei.
+        staffel_datei.unlink(missing_ok=True)
+        runde = 1
+        fingerabdruck = ""
+        handoff_aktuell: Path | None = None
+        session_id_setzen(cmd, out, ticket=ticket, runde=runde)
+        while True:
+            umgebung = staffel_umgebung(ticket, staffel_datei, runde, fingerabdruck, args.staffel_max)
+            umgebung.update(bau_log_umgebung(ticket, runde, float(umgebung["BAU_SESSION_START"]), effort, spec))
+            os.environ.update(umgebung)
+            # Ticket während Blocker-Wartezeit oder Vorrunde geschlossen → keine neue Runde (#97);
+            # Stand unbekannt → laut Exit 2, nie still wie „geschlossen“ (#191);
+            # Wiederanlauf-Lage je Runde frisch als Vorsatz-Block (#282).
+            weiter: startstelle.Entscheidung | None = None
+            if not args.probesitz:
+                weiter = startstelle.weiter_entscheidung(ticket, REPO)
+                if not weiter.erlaubt:
+                    print(weiter.grund, file=sys.stderr if weiter.exit_code else sys.stdout, flush=True)
+                    return weiter.exit_code
+            lage_hinweis = weiter.hinweis if weiter is not None else ""
+            lage_art = weiter.art if weiter is not None else ""
+            if runde == 1:
+                if lage_hinweis:
+                    runden_grund, runden_erster = start_texte(lage_hinweis, lage_art)
+                    (out / "prompt.txt").write_text(runden_grund, encoding="utf-8")
+                    if mit_prompt:
+                        if args.resume:
+                            aktueller_prompt = (
+                                f"{lage_hinweis}\n\n{resume_prompt(ticket)}"
+                                if lage_art == "abschluss"
+                                else resume_prompt(ticket)
+                            )
+                        else:
+                            aktueller_prompt = runden_erster
+                        werkzeug.prompt_setzen(
+                            cmd, runner, aktueller_prompt, hat_prompt=True, interaktiv=not args.probesitz
                         )
-                    else:
-                        aktueller_prompt = runden_erster
-                    werkzeug.prompt_setzen(
-                        cmd, runner, aktueller_prompt, hat_prompt=True, interaktiv=not args.probesitz
-                    )
-        elif handoff_aktuell is not None:
-            runden_grund = wiederanlauf_prompt(prompt, lage_hinweis, art=lage_art)
-            aktueller_prompt = staffel_prompt(runden_grund, handoff_aktuell, runde)
-            werkzeug.prompt_setzen(cmd, runner, aktueller_prompt, hat_prompt=mit_prompt, interaktiv=not args.probesitz)
-            mit_prompt = True
-        (out / f"prompt-runde{runde}.txt").write_text(aktueller_prompt, encoding="utf-8")
-        slice_woerter = speicher.slice_praefix(konfig, f"bau-{ticket}")
-        beginn = time.monotonic()
-        code, umzug_daten = starte_session(slice_woerter + cmd, umzug_datei)
-        # ponytail: „sofort gescheitert“ = Exit ≠ 0 binnen SLICE_FEHLSTART_S; Upgrade-Pfad:
-        # systemd-run-Fehler gezielt am stderr erkennen.
-        if slice_woerter and umzug_daten is None and code != 0 and time.monotonic() - beginn < SLICE_FEHLSTART_S:
-            log.warning("Start in der Bau-Slice scheiterte sofort (Exit %s) — einmal ohne Slice.", code)
-            code, umzug_daten = starte_session(cmd, umzug_datei)
-        if umzug_daten is not None:
-            # Kein Staffel-Neustart: die Session läuft jetzt auf dem Server weiter.
-            staffel_datei.unlink(missing_ok=True)
-            if umzug_daten.get("lokal_beendet") is False:
-                log.error(
-                    "Umzug nach %s bestätigt, aber die lokale Session ist NICHT sicher beendet "
-                    "— Doppel-Lauf droht: Claude-Fenster von Hand schließen.",
-                    umzug_daten.get("ziel") or "?",
+            elif handoff_aktuell is not None:
+                runden_grund = wiederanlauf_prompt(prompt, lage_hinweis, art=lage_art)
+                aktueller_prompt = staffel_prompt(runden_grund, handoff_aktuell, runde)
+                werkzeug.prompt_setzen(
+                    cmd, runner, aktueller_prompt, hat_prompt=mit_prompt, interaktiv=not args.probesitz
                 )
-                return 1
+                mit_prompt = True
+            (out / f"prompt-runde{runde}.txt").write_text(aktueller_prompt, encoding="utf-8")
+            slice_woerter = speicher.slice_praefix(konfig, f"bau-{ticket}")
+            beginn = time.monotonic()
+            with _temporaere_umgebung(agy_kontext.umgebung if agy_kontext is not None else None):
+                code, umzug_daten = starte_session(slice_woerter + cmd, umzug_datei)
+                # ponytail: „sofort gescheitert“ = Exit ≠ 0 binnen SLICE_FEHLSTART_S; Upgrade-Pfad:
+                # systemd-run-Fehler gezielt am stderr erkennen.
+                if (
+                    slice_woerter
+                    and umzug_daten is None
+                    and code != 0
+                    and time.monotonic() - beginn < SLICE_FEHLSTART_S
+                ):
+                    log.warning("Start in der Bau-Slice scheiterte sofort (Exit %s) — einmal ohne Slice.", code)
+                    code, umzug_daten = starte_session(cmd, umzug_datei)
+            if umzug_daten is not None:
+                # Kein Staffel-Neustart: die Session läuft jetzt auf dem Server weiter.
+                staffel_datei.unlink(missing_ok=True)
+                if umzug_daten.get("lokal_beendet") is False:
+                    log.error(
+                        "Umzug nach %s bestätigt, aber die lokale Session ist NICHT sicher beendet "
+                        "— Doppel-Lauf droht: Claude-Fenster von Hand schließen.",
+                        umzug_daten.get("ziel") or "?",
+                    )
+                    return 1
+                log.info(
+                    "Umzug nach %s bestätigt — lokale Session beendet (Exit %s).",
+                    umzug_daten.get("ziel") or "?",
+                    code,
+                )
+                return 0
+            if runner == "agy":
+                wt_pfad = Path(worktree_pfad(ticket)).expanduser()
+                try:
+                    werkzeug.agy_bau_log_nachtragen(
+                        REPO,
+                        ticket,
+                        wt_pfad,
+                        start_ts=float(umgebung["BAU_SESSION_START"]),
+                        runde=runde,
+                        modell=model,
+                        effort=effort,
+                    )
+                except OSError as fehler:
+                    log.warning("agy-Bau-Log #%s nicht nachgetragen: %s", ticket, fehler)
+            fertig_daten = umzug.lies_fertig(fertig_datei) if fertig_datei is not None else None
+            if fertig_daten is not None and fertig_daten.get("beendet") is True:
+                staffel_datei.unlink(missing_ok=True)
+                log.info(
+                    "Ticket #%s erledigt (%s) — Session beendet, Fenster schließt sich.",
+                    ticket,
+                    fertig_daten.get("grund") or "fertig",
+                )
+                return 0
+            uebergabe = staffel_uebergabe(staffel_datei)
+            if uebergabe is None and runner == "agy" and staffel_aktiv(konfig):
+                fund = werkzeug.agy_staffel_handoff(
+                    [Path(p) for p in handoff_dirs(ticket)],
+                    ticket,
+                    seit=float(umgebung["BAU_SESSION_START"]),
+                    schon_uebergeben=fingerabdruck,
+                )
+                if fund is not None:
+                    h_pfad, h_fp = fund
+                    offen = args.probesitz
+                    if not offen:
+                        stand_daten = ticket_zustand.lesen(ticket, REPO)
+                        offen = stand_daten is not None and not ticket_zustand.fertig_gebaut(stand_daten)
+                    if offen:
+                        wt_pfad = Path(worktree_pfad(ticket)).expanduser()
+                        ziel_repo = wt_pfad if wt_pfad.is_dir() else REPO
+                        try:
+                            bau_log.schreibe(
+                                "handoff",
+                                repo=ziel_repo,
+                                ticket=ticket,
+                                wer="bau",
+                                was=f"Handoff geschrieben: {h_pfad.name}",
+                                session=f"bau-{ticket}-staffel-{runde}",
+                                commit=bau_log.git_kopf_kurz(ziel_repo, ticket),
+                                grund=f"Staffel {runde} Übergabe ({h_pfad.name})",
+                                kontextstand=bau_log.kontextstand_aktuell(ziel_repo, ticket),
+                                datei=h_pfad.name,
+                                staffel=runde,
+                                runner="agy",
+                            )
+                        except (OSError, ValueError, TimeoutError) as fehler:
+                            log.warning("agy-Handoff-Zeile #%s nicht geschrieben: %s", ticket, fehler)
+                        uebergabe = {"handoff": str(h_pfad), "fingerabdruck": h_fp}
+            if uebergabe is None:
+                return exit_code(code)
+            handoff = staffel_ziel(uebergabe)
+            if handoff is None:
+                log.warning(
+                    "Staffel-Datei ohne lesbaren Handoff (%r) — kein Neustart.",
+                    uebergabe.get("handoff"),
+                )
+                return exit_code(code)
+            if runde >= max(1, args.staffel_max):
+                log.warning(
+                    "Staffel-Grenze %d erreicht — Handoff %s liegt, kein Neustart.",
+                    args.staffel_max,
+                    handoff,
+                )
+                return exit_code(code)
+            runde += 1
+            fingerabdruck = str(uebergabe.get("fingerabdruck") or "")
+            handoff_aktuell = handoff
             log.info(
-                "Umzug nach %s bestätigt — lokale Session beendet (Exit %s).",
-                umzug_daten.get("ziel") or "?",
+                "Staffel-Runde %d · Handoff %s · Vorsession endete mit Exit %s",
+                runde,
+                handoff.name,
                 code,
             )
-            return 0
-        if runner == "agy":
-            wt_pfad = Path(worktree_pfad(ticket)).expanduser()
+            if runner == "agy":
+                if "--resume" in cmd[:-1]:
+                    idx = cmd.index("--resume")
+                    del cmd[idx : idx + 2]
+                session_id_setzen(cmd, out, ticket=ticket, runde=runde)
+            else:
+                session_id_setzen(cmd, out, str(uuid.uuid4()), ticket=ticket, runde=runde)
+    finally:
+        if agy_kontext is not None:
             try:
-                werkzeug.agy_bau_log_nachtragen(
-                    REPO,
-                    ticket,
-                    wt_pfad,
-                    start_ts=float(umgebung["BAU_SESSION_START"]),
-                    runde=runde,
-                    modell=model,
-                    effort=effort,
-                )
-            except OSError as fehler:
-                log.warning("agy-Bau-Log #%s nicht nachgetragen: %s", ticket, fehler)
-        fertig_daten = umzug.lies_fertig(fertig_datei) if fertig_datei is not None else None
-        if fertig_daten is not None and fertig_daten.get("beendet") is True:
-            staffel_datei.unlink(missing_ok=True)
-            log.info(
-                "Ticket #%s erledigt (%s) — Session beendet, Fenster schließt sich.",
-                ticket,
-                fertig_daten.get("grund") or "fertig",
-            )
-            return 0
-        uebergabe = staffel_uebergabe(staffel_datei)
-        if uebergabe is None and runner == "agy" and staffel_aktiv(konfig):
-            fund = werkzeug.agy_staffel_handoff(
-                [Path(p) for p in handoff_dirs(ticket)],
-                ticket,
-                seit=float(umgebung["BAU_SESSION_START"]),
-                schon_uebergeben=fingerabdruck,
-            )
-            if fund is not None:
-                h_pfad, h_fp = fund
-                offen = args.probesitz
-                if not offen:
-                    stand_daten = ticket_zustand.lesen(ticket, REPO)
-                    offen = stand_daten is not None and not ticket_zustand.fertig_gebaut(stand_daten)
-                if offen:
-                    wt_pfad = Path(worktree_pfad(ticket)).expanduser()
-                    ziel_repo = wt_pfad if wt_pfad.is_dir() else REPO
-                    try:
-                        bau_log.schreibe(
-                            "handoff",
-                            repo=ziel_repo,
-                            ticket=ticket,
-                            wer="bau",
-                            was=f"Handoff geschrieben: {h_pfad.name}",
-                            session=f"bau-{ticket}-staffel-{runde}",
-                            commit=bau_log.git_kopf_kurz(ziel_repo, ticket),
-                            grund=f"Staffel {runde} Übergabe ({h_pfad.name})",
-                            kontextstand=bau_log.kontextstand_aktuell(ziel_repo, ticket),
-                            datei=h_pfad.name,
-                            staffel=runde,
-                            runner="agy",
-                        )
-                    except (OSError, ValueError, TimeoutError) as fehler:
-                        log.warning("agy-Handoff-Zeile #%s nicht geschrieben: %s", ticket, fehler)
-                    uebergabe = {"handoff": str(h_pfad), "fingerabdruck": h_fp}
-        if uebergabe is None:
-            return exit_code(code)
-        handoff = staffel_ziel(uebergabe)
-        if handoff is None:
-            log.warning(
-                "Staffel-Datei ohne lesbaren Handoff (%r) — kein Neustart.",
-                uebergabe.get("handoff"),
-            )
-            return exit_code(code)
-        if runde >= max(1, args.staffel_max):
-            log.warning(
-                "Staffel-Grenze %d erreicht — Handoff %s liegt, kein Neustart.",
-                args.staffel_max,
-                handoff,
-            )
-            return exit_code(code)
-        runde += 1
-        fingerabdruck = str(uebergabe.get("fingerabdruck") or "")
-        handoff_aktuell = handoff
-        log.info(
-            "Staffel-Runde %d · Handoff %s · Vorsession endete mit Exit %s",
-            runde,
-            handoff.name,
-            code,
-        )
-        if runner == "agy":
-            if "--resume" in cmd[:-1]:
-                idx = cmd.index("--resume")
-                del cmd[idx : idx + 2]
-            session_id_setzen(cmd, out, ticket=ticket, runde=runde)
-        else:
-            session_id_setzen(cmd, out, str(uuid.uuid4()), ticket=ticket, runde=runde)
+                werkzeug.agy_session_heim_entfernen(agy_kontext.session_heim)
+            except (OSError, ValueError) as fehler:
+                log.warning("agy Session-Heim %s nicht entfernt: %s", agy_kontext.session_heim, fehler)
 
 
 def ticket_ende_anstossen() -> None:

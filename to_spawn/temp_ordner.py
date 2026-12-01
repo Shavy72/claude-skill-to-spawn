@@ -454,7 +454,8 @@ def _baum_pruefen(ordner: Path, jetzt: float) -> None:
                 raise hm._Bleibt(f"frisch ({rel}/{e.name})")
             if stat.S_ISSOCK(art) or stat.S_ISFIFO(art):
                 raise hm._Bleibt(f"Socket/FIFO im Baum ({rel}/{e.name}) — ein Server lebt evtl.")
-            if stat.S_ISDIR(art) and e.name != ".git":
+            isjunction = getattr(os.path, "isjunction", None)
+            if stat.S_ISDIR(art) and not (isjunction is not None and isjunction(e.path)) and e.name != ".git":
                 ist_pytest = (
                     in_pytest
                     or e.name.startswith("pytest-of-")
@@ -465,7 +466,6 @@ def _baum_pruefen(ordner: Path, jetzt: float) -> None:
 
 def _repo_pruefen(repo: Path, rel: str, ist_worktree: bool, wurzel_ordner: Path) -> None:
     """Prüft ein Git-Repo im Temp-Ordner gegen das erreichbare Remote ``origin`` (fail-closed)."""
-    from . import aufpasser
     from . import hausmeister as hm  # spät: beide ziehen mittelbar temp_ordner an
 
     try:

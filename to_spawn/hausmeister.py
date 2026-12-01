@@ -163,6 +163,7 @@ from to_spawn import (
     ticket_zustand,
     tmux_aufruf,
     uebergabe_sichern,
+    werkzeug,
 )
 from to_spawn import sperre as _sperre
 
@@ -726,6 +727,7 @@ def _alle_ordner(*, loeschen: bool, jetzt: float | None) -> Rundgang:
         _ORIGIN_BAEUME_CACHE.reset(origin_token)
         _WORKTREE_CACHE.reset(wt_token)
     _kennzahl_schreiben(ergebnisse, trocken=not loeschen)
+    _agy_session_heime_im_takt(loeschen=loeschen, jetzt=jetzt)  # #1001: verwaiste agy-Session-Heime, wirft nie
     temp_ordner.aufraeumen(loeschen=loeschen, jetzt=jetzt)  # #136: Temp-Reste, wirft nie
     _pt_reste_im_takt(loeschen=loeschen, jetzt=jetzt)  # #355: tote markierte pt-*-Reste räumen (Linux)
     _uebungs_live_im_takt(
@@ -2870,6 +2872,122 @@ def pt_reste_raeumen(
         if not ordner.exists():
             geraeumt.append(ordner)
     return geraeumt
+
+
+def _agy_session_heim_kandidaten(basis: Path) -> list[Path]:
+    """Findet markierte ``agy``-Session-Heimordner direkt unter ``basis`` oder in Ticket-Temp-Ordnern (#1001)."""
+    kandidaten: list[Path] = []
+    if basis.is_symlink() or werkzeug._ist_junction(basis) or not basis.is_dir():
+        return kandidaten
+    with os.scandir(basis) as it:
+        eintraege = sorted(it, key=lambda e: e.name)
+    for eintrag in eintraege:
+        if eintrag.is_symlink() or not eintrag.is_dir(follow_symlinks=False):
+            continue
+        pfad = Path(eintrag.path)
+        if werkzeug._ist_junction(pfad):
+            continue
+        if os.path.lexists(pfad / werkzeug.AGY_SESSION_HEIM_MARKER):
+            kandidaten.append(pfad)
+            continue
+        if eintrag.name.startswith("t"):
+            try:
+                with os.scandir(pfad) as unter_it:
+                    for kind in sorted(unter_it, key=lambda e: e.name):
+                        if kind.is_symlink() or not kind.is_dir(follow_symlinks=False):
+                            continue
+                        kind_pfad = Path(kind.path)
+                        if not werkzeug._ist_junction(kind_pfad) and os.path.lexists(
+                            kind_pfad / werkzeug.AGY_SESSION_HEIM_MARKER
+                        ):
+                            kandidaten.append(kind_pfad)
+            except OSError:
+                continue
+    return kandidaten
+
+
+def agy_session_heime_aufraeumen(
+    *,
+    basen: Sequence[Path] | None = None,
+    loeschen: bool,
+    jetzt: float | None = None,
+    pid_lebt: Callable[[int, int | None], bool] | None = None,
+) -> list[tuple[Path, str]]:
+    """Räumt verwaiste temporäre ``agy``-Session-Heimordner sicher weg (#1001).
+
+    Prüft Marker-Bindung (Name/dev/ino/Besitzer), ob der Erzeuger-Prozess noch aktiv ist und
+    ob ein Prozess im Ordner arbeitet. Symlinks und Windows-Junctions auf Nutzerdaten werden
+    nur gelöst, niemals betreten. Ohne Hausmeister-Log kein Löschen. Wirft nie.
+    """
+    _ = jetzt
+    pruefe_pid = pid_lebt or (lambda pid, start: prozessbaum.aktiv(pid, erwartet_start=start))
+    if basen is None:
+        try:
+            ziel = temp_ordner._pfad_ohne_anlegen()
+            such_basen = [ziel] if ziel.is_dir() else []
+        except OSError as fehler:
+            log.warning("agy-Session-Heime: Temp-Wurzel unlesbar (%s)", fehler)
+            return []
+    else:
+        such_basen = list(basen)
+
+    ergebnis: list[tuple[Path, str]] = []
+    gesehen: set[Path] = set()
+    for basis in such_basen:
+        try:
+            kandidaten = _agy_session_heim_kandidaten(basis)
+        except OSError as fehler:
+            log.warning("agy-Session-Heime: Suche unter %s gescheitert (%s)", basis, fehler)
+            continue
+        for ordner in kandidaten:
+            if ordner in gesehen:
+                continue
+            gesehen.add(ordner)
+            ticket_nr = 0
+            try:
+                daten, ordner_id = werkzeug.agy_session_heim_marker_lesen(ordner)
+                t_roh = str(daten.get("ticket") or "").strip()
+                ticket_nr = int(t_roh) if t_roh.isdigit() else 0
+                pid = int(daten["pid"])
+                pid_start = daten.get("pid_start")
+                erwartet_start = pid_start if isinstance(pid_start, int) and not isinstance(pid_start, bool) else None
+                if pruefe_pid(pid, erwartet_start):
+                    ergebnis.append((ordner, f"bleibt: Session-Prozess aktiv (PID {pid})"))
+                    continue
+                _kein_prozess(ordner, probe=loeschen)
+            except _Bleibt as b:
+                ergebnis.append((ordner, f"bleibt: {b.grund}"))
+                continue
+            except (OSError, RuntimeError, ValueError) as fehler:
+                ergebnis.append((ordner, f"bleibt: {fehler}"))
+                continue
+
+            grund = f"agy-Session-Heim verwaist (PID {pid} beendet)"
+            if not loeschen:
+                ergebnis.append((ordner, grund))
+                continue
+            if not _log_schreiben(Ergebnis(ordner, "gelöscht", grund, ticket_nr, trocken=False)):
+                ergebnis.append((ordner, "bleibt: Hausmeister-Log nicht schreibbar — ohne Log kein Löschen"))
+                continue
+            try:
+                werkzeug.agy_session_heim_entfernen(ordner, erwartet=ordner_id)
+            except (OSError, ValueError) as fehler:
+                meldung = f"Löschen gescheitert: {fehler}"
+                log.warning("agy-Session-Heim %s: %s", ordner, meldung)
+                _log_schreiben(Ergebnis(ordner, "bleibt", meldung, ticket_nr, trocken=False, fehler=True))
+                ergebnis.append((ordner, f"bleibt: {meldung}"))
+                continue
+            log.info("agy-Session-Heim gelöscht: %s (PID %d)", ordner, pid)
+            ergebnis.append((ordner, grund))
+    return ergebnis
+
+
+def _agy_session_heime_im_takt(*, loeschen: bool, jetzt: float | None) -> None:
+    """#1001: räumt im Hausmeister-Takt verwaiste ``agy``-Session-Heimordner; wirft nie."""
+    try:
+        agy_session_heime_aufraeumen(loeschen=loeschen, jetzt=jetzt)
+    except Exception:  # Vertrag: wirft nie
+        log.exception("Hausmeister: agy-Session-Heime aufräumen gescheitert")
 
 
 def _pt_reste_im_takt(*, loeschen: bool, jetzt: float | None) -> None:
