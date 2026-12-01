@@ -19,7 +19,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import ntpath
 import os
+import re
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -32,6 +34,47 @@ log = logging.getLogger("to_spawn.vertrauen")
 SPERRE_WARTEN_S = 60.0
 #: Relativer Pfad zur ``agy``-Einstellungsdatei unterhalb des Heimordners (#855).
 AGY_SETTINGS_REL = werkzeug.AGY_DATEN_REL / "settings.json"
+#: Absoluter Windows-Laufwerkspfad (``C:\...`` oder ``C:/...``, #1002).
+_WIN_LAUFWERK = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _ist_windows_laufwerkspfad(pfad: str) -> bool:
+    return bool(_WIN_LAUFWERK.match(pfad))
+
+
+def _windows_varianten(pfad: str) -> tuple[str, ...]:
+    norm = ntpath.normpath(pfad)
+    if len(norm) >= 2 and norm[1] == ":":
+        norm = f"{norm[0].upper()}{norm[1:]}"
+    slash = norm.replace("\\", "/")
+    return tuple(dict.fromkeys((norm, slash)))
+
+
+def pfad_varianten(pfad: os.PathLike[str] | str, *, aufloesen: bool = True) -> tuple[str, ...]:
+    """Liefert die kanonischen Schlüssel-Varianten eines Ordnerpfads (#1002).
+
+    Bei Windows-Laufwerkspfaden (``C:\\...`` oder ``C:/...``) werden sowohl die
+    Backslash- als auch die Forward-Slash-Schreibweise normalisiert geliefert, weil
+    ``Path.resolve()`` unter Windows Backslashes erzeugt, Claude Code aber mit
+    Forward-Slashes nachschlägt. Linux-/POSIX-Pfade liefern genau einen Eintrag.
+    """
+    roh = os.fspath(pfad)
+    if _ist_windows_laufwerkspfad(roh):
+        basis = str(Path(roh).expanduser().resolve()) if (aufloesen and os.name == "nt") else roh
+        return _windows_varianten(basis)
+    if not aufloesen:
+        return (roh,)
+    aufgeloest = str(Path(roh).expanduser().resolve())
+    if _ist_windows_laufwerkspfad(aufgeloest):
+        return _windows_varianten(aufgeloest)
+    return (aufgeloest,)
+
+
+def _vergleichs_schluessel(pfad: str) -> str:
+    """Normalisierter Vergleichsschlüssel für ``agy``-``trustedWorkspaces`` (#1002)."""
+    if _ist_windows_laufwerkspfad(pfad):
+        return ntpath.normpath(pfad).replace("\\", "/").lower()
+    return os.path.normcase(pfad)
 
 
 def claude_json_pfad() -> Path:
@@ -91,7 +134,7 @@ def gesperrt(claude_json: Path) -> Iterator[None]:
 
 
 def sicherstellen(
-    *pfade: Path,
+    *pfade: os.PathLike[str] | str,
     claude_json: Path | None = None,
     runner: str = werkzeug.STANDARD_RUNNER,
     settings_json: Path | None = None,
@@ -115,7 +158,7 @@ def sicherstellen(
         return _sicherstellen_gesperrt(pfade, ziel)
 
 
-def _sicherstellen_gesperrt(pfade: tuple[Path, ...], claude_json: Path) -> list[str]:
+def _sicherstellen_gesperrt(pfade: tuple[os.PathLike[str] | str, ...], claude_json: Path) -> list[str]:
     daten = _lade(claude_json)
     projekte = daten.get("projects")
     if not isinstance(projekte, dict):
@@ -123,31 +166,35 @@ def _sicherstellen_gesperrt(pfade: tuple[Path, ...], claude_json: Path) -> list[
         daten["projects"] = projekte
     geaendert: list[str] = []
     for pfad in pfade:
-        schluessel = str(Path(pfad).expanduser().resolve())
-        eintrag = projekte.get(schluessel)
-        if not isinstance(eintrag, dict):
-            eintrag = {}
-            projekte[schluessel] = eintrag
-        if eintrag.get("hasTrustDialogAccepted") is True:
-            continue
-        eintrag["hasTrustDialogAccepted"] = True
-        geaendert.append(schluessel)
+        varianten = pfad_varianten(pfad)
+        pfad_geaendert = False
+        for schluessel in varianten:
+            eintrag = projekte.get(schluessel)
+            if not isinstance(eintrag, dict):
+                eintrag = {}
+                projekte[schluessel] = eintrag
+            if eintrag.get("hasTrustDialogAccepted") is True:
+                continue
+            eintrag["hasTrustDialogAccepted"] = True
+            pfad_geaendert = True
+        if pfad_geaendert:
+            geaendert.append(varianten[0])
     if geaendert or not claude_json.is_file():
         _schreibe_atomar(claude_json, daten)
     return geaendert
 
 
-def _agy_sicherstellen_gesperrt(pfade: tuple[Path, ...], settings_json: Path) -> list[str]:
+def _agy_sicherstellen_gesperrt(pfade: tuple[os.PathLike[str] | str, ...], settings_json: Path) -> list[str]:
     daten = _lade(settings_json)
     vertraut = daten.get("trustedWorkspaces")
     if not isinstance(vertraut, list):
         vertraut = []
         daten["trustedWorkspaces"] = vertraut
-    vorhanden = {os.path.normcase(e) for e in vertraut if isinstance(e, str)}
+    vorhanden = {_vergleichs_schluessel(e) for e in vertraut if isinstance(e, str)}
     geaendert: list[str] = []
     for pfad in pfade:
-        schluessel = str(Path(pfad).expanduser().resolve())
-        norm = os.path.normcase(schluessel)
+        schluessel = pfad_varianten(pfad)[0]
+        norm = _vergleichs_schluessel(schluessel)
         if norm in vorhanden:
             continue
         vertraut.append(schluessel)
@@ -159,7 +206,7 @@ def _agy_sicherstellen_gesperrt(pfade: tuple[Path, ...], settings_json: Path) ->
 
 
 def still_sicherstellen(
-    *pfade: Path,
+    *pfade: os.PathLike[str] | str,
     claude_json: Path | None = None,
     runner: str = werkzeug.STANDARD_RUNNER,
     settings_json: Path | None = None,
