@@ -61,15 +61,15 @@ SSH_KURZ_TIMEOUT = 30
 #: Frist zwischen ``terminate()`` und ``kill()`` für das Claude-Kind.
 KILL_FRIST = 20.0
 #: Ruhefrist (s) nach einer Fertig-Meldung des Stop-Hooks, bevor ``bau.py`` die stille
-#: Session beendet (nur Linux, #288) — gibt parallelen Stop-Hooks (z. B. ``review/stop.py``)
+#: Session beendet (Linux + Windows, #288, #997) — gibt parallelen Stop-Hooks (z. B. ``review/stop.py``)
 #: Zeit, die Session weiterlaufen zu lassen. Per ``TO_SPAWN_FERTIG_RUHE_S`` kürzbar (Tests).
 FERTIG_RUHE_S = 5.0
 FERTIG_RUHE_ENV = "TO_SPAWN_FERTIG_RUHE_S"
 #: Nachprüf-Fenster (s), wenn nach einer Fertig-Meldung kein neuer Transkript-Zug erschien,
-#: ``session.json`` oder Pane aber noch kurz ``busy``/aktiv meldet (nur Linux, #288).
+#: ``session.json`` oder Pane aber noch kurz ``busy``/aktiv meldet (Linux + Windows, #288, #997).
 FERTIG_NACHPRUEF_S = 30.0
 FERTIG_NACHPRUEF_ENV = "TO_SPAWN_FERTIG_NACHPRUEF_S"
-#: Prüf-Takt (s) für Werkzeuge ohne Claude-Stop-Hook (z. B. ``agy``, nur Linux, #288).
+#: Prüf-Takt (s) für Werkzeuge ohne Claude-Stop-Hook (z. B. ``agy``) sowie Windows ohne tmux (#288, #997).
 FERTIG_POLL_S = 30.0
 FERTIG_POLL_ENV = "TO_SPAWN_FERTIG_POLL_S"
 #: Transkript-Einträge, die echte Weiterarbeit nach einem Stop-Hook belegen (#288).
@@ -1243,17 +1243,36 @@ def _agy_transkript_aktiv(ruhe_s: float) -> bool:
     return False
 
 
-def _baum_mit_kindern_beenden(prozess: subprocess.Popen[Any], frist: float) -> bool:
-    """Beendet ``prozess`` und räumt überlebende Nachkommen (z. B. MCP-Server) auf Linux ab (#288)."""
+def _kinder_merken(prozess_pid: int, gesehene: dict[int, int | None]) -> None:
+    """Merkt laufende Nachkommen von ``prozess_pid`` samt Startzeit (gegen PID-Recycling, #997)."""
     try:
-        teilbaum = prozessbaum.baum(prozess.pid)
+        teilbaum = prozessbaum.baum(prozess_pid)
     except OSError:
-        teilbaum = []
+        return
+    for pid in teilbaum:
+        if pid != prozess_pid and pid not in gesehene:
+            gesehene[pid] = prozessbaum.startzeit(pid)
+
+
+def _baum_mit_kindern_beenden(
+    prozess: subprocess.Popen[Any],
+    frist: float,
+    *,
+    bekannte_kinder: Sequence[tuple[int, int | None]] = (),
+    job: sitzungsjob.Job | None = None,
+) -> bool:
+    """Beendet ``prozess`` und räumt überlebende Nachkommen (z. B. MCP-Server) über ``prozessbaum`` ab (#288, #997)."""
+    kinder: dict[int, int | None] = dict(bekannte_kinder)
+    _kinder_merken(prozess.pid, kinder)
     ok = _baum_beenden(prozess, frist)
-    reste = [pid for pid in teilbaum if pid != prozess.pid and prozessbaum.lebt(pid)]
-    if reste:
-        stufen = tuple((getattr(signal, name), 2.0) for name in ("SIGTERM", "SIGKILL") if hasattr(signal, name))
-        prozessbaum.beenden(list(reversed(reste)), stufen, takt_s=0.1)
+    prozessbaum.baum_beenden(
+        prozess.pid,
+        nur_kinder=True,
+        bekannte_kinder=list(kinder.items()),
+        job=job,
+        frist_s=2.0,
+        hart_s=2.0,
+    )
     return ok
 
 
@@ -1286,18 +1305,26 @@ def _umzug_waechter(
     frist: float,
     fertig_datei: Path | None = None,
     fertig_poll_s: float = 0.0,
+    gesehene_kinder: dict[int, int | None] | None = None,
+    job: sitzungsjob.Job | None = None,
 ) -> None:
-    poll_intervall = _fertig_poll_s(fertig_poll_s) if (fertig_datei is not None and not _ist_windows()) else 0.0
+    poll_intervall = _fertig_poll_s(fertig_poll_s) if fertig_datei is not None else 0.0
     naechster_poll = time.monotonic() + poll_intervall if poll_intervall > 0 else 0.0
     letzter_pane_text: str | None = None
+    kinder_speicher = gesehene_kinder if gesehene_kinder is not None else {}
+
+    if prozess.poll() is None:
+        _kinder_merken(prozess.pid, kinder_speicher)
 
     while not stopp.wait(takt):
+        if prozess.poll() is None:
+            _kinder_merken(prozess.pid, kinder_speicher)
         if datei.exists():
             if prozess.poll() is None:
                 log.info("Umzug-Datei %s gesehen — lokale Session wird beendet.", datei.name)
                 stand["lokal_beendet"] = _baum_beenden(prozess, frist)
             return
-        if fertig_datei is None or _ist_windows():
+        if fertig_datei is None:
             continue
         staffel_roh = os.environ.get("BAU_STAFFEL_DATEI", "").strip()
         if staffel_roh and Path(staffel_roh).is_file():
@@ -1341,6 +1368,10 @@ def _umzug_waechter(
         transkript_grund = _transkript_aktiv_nach_stop(aktuell)
         if transkript_grund is not None:
             log.info("Fertig-Meldung verworfen (%s) — Session arbeitet nach Stop-Hook weiter.", transkript_grund)
+            fertig_datei.unlink(missing_ok=True)
+            continue
+        if poll_intervall > 0 and not aktuell.get("transcript_path") and _agy_transkript_aktiv(ruhe):
+            log.info("Fertig-Meldung verworfen (agy_transkript) — Session schreibt weiter.")
             fertig_datei.unlink(missing_ok=True)
             continue
         lauf_grund = _lauf_aktiv_nach_stop(prozess.pid)
@@ -1397,7 +1428,7 @@ def _umzug_waechter(
             fertig_datei.name,
             aktuell.get("grund") or "fertig",
         )
-        _baum_mit_kindern_beenden(prozess, frist)
+        _baum_mit_kindern_beenden(prozess, frist, bekannte_kinder=list(kinder_speicher.items()), job=job)
         _schreibe_fertig_beendet(fertig_datei, aktuell)
         return
 
@@ -1415,7 +1446,7 @@ def lies_umzug(datei: Path) -> dict[str, Any] | None:
 
 
 def lies_fertig(datei: Path) -> dict[str, Any] | None:
-    """Fertig-Datei lesen (``None`` = fehlt oder unlesbar; nur Linux, #288)."""
+    """Fertig-Datei lesen (``None`` = fehlt oder unlesbar; Linux + Windows, #288, #997)."""
     if not datei.is_file():
         return None
     try:
@@ -1435,16 +1466,17 @@ def starte_mit_umzug_wache(
     fertig_datei: Path | None = None,
     fertig_poll_s: float = 0.0,
 ) -> tuple[int, dict[str, Any] | None]:
-    """Startet ``cmd`` interaktiv; taucht ``datei`` (oder auf Linux ``fertig_datei``) auf, wird das Kind beendet.
+    """Startet ``cmd`` interaktiv; taucht ``datei`` oder ``fertig_datei`` auf, wird der Baum beendet.
 
     Rückgabe ``(exit_code, umzug_daten)`` — ``umzug_daten`` ist ``None`` ohne Umzug,
     sonst mit ``lokal_beendet`` (``False`` = die lokale Session ist nicht nachweislich
     weg, Doppel-Lauf möglich). Auf Windows bleibt der ``shell=True``-Notnagel für
-    ``.cmd``-Shims — nur, wenn das Programm ohne Shell nicht gefunden wird; ``fertig_datei``
-    und ``fertig_poll_s`` wirken nur unter Linux (#288).
+    ``.cmd``-Shims — nur, wenn das Programm ohne Shell nicht gefunden wird. Nach Ende des
+    Kindprozesses (ob selbst beendet oder durch Fertig-Wache) werden überlebende Nachkommen
+    über ``prozessbaum`` sauber mitabgeräumt (#288, #997).
     """
     datei.unlink(missing_ok=True)
-    if fertig_datei is not None and not _ist_windows():
+    if fertig_datei is not None:
         fertig_datei.unlink(missing_ok=True)
     try:
         prozess: subprocess.Popen[Any] = starter.starte(list(cmd), notnagel=FileNotFoundError)
@@ -1453,23 +1485,32 @@ def starte_mit_umzug_wache(
         raise
     stopp = threading.Event()
     stand: dict[str, bool] = {}
-    faden = threading.Thread(
-        target=_umzug_waechter,
-        args=(datei, prozess, stopp, stand, takt, frist, fertig_datei, fertig_poll_s),
-        daemon=True,
-    )
-    faden.start()
-    try:
-        # Job hält den ganzen Baum, auch Git-Bash-Kinder; Blockende beendet den Rest (#122).
-        with sitzungsjob.gebunden(prozess):
+    gesehene_kinder: dict[int, int | None] = {}
+    with prozessbaum.gruppe_gebunden(prozess) as job:
+        faden = threading.Thread(
+            target=_umzug_waechter,
+            args=(datei, prozess, stopp, stand, takt, frist, fertig_datei, fertig_poll_s, gesehene_kinder, job),
+            daemon=True,
+        )
+        faden.start()
+        try:
             try:
                 code = prozess.wait()
             except KeyboardInterrupt:
                 _baum_beenden(prozess, frist)
                 code = prozess.wait()
-    finally:
-        stopp.set()
-        faden.join(timeout=frist * 2 + takt * 3)
+        finally:
+            stopp.set()
+            faden.join(timeout=frist * 2 + takt * 3)
+            if gesehene_kinder:
+                prozessbaum.baum_beenden(
+                    prozess.pid,
+                    nur_kinder=True,
+                    bekannte_kinder=list(gesehene_kinder.items()),
+                    job=job,
+                    frist_s=2.0,
+                    hart_s=2.0,
+                )
     daten = lies_umzug(datei)
     if daten is not None:
         daten["lokal_beendet"] = stand.get("lokal_beendet", True)

@@ -454,7 +454,7 @@ def _hook_stop(strom: TextIO, ausgabe: TextIO) -> None:
         )
 
 
-#: Umgebungsvariable für die Fertig-Meldung einer Bau-Session an ``bau.py`` (nur Linux, #288).
+#: Umgebungsvariable für die Fertig-Meldung einer Bau-Session an ``bau.py`` (Linux + Windows, #288, #997).
 FERTIG_DATEI_ENV = "BAU_FERTIG_DATEI"
 
 
@@ -476,13 +476,13 @@ def _warten_laeuft(repo: Path, ticket: str) -> bool:
 
 
 def fertig_pruefen_und_melden(stdin_json: str = "") -> bool:
-    """Stop-Hook-Abschluss (nur Linux, #288): meldet fertige Bau-Sessions an ``bau.py``.
+    """Stop-Hook-/Poller-Abschluss (Linux + Windows, #288, #997): meldet fertige Bau-Sessions an ``bau.py``.
 
-    Eine interaktive Claude-Session kann sich nach Ticket-Schluss nicht selbst per
+    Eine interaktive ``claude``-/``agy``-Session kann sich nach Ticket-Schluss nicht selbst per
     ``/exit`` beenden. Ist das Ticket nachweislich erledigt und hat die Session nichts
-    mehr zu tun, schreibt dieser Hook atomar ``BAU_FERTIG_DATEI``. ``bau.py`` wartet
+    mehr zu tun, schreibt diese Funktion atomar ``BAU_FERTIG_DATEI``. ``bau.py`` wartet
     daraufhin eine kurze Ruhefrist ab (falls z. B. ``review/stop.py`` blockiert oder
-    ein Hintergrund-Agent läuft) und beendet die stille Session samt Fenster mit Exit 0.
+    ein Hintergrund-Agent läuft) und beendet die stille Session samt Prozessbaum mit Exit 0.
 
     Regel (fail-closed bei Unklarheit):
     - Ticket ``endgueltig_zu`` (geschlossen/verworfen) und kein laufender ``warten``-Job ⇒ fertig.
@@ -491,8 +491,6 @@ def fertig_pruefen_und_melden(stdin_json: str = "") -> bool:
       und :func:`wiederanlauf.feststellen` ``art == "nichts"`` liefert (#282).
     - Frischer Handoff oder bestehende ``BAU_STAFFEL_DATEI`` ⇒ Staffel hat Vorrang.
     """
-    if sys.platform == "win32":
-        return False
     fertig_roh = os.environ.get(FERTIG_DATEI_ENV, "").strip()
     ticket = os.environ.get("BAU_TICKET", "").strip()
     if not fertig_roh or not ticket:

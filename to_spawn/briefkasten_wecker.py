@@ -465,6 +465,20 @@ class Wecker:
         jetzt = ereignisse(lage)
         if not self._hat_tmux:
             jetzt = [e for e in jetzt if e.bau is None]
+            geschlossene = {
+                int(t): lage[t]
+                for t in lage
+                if t != LIVE and str(t).isdigit() and isinstance(lage[t], dict) and lage[t].get("state") == "CLOSED"
+            }
+            if geschlossene:
+                try:
+                    aufpasser.pc_fertige_aufraeumen(
+                        self.repo,
+                        tickets=sorted(geschlossene),
+                        stand_lesen=geschlossene.get,
+                    )
+                except Exception as fehler:  # noqa: BLE001 — Aufräumen darf den Wecker nie kippen
+                    self._melde(f"Briefkasten-Wecker Spec #{self.spec}: PC-Aufräumen: {fehler!r}")
         if self._geweckt is None:
             self._geweckt = self._lies_gedaechtnis()
         if self._geweckt is None:

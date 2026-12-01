@@ -89,7 +89,7 @@ import subprocess
 import sys
 import tempfile
 import time as _stdlib_time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -4440,6 +4440,180 @@ class Aufpasser:
                 self.sitzung_pruefen(sitzung, spec, fenster, repo)
             except RuntimeError as fehler:
                 log.error("%s: Sitzung übersprungen: %s", sitzung, fehler)
+        if sys.platform == "win32" and not gesehen:
+            self._pc_fertige_aufraeumen()
+
+    def _pc_fertige_aufraeumen(self) -> None:
+        """Windows-PC ohne tmux (#997): laufende ``bau.py``-/``agy``-/Tab-Prozesse geschlossener Tickets abräumen."""
+        try:
+            ergebnisse = pc_fertige_aufraeumen(self.e.repo, trocken=self.e.trocken)
+        except Exception:  # Aufräumen darf den Aufpasser-Lauf nie kippen
+            log.exception("PC-Aufräumen fertiger Bau-Sessions gescheitert")
+            return
+        for erg in ergebnisse:
+            log.info(
+                "PC-Aufräumen #%d (%s): %s (%d Prozesse%s)",
+                erg.ticket,
+                erg.grund,
+                "beendet" if erg.erfolg else "fehlgeschlagen",
+                len(erg.beendete_pids),
+                ", trocken" if erg.trocken else "",
+            )
+
+
+# --- PC-Aufräumfunktion ohne tmux (Windows + Linux, #997) ----------------------
+
+#: Kurze Ruhefrist (s) für das letzte Schreiben im ``agy``-Transkript vor dem PC-Aufräumen (#997).
+PC_FERTIG_RUHE_S = 15.0
+
+
+@dataclass(frozen=True)
+class PcAufraeumErgebnis:
+    """Ergebnis der gezielten Aufräumung einer Bau-Session ohne tmux (#997)."""
+
+    ticket: int
+    grund: str
+    beendete_pids: tuple[int, ...]
+    erfolg: bool
+    trocken: bool = False
+
+
+def _pc_ticket_fertig(
+    ticket: int,
+    repo: Path | None,
+    stand: Mapping[str, Any] | None,
+) -> str | None:
+    """Prüft fail-closed, ob ``ticket`` abgeschlossen ist und seine PC-Session enden darf (#997).
+
+    Gleiche Regeln wie ``hooks.fertig_pruefen_und_melden``:
+    - ``stand is None`` oder ``offen`` ⇒ ``None`` (nie auf Verdacht beenden).
+    - ``endgueltig_zu`` (geschlossen/verworfen) ohne laufenden ``warten``-Job ⇒ Wortlaut.
+    - ``fertig_gebaut`` (``staging:fertig``) mit bekanntem ``repo``: nur ohne offene
+      Briefkasten-Frage, ohne Checkpoint-Label, ohne laufenden ``warten``-Job und bei
+      ``wiederanlauf.feststellen(...).art == "nichts"``.
+    """
+    if stand is None:
+        return None
+    from to_spawn import hooks
+
+    if ticket_zustand.endgueltig_zu(stand):
+        if repo is not None and hooks._warten_laeuft(repo, str(ticket)):
+            return None
+        return ticket_zustand.wortlaut(stand)
+    if repo is not None and ticket_zustand.fertig_gebaut(stand):
+        try:
+            if briefkasten.offene([str(ticket)], hauptbaum=repo):
+                return None
+        except (OSError, ValueError, RuntimeError) as fehler:
+            log.warning("#%d: Briefkasten nicht lesbar (%s) — Session bleibt offen", ticket, fehler)
+            return None
+        try:
+            konfig = config.lade(repo)
+        except (OSError, ValueError) as fehler:
+            log.warning("#%d: Konfig nicht lesbar (%s) — Session bleibt offen", ticket, fehler)
+            return None
+        if manifest.checkpoint_label(konfig) in ticket_zustand.label_namen(stand):
+            return None
+        if hooks._warten_laeuft(repo, str(ticket)):
+            return None
+        from to_spawn import wiederanlauf
+
+        lage = wiederanlauf.feststellen(ticket, repo, daten=stand)
+        if lage is None or lage.art != "nichts":
+            return None
+        return ticket_zustand.wortlaut(stand)
+    return None
+
+
+def _pc_gruppe_aktiv(
+    gruppe: prozessbaum.TicketProzessGruppe,
+    repo: Path | None,
+    ruhe_s: float,
+) -> bool:
+    """Prüft lokal, ob eine Session-Gruppe noch aktiv schreibt (Claude ``busy`` oder frisches ``agy``-Transkript)."""
+    sessions_ordner = config.heim_ordner() / ".claude" / "sessions"
+    proc_pfad = Path("/proc") if sys.platform != "win32" else None
+    for pid in gruppe.alle_pids:
+        info = speicher.session_json_lesen(pid, sessions_ordner, proc_pfad)
+        if info is not None and info.get("status") == "busy":
+            return True
+    if repo is not None and ruhe_s > 0:
+        wt = Path(config.worktree_pfad(gruppe.ticket, repo)).expanduser()
+        kandidaten = [p for p in (wt, repo) if p.is_dir()]
+        for ordner in kandidaten:
+            cid = werkzeug.agy_gespraech_fuer_ordner(ordner)
+            if not cid:
+                continue
+            transkript = werkzeug.agy_transkript_pfad(cid)
+            try:
+                if transkript.is_file() and (time.time() - transkript.stat().st_mtime) < ruhe_s:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def pc_fertige_aufraeumen(
+    repo: Path | None = None,
+    *,
+    tickets: Iterable[int] | None = None,
+    prozesse: Mapping[int, tuple[int, str, int]] | None = None,
+    stand_lesen: Callable[[int], Mapping[str, Any] | None] | None = None,
+    beenden: Callable[[int, Sequence[int]], bool] | None = None,
+    aktiv_pruefen: Callable[[prozessbaum.TicketProzessGruppe], bool] | None = None,
+    ruhe_s: float = PC_FERTIG_RUHE_S,
+    trocken: bool = False,
+) -> list[PcAufraeumErgebnis]:
+    """Räumt laufende ``bau.py``-/``agy``-/``claude``-/Tab-Prozesse abgeschlossener Tickets ohne tmux auf (#997).
+
+    Funktioniert auf Linux und Windows ohne tmux:
+    - Ermittelt je Ticket über :func:`to_spawn.prozessbaum.ticket_bau_prozesse` gezielt die
+      eigenen ``bau.py``-, Session- und exklusiven Tab-Shell-Prozesse (fremde Tickets, geteilte
+      Shells, Aufseher, Leitstand und eigene Vorfahren bleiben unangetastet).
+    - Prüft je Ticket fail-closed über :func:`_pc_ticket_fertig` (``ticket_zustand.lesen`` oder
+      ``stand_lesen``) und lokale Ruhe (:func:`_pc_gruppe_aktiv`).
+    - Beendet ausschließlich Prozessbäume nachweislich geschlossener/erledigter Tickets sauber
+      über :func:`to_spawn.prozessbaum.baum_beenden` (oder den übergebenen ``beenden``-Rückruf).
+    """
+    liste = prozesse if prozesse is not None else prozessbaum.prozesse()
+    if not liste:
+        return []
+    eigene = prozessbaum.eigene_pids()
+    gruppen = prozessbaum.ticket_bau_prozesse(liste, tickets=tickets, ausschliessen=eigene)
+    if not gruppen:
+        return []
+
+    ergebnisse: list[PcAufraeumErgebnis] = []
+    for ticket, gruppe in sorted(gruppen.items()):
+        stand = stand_lesen(ticket) if stand_lesen is not None else ticket_zustand.lesen(ticket, repo)
+        grund = _pc_ticket_fertig(ticket, repo, stand)
+        if grund is None:
+            continue
+        ist_aktiv = aktiv_pruefen(gruppe) if aktiv_pruefen is not None else _pc_gruppe_aktiv(gruppe, repo, ruhe_s)
+        if ist_aktiv:
+            log.info("PC-Aufräumen #%d (%s): Session noch aktiv — verschoben", ticket, grund)
+            continue
+        if trocken:
+            log.info("[trocken] PC-Aufräumen #%d (%s): würde PIDs %s beenden", ticket, grund, gruppe.alle_pids)
+            ergebnisse.append(PcAufraeumErgebnis(ticket, grund, gruppe.alle_pids, True, trocken=True))
+            continue
+        ok = True
+        for wurzel in gruppe.wurzeln:
+            if beenden is not None:
+                ok = bool(beenden(wurzel, gruppe.alle_pids)) and ok
+            else:
+                kinder_rest = [p for p in gruppe.alle_pids if p != wurzel]
+                ok = prozessbaum.baum_beenden(wurzel, frist_s=5.0, hart_s=2.0, bekannte_kinder=kinder_rest) and ok
+        log.info(
+            "PC-Aufräumen #%d (%s): %s (Wurzeln=%s, PIDs=%s)",
+            ticket,
+            grund,
+            "beendet" if ok else "unvollständig",
+            gruppe.wurzeln,
+            gruppe.alle_pids,
+        )
+        ergebnisse.append(PcAufraeumErgebnis(ticket, grund, gruppe.alle_pids, ok, trocken=False))
+    return ergebnisse
 
 
 # --- Kommandozeile -------------------------------------------------------------
