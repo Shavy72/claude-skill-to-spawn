@@ -876,13 +876,63 @@ def _windows_aufgabe_abfrage(name: str, *, trocken: bool) -> str | None:
     return lauf.stdout if lauf.returncode == 0 else None
 
 
+def windows_takt_aufgabe_pruefen(
+    name: str,
+    argumente: str,
+    *,
+    takt_min: int = TAKT_MIN,
+    python: str | None = None,
+    trocken: bool = False,
+) -> bool:
+    """Prüft rein lesend, ob eine Windows-Takt-Aufgabe (``MINUTE``) passend eingerichtet ist (#999)."""
+    wecker.windows_aufgabe_intervall(takt_min)
+    py = python or sys.executable
+    pythonw = Path(py).with_name("pythonw.exe")
+    vorhanden = _windows_aufgabe_abfrage(name, trocken=trocken)
+    return windows_aufgabe_gleich(vorhanden, str(pythonw), argumente, takt_min=takt_min, anmelden=False)
+
+
+def windows_takt_aufgabe_einrichten(
+    name: str,
+    argumente: str,
+    *,
+    takt_min: int = TAKT_MIN,
+    titel: str | None = None,
+    trocken: bool = False,
+    python: str | None = None,
+) -> str:
+    """Richtet eine wiederkehrende Windows-Aufgabe (``MINUTE /MO <takt_min>``) idempotent ein (#907, #999).
+
+    Startet über ``pythonw.exe`` ohne Konsolenfenster; ``schtasks`` läuft fensterlos über
+    :func:`prozessbaum.ohne_fenster`.
+    """
+    wecker.windows_aufgabe_intervall(takt_min)
+    py = python or sys.executable
+    pythonw = Path(py).with_name("pythonw.exe")
+    befehl = f'"{pythonw}" {argumente}'
+    etikett = titel or f"Takt-Aufgabe (alle {takt_min} min)"
+    vorhanden = _windows_aufgabe_abfrage(name, trocken=trocken)
+    if windows_aufgabe_gleich(vorhanden, str(pythonw), argumente, takt_min=takt_min, anmelden=False):
+        return f"{etikett} unverändert: {name}"
+    if trocken:
+        return f"[trocken] {etikett} würde eingerichtet: {name} → {befehl}"
+    if not pythonw.is_file():
+        raise RuntimeError(
+            f"pythonw.exe fehlt neben {py} — ohne sie öffnet die geplante Aufgabe bei jedem Lauf ein Fenster."
+        )
+    ergebnis = _schtasks("/Create", "/F", "/SC", "MINUTE", "/MO", str(takt_min), "/TN", name, "/TR", befehl)
+    if ergebnis.returncode != 0:
+        raise RuntimeError(f"schtasks /Create ({name}): {(ergebnis.stderr or ergebnis.stdout).strip()[:300]}")
+    return f"{etikett} eingerichtet: {name} → {befehl}"
+
+
 def windows_aufgaben_einrichten(
     spec: int,
     repo: Path,
     *,
     takt_min: int = TAKT_MIN,
     trocken: bool = False,
-    python: str = sys.executable,
+    python: str | None = None,
     takt_name: str | None = None,
     anmelden_name: str | None = None,
 ) -> str:
@@ -895,43 +945,41 @@ def windows_aufgaben_einrichten(
     """
     wecker.windows_aufgabe_intervall(takt_min)  # prüft 1–60 Minuten
     repo = repo.resolve()
-    pythonw = Path(python).with_name("pythonw.exe")
+    py = python or sys.executable
+    pythonw = Path(py).with_name("pythonw.exe")
     argumente = windows_aufgabe_argumente(spec, repo)
     befehl = f'"{pythonw}" {argumente}'
     anmelden_tn = anmelden_name or windows_aufgabe_name(spec, anmelden=True)
     takt_tn = takt_name or windows_aufgabe_name(spec, anmelden=False)
 
     meldungen: list[str] = []
-    plaene: tuple[tuple[str, str, bool, list[str]], ...] = (
-        ("Anmelde-Aufgabe", anmelden_tn, True, []),
-        (f"Takt-Aufgabe (alle {takt_min} min)", takt_tn, False, ["/SC", "MINUTE", "/MO", str(takt_min)]),
-    )
-    for titel, name, ist_anmelden, zeitplan in plaene:
-        vorhanden = _windows_aufgabe_abfrage(name, trocken=trocken)
-        gleich = windows_aufgabe_gleich(
-            vorhanden,
-            str(pythonw),
-            argumente,
-            takt_min=None if ist_anmelden else takt_min,
-            anmelden=ist_anmelden,
-        )
-        if gleich:
-            meldungen.append(f"{titel} unverändert: {name}")
-            continue
-        if trocken:
-            meldungen.append(f"[trocken] {titel} würde eingerichtet: {name} → {befehl}")
-            continue
+    vorhanden_anmelden = _windows_aufgabe_abfrage(anmelden_tn, trocken=trocken)
+    if windows_aufgabe_gleich(vorhanden_anmelden, str(pythonw), argumente, anmelden=True):
+        meldungen.append(f"Anmelde-Aufgabe unverändert: {anmelden_tn}")
+    elif trocken:
+        meldungen.append(f"[trocken] Anmelde-Aufgabe würde eingerichtet: {anmelden_tn} → {befehl}")
+    else:
         if not pythonw.is_file():
             raise RuntimeError(
-                f"pythonw.exe fehlt neben {python} — ohne sie öffnet die geplante Aufgabe bei jedem Lauf ein Fenster."
+                f"pythonw.exe fehlt neben {py} — ohne sie öffnet die geplante Aufgabe bei jedem Lauf ein Fenster."
             )
-        if ist_anmelden:
-            ergebnis = _windows_anmelde_aufgabe_anlegen(name, str(pythonw), argumente)
-        else:
-            ergebnis = _schtasks("/Create", "/F", *zeitplan, "/TN", name, "/TR", befehl)
+        ergebnis = _windows_anmelde_aufgabe_anlegen(anmelden_tn, str(pythonw), argumente)
         if ergebnis.returncode != 0:
-            raise RuntimeError(f"schtasks /Create ({name}): {(ergebnis.stderr or ergebnis.stdout).strip()[:300]}")
-        meldungen.append(f"{titel} eingerichtet: {name} → {befehl}")
+            raise RuntimeError(
+                f"schtasks /Create ({anmelden_tn}): {(ergebnis.stderr or ergebnis.stdout).strip()[:300]}"
+            )
+        meldungen.append(f"Anmelde-Aufgabe eingerichtet: {anmelden_tn} → {befehl}")
+
+    meldungen.append(
+        windows_takt_aufgabe_einrichten(
+            takt_tn,
+            argumente,
+            takt_min=takt_min,
+            titel=f"Takt-Aufgabe (alle {takt_min} min)",
+            trocken=trocken,
+            python=py,
+        )
+    )
     return "\n".join(meldungen)
 
 
@@ -980,7 +1028,13 @@ def cli_lauf(args: argparse.Namespace) -> int:
     if args.befehl == "taktgeber-einrichten":
         try:
             if pc_fenster.am_pc():
-                print(windows_aufgaben_einrichten(args.spec, _repo(args), trocken=args.trocken))
+                from . import aufpasser
+
+                ausgaben = [
+                    windows_aufgaben_einrichten(args.spec, _repo(args), trocken=args.trocken, python=sys.executable),
+                    aufpasser.windows_aufgabe_einrichten(trocken=args.trocken, python=sys.executable),
+                ]
+                print("\n".join(ausgaben))
             else:
                 print(cron_einrichten(args.spec, _repo(args), trocken=args.trocken))
         except RuntimeError as fehler:

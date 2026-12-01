@@ -38,9 +38,11 @@ from . import (
     gh,
     konsole,
     manifest,
+    pc_fenster,
     prozessbaum,
     setup,
     skill_stand,
+    starter,
     umzug,
 )
 
@@ -527,6 +529,47 @@ def _pruefe_skill_aktuell(ort: Ort) -> Befund:
     return NICHT_PRUEFBAR, text
 
 
+#: Test-Schalter: erlaubt die Windows-Aufpasser-Aufgabenprüfung auch im Testlauf (mit gemocktem schtasks, #999).
+AUFPASSER_AUFGABE_TEST_ENV = "TO_SPAWN_TEST_AUFPASSER_AUFGABE"
+
+
+def _pruefe_aufpasser_aufgabe(ort: Ort) -> Befund:
+    """Windows-PC: geplante Aufpasser-Aufgabe (``schtasks``, Takt ≤ 15 min, fensterlos, #999)."""
+    if not pc_fenster.am_pc():
+        return NICHT_PRUEFBAR, "nur am Windows-PC (Linux nutzt Aufpasser-Cron)"
+    if starter.unter_test() and not os.environ.get(AUFPASSER_AUFGABE_TEST_ENV):
+        return NICHT_PRUEFBAR, "im Testlauf übersprungen (kein echter schtasks-Eingriff)"
+    from . import aufpasser
+
+    py = aufpasser._windows_python()
+    try:
+        aktuell = aufpasser.windows_aufgabe_pruefen(python=py)
+    except (RuntimeError, ValueError) as fehler:
+        return LUECKE, str(fehler)
+    if aktuell:
+        return DA, f"{aufpasser.WINDOWS_AUFGABE_NAME} (alle {aufpasser.WINDOWS_TAKT_MIN} min)"
+    pythonw = Path(py).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        return (
+            LUECKE,
+            f"pythonw.exe fehlt neben {py} — Windows-Aufgabe „{aufpasser.WINDOWS_AUFGABE_NAME}“ nicht anlegbar",
+        )
+    return FEHLT, f"Windows-Aufgabe „{aufpasser.WINDOWS_AUFGABE_NAME}“ fehlt oder weicht ab"
+
+
+def _lege_aufpasser_aufgabe_an(ort: Ort) -> None:
+    if not pc_fenster.am_pc():
+        return
+    if starter.unter_test() and not os.environ.get(AUFPASSER_AUFGABE_TEST_ENV):
+        return
+    from . import aufpasser
+
+    try:
+        aufpasser.windows_aufgabe_einrichten(python=aufpasser._windows_python())
+    except (RuntimeError, ValueError) as fehler:
+        log.warning("Aufpasser-Aufgabe nicht angelegt: %s", fehler)
+
+
 _BAUSTEINE: list[Baustein] = [
     Baustein("konfig", 1, _pruefe_konfig, _lege_konfig_an),
     Baustein("worktree_basis", 1, _pruefe_worktree_basis, _lege_worktree_basis_an),
@@ -539,6 +582,7 @@ _BAUSTEINE: list[Baustein] = [
     Baustein("gh", 1, _pruefe_gh),
     Baustein("venv", 1, _pruefe_venv),
     Baustein("skill_aktuell", 1, _pruefe_skill_aktuell),
+    Baustein("aufpasser_aufgabe", 1, _pruefe_aufpasser_aufgabe, _lege_aufpasser_aufgabe_an),
 ]
 
 
