@@ -257,6 +257,38 @@ def _eintrag_urteil_dt(daten: dict[str, Any]) -> datetime | None:
     return parse_zeitstempel(daten.get("urteil_zeit")) or parse_zeitstempel(daten.get("zeit"))
 
 
+def _eintrag_weg(daten: dict[str, Any]) -> str:
+    """Ermittelt den Weg (``staging``/``lokal``/…) aus Protokoll- oder Fahrtenbuch-Zeile."""
+    weg = str(daten.get("weg") or "").strip().lower()
+    if weg:
+        return weg
+    ergebnis = str(daten.get("ergebnis") or "").strip().lower()
+    if ergebnis == "staging" or ergebnis.startswith("staging-"):
+        return "staging"
+    return ""
+
+
+def _ist_vorpruefung(daten: dict[str, Any]) -> bool:
+    """Erkennt Vorprüfungs-Zeilen aus ``protokoll.jsonl`` und ``fahrtenbuch.jsonl``."""
+    if str(daten.get("art") or "").strip().lower() == "vorpruefung":
+        return True
+    if str(daten.get("gate_art") or "").strip().upper() == "VORPRUEFUNG":
+        return True
+    ergebnis = str(daten.get("ergebnis") or "").strip().lower()
+    return "vorpruefung" in ergebnis
+
+
+def _ist_vorpruefung_gruen(daten: dict[str, Any]) -> bool:
+    """Prüft, ob eine Vorprüfungs-Zeile (Protokoll oder Fahrtenbuch) bestanden/grün ist."""
+    urteil = str(daten.get("urteil") or "").strip().lower()
+    if urteil:
+        return urteil in ("grün", "gruen", "wackler")
+    ergebnis = str(daten.get("ergebnis") or "").strip().lower()
+    if ergebnis:
+        return ergebnis in ("grün", "gruen", "wackler", "staging") or ergebnis.endswith(("-gruen", "-grün"))
+    return False
+
+
 def _eintrag_push_zu_urteil_s(daten: dict[str, Any]) -> float | None:
     roh = daten.get("push_zu_urteil_s")
     if isinstance(roh, (int, float)) and not isinstance(roh, bool) and math.isfinite(roh) and roh >= 0:
@@ -318,15 +350,16 @@ def auswerten_m9_m13(
     weg: str | None = None,
     heute: datetime | None = None,
 ) -> M9M13Auswertung:
-    """Wertet ``protokoll.jsonl`` über mehrere Tage gegen M9- und M13-Schwellen aus (#982).
+    """Wertet ``protokoll.jsonl`` oder ``fahrtenbuch.jsonl`` über mehrere Tage gegen M9/M13 aus (#982).
 
-    ``quelle`` kann ein Repo-Ordner oder direkt eine ``protokoll.jsonl``-Datei sein.
-    Ohne Messwerte (``mit_push_zeit == 0``) bleiben ``m9_ok``, ``m13_ok`` und ``belegt``
-    ehrlich ``False``.
+    ``quelle`` kann ein Repo-Ordner oder direkt eine JSONL-Datei (Prüf-Protokoll oder
+    Deploy-Schlangen-Fahrtenbuch) sein. Ohne Push→Urteil-Messwerte (``mit_push_zeit == 0``)
+    bleiben ``m9_ok``, ``m13_ok`` und ``belegt`` ehrlich ``False``; ohne gemessene Wartezeiten
+    (``max_warte_s is None``) bleiben auch ``m13_warte_ok`` und ``m13_ok`` ehrlich ``False``.
     """
     pfad = _protokoll_pfad(quelle)
     roh_zeilen = lies_alle(pfad)
-    weg_norm = weg.strip() if weg and weg.strip() and weg.strip() != "alle" else None
+    weg_norm = weg.strip().lower() if weg and weg.strip() and weg.strip().lower() != "alle" else None
 
     stichtag: date | None = None
     if tage is not None:
@@ -337,7 +370,7 @@ def auswerten_m9_m13(
 
     gefiltert: list[tuple[dict[str, Any], datetime | None]] = []
     for daten in roh_zeilen:
-        if weg_norm is not None and str(daten.get("weg") or "").strip() != weg_norm:
+        if weg_norm is not None and _eintrag_weg(daten) != weg_norm:
             continue
         urteil_dt = _eintrag_urteil_dt(daten)
         if stichtag is not None and (urteil_dt is None or urteil_dt.date() < stichtag):
@@ -353,13 +386,11 @@ def auswerten_m9_m13(
     vorpruefung_gruen = 0
 
     for daten, urteil_dt in gefiltert:
-        if str(daten.get("weg") or "").strip() == "staging":
+        if _eintrag_weg(daten) == "staging":
             staging_laeufe += 1
-        ist_vorpruefung = str(daten.get("art") or "").strip() == "vorpruefung"
-        if ist_vorpruefung:
+        if _ist_vorpruefung(daten):
             vorpruefungen_gesamt += 1
-            urteil_text = str(daten.get("urteil") or "").strip()
-            if urteil_text in ("grün", "wackler"):
+            if _ist_vorpruefung_gruen(daten):
                 vorpruefung_gruen += 1
             else:
                 vorpruefung_abgewiesen += 1
@@ -382,8 +413,8 @@ def auswerten_m9_m13(
     for tag_str in sorted(pro_tag):
         eintraege = pro_tag[tag_str]
         tag_dauern = [d for d in (_eintrag_push_zu_urteil_s(e) for e in eintraege) if d is not None]
-        tag_vor = [e for e in eintraege if str(e.get("art") or "").strip() == "vorpruefung"]
-        tag_abg = sum(1 for e in tag_vor if str(e.get("urteil") or "").strip() not in ("grün", "wackler"))
+        tag_vor = [e for e in eintraege if _ist_vorpruefung(e)]
+        tag_abg = sum(1 for e in tag_vor if not _ist_vorpruefung_gruen(e))
         tage_detail.append(
             TagesKennzahl(
                 datum=tag_str,
@@ -409,7 +440,7 @@ def auswerten_m9_m13(
     m9_ok = belegt and p90_s is not None and p90_s < M9_MAX_S and (median_s is not None and median_s < M9_MAX_S)
     m13_median_ok = belegt and median_s is not None and median_s <= M13_MEDIAN_MAX_S
     m13_p90_ok = belegt and p90_s is not None and p90_s <= M13_P90_MAX_S
-    m13_warte_ok = True if max_warte_s is None else max_warte_s <= M13_WARTE_MAX_S
+    m13_warte_ok = max_warte_s is not None and max_warte_s <= M13_WARTE_MAX_S
     m13_ok = belegt and m13_median_ok and m13_p90_ok and m13_warte_ok
 
     schwellen = {

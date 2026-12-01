@@ -357,8 +357,10 @@ def _stufe3_vorpruefung(
     return stufe, stufe.ergebnis == leiter.GRUEN
 
 
-def _protokoll_schreiben(repo: Path, zeile: dict[str, Any]) -> None:
+def _protokoll_schreiben(repo: Path, zeile: dict[str, Any], *, schreiben: bool = True) -> None:
     zeile["art"] = "vorpruefung"
+    if not schreiben:
+        return
     log.info("Vorprüfung abgeschlossen: %.2f s (Urteil %s)", zeile["gesamt_s"], zeile["urteil"])
     protokoll.schreibe(repo, zeile)
 
@@ -372,6 +374,8 @@ def _gate_fehler_urteil(
     *,
     push_zeit: str | datetime | None = None,
     weg: str | None = None,
+    warte_s: float | None = None,
+    protokollieren: bool = True,
 ) -> VorpruefUrteil:
     zeile = protokoll.zeile(
         basis=basis,
@@ -383,8 +387,9 @@ def _gate_fehler_urteil(
         gesamt_s=time.monotonic() - start,
         push_zeit=push_zeit,
         weg=weg,
+        warte_s=warte_s,
     )
-    _protokoll_schreiben(repo, zeile)
+    _protokoll_schreiben(repo, zeile, schreiben=protokollieren)
     return VorpruefUrteil(
         exit=leiter.GATE_FEHLER,
         zugelassen=False,
@@ -402,12 +407,16 @@ def vorpruefen(
     isoliert: bool = False,
     push_zeit: str | datetime | None = None,
     weg: str | None = None,
+    warte_s: float | None = None,
+    protokollieren: bool = True,
 ) -> VorpruefUrteil:
     """Prüft ``ziel`` gegen ``basis`` in Stufe 0–3 vor Eintritt in die Schlange (nie Stufe 4).
 
     Ist ``ziel`` nicht ausgecheckt (oder ``isoliert=True``), läuft die Vorprüfung in einem
     temporären, losgelösten Git-Worktree, ohne den Arbeitsbaum von ``repo`` anzufassen.
-    ``push_zeit`` und ``weg`` (z. B. ``staging``) werden für M9/M13 ins Prüf-Protokoll geschrieben (#982).
+    ``push_zeit``, ``weg`` (z. B. ``staging``) und ``warte_s`` werden für M9/M13 ins Prüf-Protokoll
+    geschrieben (#982). Mit ``protokollieren=False`` übernimmt der Aufrufer (z. B.
+    :meth:`GatePool.einlass`) das Schreiben, sobald ``warte_s`` feststeht.
     """
     start = time.monotonic()
     wurzel = config.repo_wurzel(repo)
@@ -422,6 +431,8 @@ def vorpruefen(
             start,
             push_zeit=push_zeit,
             weg=weg,
+            warte_s=warte_s,
+            protokollieren=protokollieren,
         )
 
     try:
@@ -437,6 +448,8 @@ def vorpruefen(
                         start,
                         push_zeit=push_zeit,
                         weg=weg,
+                        warte_s=warte_s,
+                        protokollieren=protokollieren,
                     )
 
             # Stufe 0: Cache (voll-grün oder Vorprüfung schon grün)
@@ -479,8 +492,9 @@ def vorpruefen(
                     cache_treffer=True,
                     push_zeit=push_zeit,
                     weg=weg,
+                    warte_s=warte_s,
                 )
-                _protokoll_schreiben(wurzel, zeile)
+                _protokoll_schreiben(wurzel, zeile, schreiben=protokollieren)
                 return VorpruefUrteil(
                     exit=leiter.GRUEN,
                     zugelassen=True,
@@ -516,6 +530,8 @@ def vorpruefen(
                         start,
                         push_zeit=push_zeit,
                         weg=weg,
+                        warte_s=warte_s,
+                        protokollieren=protokollieren,
                     )
                 else:
                     for adapter in erkannt:
@@ -569,8 +585,9 @@ def vorpruefen(
                 schluessel=ziel_schluessel,
                 push_zeit=push_zeit,
                 weg=weg,
+                warte_s=warte_s,
             )
-            _protokoll_schreiben(wurzel, zeile)
+            _protokoll_schreiben(wurzel, zeile, schreiben=protokollieren)
             if zugelassen and ziel_schluessel:
                 cache.merke(ziel_schluessel, zeile)
 
@@ -599,6 +616,8 @@ def vorpruefen(
             start,
             push_zeit=push_zeit,
             weg=weg,
+            warte_s=warte_s,
+            protokollieren=protokollieren,
         )
 
 
@@ -609,13 +628,14 @@ def staging_vorpruefen(
     *,
     push_zeit: str | datetime | None = None,
     isoliert: bool = False,
+    warte_s: float | None = None,
 ) -> VorpruefUrteil:
     """Führt die Vorprüfung (#106) gezielt für den Staging-Weg aus (#982).
 
     Kennzeichnet die Protokoll-Zeile fest mit ``weg="staging"``, erfasst ``push_zeit``/``urteil_zeit``
-    für M9/M13 und schaltet niemals Live.
+    (sowie optional ``warte_s``) für M9/M13 und schaltet niemals Live.
     """
-    return vorpruefen(repo, basis, ziel, isoliert=isoliert, push_zeit=push_zeit, weg=WEG_STAGING)
+    return vorpruefen(repo, basis, ziel, isoliert=isoliert, push_zeit=push_zeit, weg=WEG_STAGING, warte_s=warte_s)
 
 
 def erlaubte_gate_plaetze(
@@ -825,13 +845,24 @@ class GatePool:
         push_zeit: str | datetime | None = None,
         weg: str | None = None,
     ) -> Iterator[EinlassErgebnis]:
-        """Führt erst die Vorprüfung (Stufe 0–3) aus und vergibt nur bei Erfolg einen Gate-Platz."""
+        """Führt erst die Vorprüfung (Stufe 0–3) aus, vergibt bei Erfolg einen Gate-Platz und protokolliert ``warte_s``."""
         with self._lock:
             self._versuche += 1
-        urteil = vorpruefen(repo, basis, ziel, isoliert=isoliert, push_zeit=push_zeit, weg=weg)
+        wurzel = config.repo_wurzel(repo)
+        urteil = vorpruefen(
+            repo,
+            basis,
+            ziel,
+            isoliert=isoliert,
+            push_zeit=push_zeit,
+            weg=weg,
+            protokollieren=False,
+        )
         if not urteil.zugelassen:
             with self._lock:
                 self._abgewiesen_vorpruefung += 1
+            urteil.zeile["warte_s"] = 0.0
+            _protokoll_schreiben(wurzel, urteil.zeile)
             yield EinlassErgebnis(
                 zugelassen=False,
                 gate_platz_belegt=False,
@@ -844,6 +875,8 @@ class GatePool:
             return
 
         if not urteil.weiter_an_gate:
+            urteil.zeile["warte_s"] = 0.0
+            _protokoll_schreiben(wurzel, urteil.zeile)
             yield EinlassErgebnis(
                 zugelassen=True,
                 gate_platz_belegt=False,
@@ -858,6 +891,8 @@ class GatePool:
         warte_start = time.monotonic()
         with self.belege_platz(warten_s=warten_s) as platz_nr:
             warte_s = round(time.monotonic() - warte_start, 3)
+            urteil.zeile["warte_s"] = warte_s
+            _protokoll_schreiben(wurzel, urteil.zeile)
             kap = self.kapazitaet()
             if platz_nr is None:
                 yield EinlassErgebnis(

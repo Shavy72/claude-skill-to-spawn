@@ -465,3 +465,149 @@ def test_gate_pool_einlass_reicht_push_zeit_und_staging_weg_durch(tmp_path: Path
     zeilen = protokoll.lies_alle(repo)
     assert len(zeilen) == 1
     assert zeilen[0]["weg"] == "staging"
+
+
+# --- 4. Nachbesserung #982: ehrliches m13_warte_ok, GatePool warte_s, Fahrtenbuch-Schema -----
+
+
+def test_auswerten_m9_m13_ohne_warte_s_nicht_ok(tmp_path: Path) -> None:
+    """Ohne gemessene ``warte_s`` dürfen ``m13_warte_ok``, ``m13_ok`` und Klartext nicht OK melden."""
+    from to_spawn.pruef import protokoll
+
+    repo = tmp_path / "ohne_warte"
+    _schreibe_protokoll(
+        repo,
+        [
+            protokoll.zeile(
+                basis="a",
+                ziel="b",
+                exit_code=0,
+                stufen=[],
+                werkzeug=[],
+                fehler_kurz="",
+                gesamt_s=2.0,
+                push_zeit="2026-11-28T10:00:00+00:00",
+                urteil_zeit="2026-11-28T10:00:30+00:00",
+                weg="staging",
+            )
+            | {"art": "vorpruefung"},
+        ],
+    )
+
+    bericht = protokoll.auswerten_m9_m13(repo, weg="staging")
+    assert bericht.max_warte_s is None
+    assert bericht.schwellen["m9_ok"] is True
+    assert bericht.schwellen["m13_median_ok"] is True
+    assert bericht.schwellen["m13_p90_ok"] is True
+    assert bericht.schwellen["m13_warte_ok"] is False
+    assert bericht.schwellen["m13_ok"] is False
+
+    klartext = protokoll.formatiere_auswertung(bericht)
+    m13_zeilen = [z for z in klartext.splitlines() if z.lstrip().startswith("M13 (")]
+    assert len(m13_zeilen) == 1
+    assert "NICHT ERFÜLLT/UNBELEGT" in m13_zeilen[0]
+    assert ": OK " not in m13_zeilen[0]
+
+
+def test_gate_pool_einlass_schreibt_warte_s_ins_protokoll(tmp_path: Path) -> None:
+    """``GatePool.einlass()`` protokolliert ``warte_s`` in ``protokoll.jsonl`` für M13."""
+    from to_spawn.pruef import protokoll, vorpruefung
+
+    repo = _probe_repo(tmp_path / "repo")
+    _commit(repo, "rechnen.py", "def addiere(a: int, b: int) -> int:\n    return a + b + 0\n", "sauber")
+    push_iso = (datetime.now(UTC) - timedelta(seconds=10)).isoformat(timespec="seconds")
+
+    pool = vorpruefung.GatePool(
+        tmp_path / "sperren",
+        bremse_faktor=1.34,
+        frei_mib_fn=lambda: 8192,
+        last_1m_fn=lambda: 1.0,
+        bau_sessions_fn=lambda: 0,
+    )
+    with pool.einlass(repo, "base", "HEAD", push_zeit=push_iso, weg="staging") as einlass:
+        assert einlass.zugelassen is True
+        assert "warte_s" in einlass.vorpruefung.zeile
+        assert einlass.vorpruefung.zeile["warte_s"] == pytest.approx(einlass.warte_s)
+
+    zeilen = protokoll.lies_alle(repo)
+    assert len(zeilen) == 1
+    assert "warte_s" in zeilen[0]
+    assert zeilen[0]["warte_s"] == pytest.approx(einlass.warte_s)
+
+    bericht = protokoll.auswerten_m9_m13(repo, weg="staging")
+    assert bericht.max_warte_s is not None
+    assert bericht.schwellen["m13_warte_ok"] is True
+    assert bericht.schwellen["m13_ok"] is True
+
+
+def test_pruef_auswertung_verarbeitet_fahrtenbuch_schema(tmp_path: Path) -> None:
+    """``pruef-auswertung`` verarbeitet ``fahrtenbuch.jsonl``-Zeilen der Deploy-Schlange korrekt."""
+    from to_spawn.pruef import protokoll
+
+    fb = tmp_path / "fahrtenbuch.jsonl"
+    zeilen = [
+        {
+            "zeit": "2026-11-28T08:00:10+00:00",
+            "push_zeit": "2026-11-28T08:00:00+00:00",
+            "ergebnis": "ticket-vorpruefung-rot",
+            "gate_art": "VORPRUEFUNG",
+            "weg": "staging",
+            "warte_s": 0.0,
+        },
+        {
+            "zeit": "2026-11-28T09:00:40+00:00",
+            "push_zeit": "2026-11-28T09:00:00+00:00",
+            "ergebnis": "ticket-gruen",
+            "gate_art": "VORPRUEFUNG",
+            "weg": "staging",
+            "warte_s": 4.5,
+        },
+        {
+            "zeit": "2026-11-29T10:01:00+00:00",
+            "push_zeit": "2026-11-29T10:00:00+00:00",
+            "ergebnis": "ticket-rot",
+            "gate_art": "VORPRUEFUNG",
+            "weg": "staging",
+            "warte_s": 2.0,
+        },
+        {
+            "zeit": "2026-11-29T11:01:30+00:00",
+            "push_zeit": "2026-11-29T11:00:00+00:00",
+            "ergebnis": "staging",
+            "warte_s": 12.0,
+        },
+    ]
+    fb.write_text("\n".join(json.dumps(z, ensure_ascii=False) for z in zeilen) + "\n", encoding="utf-8")
+
+    bericht = protokoll.auswerten_m9_m13(fb, weg="staging")
+    assert bericht.laeufe_gesamt == 4
+    assert bericht.staging_laeufe == 4
+    assert bericht.vorpruefungen_gesamt == 3
+    assert bericht.vorpruefung_abgewiesen == 2
+    assert bericht.vorpruefung_gruen == 1
+    assert bericht.mit_push_zeit == 4
+    assert bericht.zeitraum_tage == 2
+    assert bericht.max_warte_s == pytest.approx(12.0)
+    assert bericht.schwellen["m9_ok"] is True
+    assert bericht.schwellen["m13_warte_ok"] is True
+    assert bericht.schwellen["m13_ok"] is True
+    assert bericht.tage_detail[0].vorpruefungen == 2
+    assert bericht.tage_detail[0].vorpruefung_abgewiesen == 1
+    assert bericht.tage_detail[1].vorpruefungen == 1
+    assert bericht.tage_detail[1].vorpruefung_abgewiesen == 1
+
+    erg = subprocess.run(
+        [sys.executable, str(CLI), "pruef-auswertung", "--protokoll", str(fb), "--weg", "staging", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert erg.returncode == 0, erg.stderr
+    daten = json.loads(erg.stdout)
+    assert daten["laeufe_gesamt"] == 4
+    assert daten["staging_laeufe"] == 4
+    assert daten["vorpruefungen_gesamt"] == 3
+    assert daten["vorpruefung_abgewiesen"] == 2
+    assert daten["vorpruefung_gruen"] == 1
+    assert daten["schwellen"]["m13_ok"] is True
