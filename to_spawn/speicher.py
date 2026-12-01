@@ -62,6 +62,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Collection
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -1196,6 +1197,8 @@ def _platte_sperrt() -> bool:
 
 
 AUFRAEUM_ABSTAND_S = 600  # #617: so lange gilt „dieser Start hat schon geräumt“
+#: Optionale Konfig aus :func:`cli` für :func:`_platte_je_start` (hält dessen 1-Argument-Signatur stabil, #1003).
+_START_KONFIG: ContextVar[dict[str, Any] | None] = ContextVar("speicher_start_konfig", default=None)
 
 
 def _stempel(sitzung: str) -> Path:
@@ -1226,8 +1229,9 @@ def _platte_je_start(sitzung: str | None, konfig: dict[str, Any] | None = None) 
     from to_spawn import hausmeister  # spät: hausmeister → aufpasser → speicher
 
     if sys.platform == "win32" or hausmeister._ist_windows():
-        win_tickets, _ = _windows_spec_kontext(konfig, sitzung)
-        win_repo = _windows_eigenes_repo(konfig)
+        effektiv_konfig = konfig if konfig is not None else _START_KONFIG.get()
+        win_tickets, _ = _windows_spec_kontext(effektiv_konfig, sitzung)
+        win_repo = _windows_eigenes_repo(effektiv_konfig)
         ergebnis = _platte_pruefen(
             zeitlimit_s=hausmeister.START_ZEITLIMIT_S,
             nur_tickets=win_tickets,
@@ -1318,7 +1322,14 @@ def cli(
     if nur_staffel:
         print(staffel_s(konfig))
         return 0
-    platte_ok, platte_grund = _platte_pruefen(loeschen=False) if trocken else _platte_je_start(sitzung, konfig=konfig)
+    if trocken:
+        platte_ok, platte_grund = _platte_pruefen(loeschen=False)
+    else:
+        konfig_token = _START_KONFIG.set(konfig)
+        try:
+            platte_ok, platte_grund = _platte_je_start(sitzung)
+        finally:
+            _START_KONFIG.reset(konfig_token)
     if not platte_ok:
         print(platte_grund)
         return EXIT_PLATTE
