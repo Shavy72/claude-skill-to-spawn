@@ -20,6 +20,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -144,20 +145,30 @@ _PROZESSE_CACHE: ContextVar[dict[str, list[tuple[int | None, str | None, str | N
     "hausmeister_windows_prozesse_cache",
     default=None,
 )
+#: Optionale monotone Frist (``time.monotonic()``-Zielzeit) für :func:`_prozesse` (#1003).
+_PROZESSE_FRIST: ContextVar[float | None] = ContextVar(
+    "hausmeister_windows_prozesse_frist",
+    default=None,
+)
 
 
 @contextmanager
-def prozess_lauf_cache(*, aktiv: bool = True) -> Iterator[None]:
+def prozess_lauf_cache(*, aktiv: bool = True, frist: float | None = None) -> Iterator[None]:
     """Aktiviert (``aktiv=True``) oder pausiert (``aktiv=False``, z. B. für Gegenproben vor dem
     Löschen) den Lauf-Zwischenspeicher für :func:`_prozesse` (#781).
 
     Die CIM-Prozessliste wird beim ersten Aufruf im Lauf einmal ermittelt und für weitere
-    Zielordner desselben Laufs wiederverwendet. Gilt nur innerhalb des Blocks.
+    Zielordner desselben Laufs wiederverwendet. Gilt nur innerhalb des Blocks. Mit ``frist``
+    (``time.monotonic()``-Zielzeit, #1003) wird das PowerShell-Zeitlimit zusätzlich auf die
+    verbleibende Restzeit begrenzt.
     """
     token = _PROZESSE_CACHE.set({} if aktiv else None)
+    frist_token = _PROZESSE_FRIST.set(frist) if frist is not None else None
     try:
         yield
     finally:
+        if frist_token is not None:
+            _PROZESSE_FRIST.reset(frist_token)
         _PROZESSE_CACHE.reset(token)
 
 
@@ -228,6 +239,13 @@ def _kein_arbeitsordner_drin(ordner: Path) -> None:
 def _prozesse() -> list[tuple[int | None, str | None, str | None]]:
     """``(ProcessId, CommandLine, ExecutablePath)`` aller Prozesse; :class:`Bleibt` mit
     Fehler, wenn PowerShell fehlt, hängt oder Unlesbares liefert."""
+    zeitlimit: float = float(PS_ZEITLIMIT_S)
+    frist = _PROZESSE_FRIST.get()
+    if frist is not None:
+        rest = frist - time.monotonic()
+        if rest <= 0:
+            raise Bleibt("Prozessliste abgebrochen (Zeitgrenze überschritten)", fehler=True)
+        zeitlimit = min(zeitlimit, rest)
     # Ausgabe fest auf UTF-8 (#1496): Windows PowerShell 5.1 schreibt sonst in der
     # Konsolen-Codepage und macht aus „…“ in einer CommandLine nacktes " — kaputtes JSON.
     befehl = (
@@ -242,7 +260,7 @@ def _prozesse() -> list[tuple[int | None, str | None, str | None]]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=PS_ZEITLIMIT_S,
+            timeout=zeitlimit,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as fehler:
