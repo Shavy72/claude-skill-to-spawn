@@ -724,8 +724,8 @@ def main() -> int:
         auf_speicher_warten(konfig, wer=f"Aufseher #{a.spec}")
         # Wartende Fenster (#560): sobald wieder Platz ist, in Sekunden statt erst beim Aufpasser-Takt.
         _nachstarter_starten(a.spec, REPO_ORDNER)
-        # Vertrauens-Dialog für die Repo-Wurzel vorab bestätigen (#257) — Fehler nur Warnung.
-        vertrauen.still_sicherstellen(REPO_ORDNER)
+        # Vertrauens-Dialog für Repo-Wurzel und Start-Ordner vorab bestätigen (#257, #1002) — Fehler nur Warnung.
+        vertrauen.still_sicherstellen(REPO_ORDNER, ordner)
         # Aus einer Claude-Session gestartet erben Kind-Sessions die Markierung
         # CLAUDE_CODE_CHILD_SESSION und speichern kein Transkript (kein Resume nach
         # Absturz, Beleg 17.09.2026). Persistenz deshalb ausdrücklich erzwingen.
