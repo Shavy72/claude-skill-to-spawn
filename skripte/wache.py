@@ -37,17 +37,18 @@ from pathlib import Path
 _SKILL = str(Path(__file__).resolve().parent.parent)
 if _SKILL not in sys.path:
     sys.path.insert(0, _SKILL)
-from to_spawn import (  # noqa: E402
+from to_spawn import (
     anleitung,
     aufseher_stand,
     befugnis,
+    briefkasten_wecker,
     config,
     context_mode,
-    briefkasten_wecker,
     handoff_blick,
     konsole,
     manifest,
     nest,
+    prozessbaum,
     respawn_aufseher,
     sitzung_env,
     sitzung_filter,
@@ -63,7 +64,6 @@ from to_spawn import (  # noqa: E402
     vertrauen,
     waechter_lauf,
 )
-from to_spawn import prozessbaum  # noqa: E402
 
 log = logging.getLogger("wache")
 
@@ -755,12 +755,19 @@ def main() -> int:
             session_id = a.resume
             start_prompt = prompt
             terminal_log_abschalten()  # #541: ab hier gehört das Terminal Claude, Fäden loggen nur in die Datei
+            weck_signal = briefkasten_wecker.WeckSignal()
             # Handoff-Blick (#542): eigener Faden prüft alle ≤ 2,5 min fällige Handoffs und
             # startet die Leiter — nicht erst beim nächsten Aufseher-Tick (bis 30 min).
-            # Briefkasten-Wecker (#414): neue Frage weckt diese Session, Antwort die Bau-Session (≤ 1 min).
+            # Briefkasten-Wecker (#414, #998): neue Frage/Kommentar/Ticket-Ende weckt diese Session
+            # (Linux/tmux ins Pane, Windows-PC ohne tmux über WeckSignal + --resume).
             with (
                 handoff_blick.laeuft(a.spec, handoff_blick.EchteNaht(REPO_ORDNER, ordner, REPO)),
-                briefkasten_wecker.laeuft(a.spec, REPO_ORDNER, gh_repo=REPO),
+                briefkasten_wecker.laeuft(
+                    a.spec,
+                    REPO_ORDNER,
+                    gh_repo=REPO,
+                    aufseher_wecken=weck_signal.wecken,
+                ),
             ):
                 for runde in range(1, MAX_ABLOESUNGEN + 2):
                     # Aufsicht (#213): Limit im Transkript → Ausweich-Modell; Umzug-/Ablöse-Datei → Ende.
@@ -779,6 +786,7 @@ def main() -> int:
                         hoechstens=waechter_lauf.zahl_aus_umgebung("TO_SPAWN_RESET_MAX_S", waechter_lauf.MAX_WARTE_S)
                         or waechter_lauf.MAX_WARTE_S,
                         abbruch=lambda: umzug_datei.exists() or abloese_datei.exists(),
+                        weck_signal=weck_signal,
                         session_id=session_id,
                         effort=effort,
                         settings_pfad=settings_path,

@@ -47,9 +47,9 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import (
@@ -234,7 +234,7 @@ def _aus_quota(eintrag: dict[str, Any]) -> datetime | None:
     if isinstance(wert, bool) or not isinstance(wert, (int, float)):
         return None
     try:
-        return datetime.fromtimestamp(float(wert), tz=timezone.utc).astimezone()
+        return datetime.fromtimestamp(float(wert), tz=UTC).astimezone()
     except (OSError, OverflowError, ValueError) as fehler:
         log.debug("resetsAt %r unbrauchbar (%s) — Text lesen.", wert, fehler)
         return None
@@ -972,6 +972,13 @@ def _rueckkehr_ab(eintrag: dict[str, Any] | None, puffer: float) -> float:
     return time.time() + (RUECKKEHR_VORGABE_S if sekunden is None else sekunden)
 
 
+class _WeckSignal(Protocol):
+    """Schmale Naht für den PC-Wecker (#998): meldet ausstehende Aufseher-Weckrufe."""
+
+    def ausstehend(self) -> bool: ...
+    def abholen(self) -> str | None: ...
+
+
 def fahre(
     *,
     claude: str,
@@ -984,6 +991,7 @@ def fahre(
     cwd: Path,
     takt: float = TAKT_S,
     abbruch: Callable[[], bool] | None = None,
+    weck_signal: _WeckSignal | None = None,
     session_id: str | None = None,
     puffer: float = RESET_PUFFER_S,
     hoechstens: float = MAX_WARTE_S,
@@ -1112,6 +1120,7 @@ def fahre(
             aufsicht.bei_limit = bei_limit
             aufsicht.start()
             zurueck = False
+            geweckt: str | None = None
             while True:
                 try:
                     rc = proc.wait(timeout=takt)
@@ -1138,6 +1147,24 @@ def fahre(
                         _beende(proc)
                         rc = 0
                         break
+                    if (
+                        weck_signal is not None
+                        and weck_signal.ausstehend()
+                        and datei.is_file()
+                        and session_ruhig(datei, takt)
+                    ):
+                        weck_text = weck_signal.abholen()
+                        if weck_text:
+                            log.info(
+                                "Aufseher #%s: PC-Weckruf — Session ruhig, fahre per --resume fort (%s).",
+                                spec,
+                                weck_text[:80],
+                            )
+                            geweckt = weck_text
+                            aufsicht.halt.set()
+                            _beende(proc)
+                            rc = 0
+                            break
             aufsicht.halt.set()
             aufsicht_warte = max(takt + 1, AUFSICHT_JOIN_MIN_S)
             aufsicht.join(timeout=aufsicht_warte)
@@ -1162,6 +1189,21 @@ def fahre(
             )
             modell = haupt
             rueckkehr_ab = None
+            continue
+        if geweckt is not None:
+            cmd = resume_befehl(
+                claude,
+                sid,
+                modell,
+                effort,
+                remote_control,
+                spec,
+                f"{geweckt} Hinweis (PC-Wecker): Nach dieser Reaktion deinen normalen "
+                f"ScheduleWakeup-Takt wieder setzen ({capo_aufruf(spec)}).",
+                settings_pfad=settings_pfad,
+                mcp_pfad=mcp_pfad,
+                chrome=chrome,
+            )
             continue
         if not limit.is_set() or (auf_ausweich and not pause):
             return rc

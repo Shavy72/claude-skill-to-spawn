@@ -27,9 +27,13 @@ dieser erste Blick, steht das im Log, und der nächste Durchgang weckt mit allen
 Grenzen (bewusst): Für Briefkasten und Abnahme-Kommentare liegt das Gedächtnis „schon geweckt“
 nur im Speicher; nach einem Neustart des Aufsehers können diese Weckrufe verloren gehen — Netz
 ist der feste Takt. Die GitHub-Ereignisse (#554) merkt :func:`gedaechtnis_datei` über Neustarts.
-Ohne ``TMUX_PANE`` (PC, kein tmux) läuft kein Faden, und der Cron-Modus (``waechter_takt``) hat
-keinen Wecker; dort gilt allein der Takt. Der Weckruf ist nur ein Anstoß: was gilt, steht im
-Briefkasten.
+Ohne ``TMUX_PANE`` auf Linux läuft kein Faden, und der Cron-Modus (``waechter_takt``) hat
+keinen Wecker; dort gilt allein der Takt. Am Windows-PC ohne tmux (#998,
+:func:`to_spawn.pc_fenster.am_pc`) übernimmt derselbe Faden im PC-Modus (ohne tmux-Aufrufe):
+neue Briefkasten-Fragen, Nutzer-Antworten, Mensch-Kommentare am Abnahme-Issue (z. B. „passt“)
+sowie geschlossene Tickets/Live-Merker lösen über :class:`WeckSignal` einen sofortigen
+Aufseher-Weckruf (``--resume`` in :func:`to_spawn.waechter_lauf.fahre`) aus. Der Weckruf ist
+nur ein Anstoß: was gilt, steht im Briefkasten bzw. im Ticket.
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -53,6 +57,7 @@ from to_spawn import (
     config,
     gh,
     manifest,
+    pc_fenster,
     respawn,
     warten,
 )
@@ -62,6 +67,8 @@ log = logging.getLogger(__name__)
 
 #: Abstand zweier Durchgänge (s): Frage bzw. Antwort weckt spätestens nach ~1 min.
 TAKT_S = 60.0
+#: Abstand zweier Durchgänge am Windows-PC ohne tmux (s): Reaktion deutlich unter 2 min (#998).
+PC_TAKT_S = 30.0
 #: So lange muss ein Fenster ohne Aktivität sein, bevor getippt wird (s).
 RUHE_S = 60.0
 #: So lange wartet :func:`laeuft` beim Verlassen auf das Ende des Fadens (s).
@@ -71,6 +78,10 @@ AUFSEHER_TEXT = (
     "Nutzer weitergeben (Befugnis-Abschnitt). Deinen Takt (ScheduleWakeup) nicht ändern."
 )
 BAU_TEXT = "Briefkasten: Antwort auf Frage {id} liegt — jetzt `{befehl}` nachsehen und weiterbauen."
+NUTZER_ANTWORT_TEXT = (
+    "Briefkasten: Antwort des Nutzers auf #{ticket} Frage {id} liegt — jetzt Stand prüfen und "
+    "den nächsten Schritt anstoßen."
+)
 
 KOMMENTAR_TEXT = (
     "Abnahme-Issue #{ticket}: neuer Kommentar des Menschen (Kritik oder „passt“) — jetzt "
@@ -162,6 +173,47 @@ def gedaechtnis_datei(repo: Path, spec: int) -> Path:
     return repo / ".to-spawn" / f"wecker-{spec}.json"
 
 
+class WeckSignal:
+    """Thread-sicherer Weck-Speicher für den PC-Wecker ohne tmux (#998).
+
+    Der Hintergrund-Faden (:func:`laeuft`) legt erkannte Aufseher-Weckrufe über :meth:`wecken`
+    ab (doppelte Texte zusammengefasst); die Aufsicht (:func:`to_spawn.waechter_lauf.fahre`)
+    prüft :meth:`ausstehend` und holt sie über :meth:`abholen`, sobald die Aufseher-Session
+    ruhig ist, um sie per ``--resume`` sofort fortzusetzen.
+    """
+
+    def __init__(self) -> None:
+        self._sperre = threading.Lock()
+        self._texte: list[str] = []
+        self._event = threading.Event()
+
+    def wecken(self, text: str) -> bool:
+        """Weck-Text vormerken; ``True`` = angenommen."""
+        sauber = text.strip()
+        if not sauber:
+            return False
+        with self._sperre:
+            if sauber not in self._texte:
+                self._texte.append(sauber)
+            self._event.set()
+        return True
+
+    def ausstehend(self) -> bool:
+        """Liegt mindestens ein noch nicht abgeholter Weckruf vor?"""
+        return self._event.is_set()
+
+    def abholen(self) -> str | None:
+        """Alle ausstehenden Weck-Texte gesammelt abholen und leeren; ``None``, wenn leer."""
+        with self._sperre:
+            if not self._texte:
+                self._event.clear()
+                return None
+            text = "\n".join(self._texte)
+            self._texte.clear()
+            self._event.clear()
+            return text
+
+
 class Wecker:
     """Ein Durchgang je :meth:`einmal`; der Konstruktor legt nur den Ausgangsstand fest.
 
@@ -175,8 +227,12 @@ class Wecker:
         pane: str,
         werkzeug: respawn.TmuxWerkzeug | None = None,
         gh_repo: str = "",
+        *,
+        aufseher_wecken: Callable[[str], bool] | None = None,
     ) -> None:
         self.spec, self.repo, self.pane, self.gh_repo = spec, repo, pane, gh_repo
+        self._hat_tmux = bool(pane.strip())
+        self._aufseher_wecken = aufseher_wecken
         # Abnahme-Issues (#528): Ticket → bekannte Mensch-Kommentar-ids; fehlt das Ticket, steht der Ausgangsstand aus.
         self._checkpoints: set[str] | None = None
         self._kommentare: dict[str, set[int]] = {}
@@ -204,16 +260,18 @@ class Wecker:
                 fehler,
             )
         self._fuer_bau = set(self._bekannt)
-        try:
-            self._warten_stand = {
-                pfad: (status, gestartet) for pfad, (_t, status, gestartet, _stand) in self._warten_staende().items()
-            }
-        except Exception as fehler:  # noqa: BLE001 — ohne Ausgangsstand merkt der nächste Durchgang den Bestand
-            log.warning(
-                "Briefkasten-Wecker Spec #%s: erster Warte-Blick gescheitert (%r) — nächster Durchgang setzt Ausgangsstand",
-                spec,
-                fehler,
-            )
+        if self._hat_tmux:
+            try:
+                self._warten_stand = {
+                    pfad: (status, gestartet)
+                    for pfad, (_t, status, gestartet, _stand) in self._warten_staende().items()
+                }
+            except Exception as fehler:  # noqa: BLE001 — ohne Ausgangsstand merkt der nächste Durchgang den Bestand
+                log.warning(
+                    "Briefkasten-Wecker Spec #%s: erster Warte-Blick gescheitert (%r) — nächster Durchgang setzt Ausgangsstand",
+                    spec,
+                    fehler,
+                )
 
     def einmal(self) -> None:
         """Ein Durchgang; wirft nie (gleicher Fehler-Text nur einmal laut)."""
@@ -232,10 +290,11 @@ class Wecker:
             self._briefkasten_blick()
         except Exception as fehler:  # noqa: BLE001 — Briefkasten-Fehler darf die übrigen Blicke nicht aufhalten
             self._melde(f"Briefkasten-Wecker Spec #{self.spec}: {fehler!r}")
-        try:
-            self._warten_blick()
-        except Exception as fehler:  # noqa: BLE001 — Warte-Blick-Fehler darf die übrigen Blicke nicht aufhalten
-            self._melde(f"Briefkasten-Wecker Spec #{self.spec}: Warten: {fehler!r}")
+        if self._hat_tmux:
+            try:
+                self._warten_blick()
+            except Exception as fehler:  # noqa: BLE001 — Warte-Blick-Fehler darf die übrigen Blicke nicht aufhalten
+                self._melde(f"Briefkasten-Wecker Spec #{self.spec}: Warten: {fehler!r}")
         try:
             self._kommentare_blick()
         except Exception as fehler:  # noqa: BLE001 — GitHub-Ausfall darf den Briefkasten nicht aufhalten
@@ -244,17 +303,18 @@ class Wecker:
             self._tickets_blick()
         except Exception as fehler:  # noqa: BLE001 — GitHub-Ausfall darf den Briefkasten nicht aufhalten
             self._melde(f"Briefkasten-Wecker Spec #{self.spec}: Tickets: {fehler!r}")
-        try:
-            self._blocker_blick()
-        except Exception as fehler:  # noqa: BLE001 — GitHub-/tmux-Ausfall darf den Briefkasten nicht aufhalten
-            self._melde(f"Briefkasten-Wecker Spec #{self.spec}: Blocker: {fehler!r}")
-        try:
-            self._prompt_blick()
-        except Exception as fehler:  # noqa: BLE001 — tmux-/git-Ausfall darf den Briefkasten nicht aufhalten
-            self._melde(f"Briefkasten-Wecker Spec #{self.spec}: Prompt: {fehler!r}")
+        if self._hat_tmux:
+            try:
+                self._blocker_blick()
+            except Exception as fehler:  # noqa: BLE001 — GitHub-/tmux-Ausfall darf den Briefkasten nicht aufhalten
+                self._melde(f"Briefkasten-Wecker Spec #{self.spec}: Blocker: {fehler!r}")
+            try:
+                self._prompt_blick()
+            except Exception as fehler:  # noqa: BLE001 — tmux-/git-Ausfall darf den Briefkasten nicht aufhalten
+                self._melde(f"Briefkasten-Wecker Spec #{self.spec}: Prompt: {fehler!r}")
 
     def _briefkasten_blick(self) -> None:
-        """Neue offene Fragen → Aufseher-Pane; eingegangene Antworten → Bau-Fenster (nur lokale Dateien)."""
+        """Neue offene Fragen → Aufseher; eingegangene Antworten → Bau-Fenster bzw. PC-Aufseher bei Nutzer-Antwort."""
         offen = self._offen()
         neu = offen - self._bekannt
         self._bekannt |= neu
@@ -262,14 +322,22 @@ class Wecker:
         self._fuer_aufseher = (self._fuer_aufseher | neu) & offen  # schon Beantwortetes weckt nicht mehr
         if self._fuer_aufseher:
             fragen = ", ".join(f"#{t} id {fid}" for t, fid in sorted(self._fuer_aufseher))
-            if self._tippe(self.pane, AUFSEHER_TEXT.format(fragen=fragen)):
+            if self._wecke_aufseher(AUFSEHER_TEXT.format(fragen=fragen)):
                 self._fuer_aufseher.clear()
         for t, fid in sorted(self._fuer_bau - offen):
             try:
                 stand = briefkasten.lesen(t, fid, hauptbaum=self.repo)
-                erledigt = stand == briefkasten.UNBEKANNT or (
-                    isinstance(stand, briefkasten.Antwort) and self._wecke_bau(t, fid)
-                )
+                if stand == briefkasten.UNBEKANNT:
+                    erledigt = True
+                elif isinstance(stand, briefkasten.Antwort):
+                    if self._hat_tmux:
+                        erledigt = self._wecke_bau(t, fid)
+                    elif stand.von == briefkasten.NUTZER_VON:
+                        erledigt = self._wecke_aufseher(NUTZER_ANTWORT_TEXT.format(ticket=t, id=fid))
+                    else:
+                        erledigt = True  # eigene Aufseher-Antwort am PC: kein tmux für bau <N>
+                else:
+                    erledigt = False
             except Exception as fehler:  # noqa: BLE001 — ein kaputtes Ticket hält die anderen nicht auf
                 self._melde(f"Briefkasten-Wecker #{t} Frage {fid}: {fehler!r}")
                 continue
@@ -395,6 +463,8 @@ class Wecker:
             return
         lage[LIVE] = self.spec if capo.live_gelaufen(self.repo, self.spec, self.gh_repo) else None
         jetzt = ereignisse(lage)
+        if not self._hat_tmux:
+            jetzt = [e for e in jetzt if e.bau is None]
         if self._geweckt is None:
             self._geweckt = self._lies_gedaechtnis()
         if self._geweckt is None:
@@ -403,7 +473,7 @@ class Wecker:
         for wen in dict.fromkeys(e.bau for e in offen):
             gruppe = [e for e in offen if e.bau == wen]
             text = " ".join(dict.fromkeys(e.text for e in gruppe))
-            if self._tippe(self.pane, text) if wen is None else self._wecke_bau_text(wen, text):
+            if self._wecke_aufseher(text) if wen is None else self._wecke_bau_text(wen, text):
                 self._geweckt |= {e.schluessel for e in gruppe}
         self._geweckt &= {e.schluessel for e in jetzt}
         if self._geweckt != self._geschrieben:
@@ -517,13 +587,30 @@ class Wecker:
             self._kommentare[t] = bekannt | ids
             if ids - bekannt:
                 self._kommentar_aufseher.add(t)
-                self._kommentar_bau.add(t)
+                if self._hat_tmux:
+                    self._kommentar_bau.add(t)
         for t in sorted(self._kommentar_aufseher):
-            if self._tippe(self.pane, KOMMENTAR_TEXT.format(ticket=t)):
+            if self._wecke_aufseher(KOMMENTAR_TEXT.format(ticket=t)):
                 self._kommentar_aufseher.discard(t)
-        for t in sorted(self._kommentar_bau):
-            if self._wecke_bau_text(t, KOMMENTAR_TEXT.format(ticket=t)):
-                self._kommentar_bau.discard(t)
+        if self._hat_tmux:
+            for t in sorted(self._kommentar_bau):
+                if self._wecke_bau_text(t, KOMMENTAR_TEXT.format(ticket=t)):
+                    self._kommentar_bau.discard(t)
+
+    def _wecke_aufseher(self, text: str) -> bool:
+        """Aufseher wecken: per tmux-Pane auf Linux/tmux, per Rückruf am PC ohne tmux (#998)."""
+        if self._hat_tmux:
+            return self._tippe(self.pane, text)
+        if self._aufseher_wecken is None:
+            return False
+        try:
+            geweckt = bool(self._aufseher_wecken(text))
+        except Exception as fehler:  # noqa: BLE001 — ein kaputter Rückruf darf den Faden nicht stoppen
+            self._melde(f"Briefkasten-Wecker Spec #{self.spec}: PC-Weckruf gescheitert: {fehler!r}")
+            return False
+        if geweckt:
+            log.info("Briefkasten-Wecker (PC): Aufseher #%s geweckt — %s", self.spec, text[:80])
+        return geweckt
 
     def _wecke_bau(self, t: str, fid: str) -> bool:
         """``True`` = erledigt (geweckt oder kein Fenster mehr), ``False`` = nächster Durchgang."""
@@ -592,18 +679,34 @@ class Wecker:
 
 
 @contextmanager
-def laeuft(spec: int, repo: Path, *, takt_s: float | None = None, gh_repo: str = "") -> Iterator[Wecker | None]:
+def laeuft(
+    spec: int,
+    repo: Path,
+    *,
+    takt_s: float | None = None,
+    gh_repo: str = "",
+    aufseher_wecken: Callable[[str], bool] | None = None,
+) -> Iterator[Wecker | None]:
     """Wecker als Daemon-Faden ``briefkasten-wecker-<S>``, solange der ``with``-Block läuft.
 
-    Ohne ``TMUX_PANE`` (kein tmux) ``None`` und kein Faden: Fragen und Antworten nur im Takt.
+    Mit ``TMUX_PANE`` läuft der tmux-Wecker (#414, #554) unverändert. Ohne ``TMUX_PANE`` läuft
+    am Windows-PC (:func:`to_spawn.pc_fenster.am_pc`) mit übergebenem ``aufseher_wecken``-Rückruf
+    der PC-Wecker ohne tmux (#998). Ohne ``TMUX_PANE`` und ohne PC-Weckruf (oder auf Linux ohne
+    tmux) liefert der Kontext ``None`` und startet keinen Faden.
     """
     pane = (os.environ.get("TMUX_PANE") or "").strip()
-    if not pane:
+    if pane:
+        abstand = TAKT_S if takt_s is None else takt_s
+        wecker = Wecker(spec, repo, pane, gh_repo=gh_repo)
+        modus = f"Pane {pane}"
+    elif pc_fenster.am_pc() and aufseher_wecken is not None:
+        abstand = min(TAKT_S, PC_TAKT_S) if takt_s is None else takt_s
+        wecker = Wecker(spec, repo, "", gh_repo=gh_repo, aufseher_wecken=aufseher_wecken)
+        modus = "PC ohne tmux"
+    else:
         log.info("Briefkasten-Wecker Spec #%s aus: kein tmux-Pane — Fragen und Antworten nur im Takt", spec)
         yield None
         return
-    abstand = TAKT_S if takt_s is None else takt_s
-    wecker = Wecker(spec, repo, pane, gh_repo=gh_repo)
     stopp = threading.Event()
 
     def schleife() -> None:
@@ -612,7 +715,7 @@ def laeuft(spec: int, repo: Path, *, takt_s: float | None = None, gh_repo: str =
 
     faden = threading.Thread(target=schleife, name=f"briefkasten-wecker-{spec}", daemon=True)
     faden.start()
-    log.info("Briefkasten-Wecker Spec #%s läuft (Takt %.0f s, Pane %s)", spec, abstand, pane)
+    log.info("Briefkasten-Wecker Spec #%s läuft (Takt %.0f s, %s)", spec, abstand, modus)
     try:
         yield wecker
     finally:
