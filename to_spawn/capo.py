@@ -3063,7 +3063,7 @@ def _darf_spec_schliessen(repo: Path, spec: int, gh_repo: str, konfig: dict[str,
 
 
 def _spec_ende_aufraeumen(repo: Path, spec: int) -> list[str]:
-    """Spec-Ende-Aufräumen nach dem Schließen der Spec (#951); Fehler nur loggen (Takt bleibt grün)."""
+    """Spec-Ende-Aufräumen nach dem Schließen der Spec (#951, #981); Fehler nur loggen (Takt bleibt grün)."""
     from to_spawn import hausmeister  # spät: hausmeister importiert aufpasser
 
     try:
@@ -3072,10 +3072,15 @@ def _spec_ende_aufraeumen(repo: Path, spec: int) -> list[str]:
         log.exception("Spec-Ende-Aufräumen Spec #%s gescheitert", spec)
         _werkzeug_fehler("capo.spec_aufraeumen", "Spec-Ende-Aufräumen: unerwarteter Fehler", fehler, spec=spec)
         return []
+    live_zusatz = ""
+    if erg.live_aufgeraeumt:
+        live_zusatz = ", Übungs-Live aufgeräumt"
+    elif erg.live_aufraeumen_befehl:
+        live_zusatz = ", Übungs-Live-Aufräumen fehlgeschlagen"
     zeile = (
         f"Spec-Aufräumen #{spec}: {len(erg.worktrees_entfernt)} Worktree(s), "
         f"{len(erg.lokale_zweige_geloescht)} lokale + {len(erg.remote_zweige_geloescht)} remote Zweige, "
-        f"{len(erg.locks_entfernt)} Lock(s) entfernt ({len(erg.worktrees_behalten)} behalten)."
+        f"{len(erg.locks_entfernt)} Lock(s) entfernt ({len(erg.worktrees_behalten)} behalten){live_zusatz}."
     )
     return [zeile]
 

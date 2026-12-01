@@ -377,3 +377,97 @@ def test_spec_aufraeumen_schuetzt_schmutzigen_worktree_und_ungemergten_zweig(wel
     remote = _git(repo, "ls-remote", "--heads", "origin", "refs/heads/ticket/*")
     assert "ticket/910-sauber" not in remote
     assert "ticket/912-ungemergt" in remote
+
+
+# --- 5. Übungs-Live-Prozesse über live.aufraeumen aufräumen (#981) --------------
+
+
+def _stop_skript_schreiben(pfad: Path, pid_datei: Path) -> None:
+    """Schreibt ein plattformneutrales Stop-Skript, das die PID aus ``pid_datei`` beendet."""
+    pfad.write_text(
+        "import os, signal, sys\n"
+        "from pathlib import Path\n"
+        f"pid_datei = Path({str(pid_datei)!r})\n"
+        "if pid_datei.is_file():\n"
+        "    pid = int(pid_datei.read_text(encoding='utf-8').strip())\n"
+        "    try:\n"
+        "        os.kill(pid, signal.SIGTERM)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    pid_datei.unlink(missing_ok=True)\n",
+        encoding="utf-8",
+    )
+
+
+def test_spec_aufraeumen_uebungs_live_trocken_und_echt(welt: dict[str, Path]) -> None:
+    """#981: Konfiguriertes live.aufraeumen wird im Trockenlauf nur vermerkt, im Echtlauf ausgeführt."""
+    repo = welt["repo"]
+    pid_datei = welt["tmp"] / "live.pid"
+    stop_skript = welt["tmp"] / "stop_live.py"
+    _stop_skript_schreiben(stop_skript, pid_datei)
+    befehl = f'"{Path(sys.executable).as_posix()}" "{stop_skript.as_posix()}"'
+    _konfig(welt, live={"befehl": "true", "url": "http://127.0.0.1:18603/", "aufraeumen": befehl})
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    pid_datei.write_text(str(proc.pid), encoding="utf-8")
+    try:
+        trocken = hausmeister.spec_aufraeumen(repo, int(SPEC), loeschen=False)
+        assert trocken.live_aufgeraeumt is False
+        assert trocken.live_aufraeumen_befehl == befehl
+        assert trocken.fehler == ()
+        assert proc.poll() is None, "Trockenlauf darf Übungs-Live-Prozess nicht beenden"
+
+        echt = hausmeister.spec_aufraeumen(repo, int(SPEC), loeschen=True)
+        assert echt.live_aufgeraeumt is True
+        assert echt.live_aufraeumen_befehl == befehl
+        assert echt.fehler == ()
+        proc.wait(timeout=5)
+        assert proc.poll() is not None, "Echtlauf muss Übungs-Live-Prozess über live.aufraeumen beenden"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_spec_aufraeumen_ohne_live_aufraeumen_tastet_prozess_nicht_an(welt: dict[str, Path]) -> None:
+    """Schutzregel #981: Ohne konfiguriertes live.aufraeumen bleiben Live-Prozesse unangetastet."""
+    repo = welt["repo"]
+    _konfig(welt, live={"befehl": "true", "url": "http://127.0.0.1:18603/", "aufraeumen": ""})
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        erg = hausmeister.spec_aufraeumen(repo, int(SPEC), loeschen=True)
+        assert erg.live_aufgeraeumt is False
+        assert erg.live_aufraeumen_befehl == ""
+        assert erg.fehler == ()
+        assert proc.poll() is None, "Ohne live.aufraeumen darf kein Prozess angefasst werden"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_spec_aufraeumen_live_aufraeumen_fehler_kein_absturz(welt: dict[str, Path]) -> None:
+    """#981: Scheitert live.aufraeumen (Exit != 0), wird der Fehler protokolliert und nicht geworfen."""
+    repo = welt["repo"]
+    befehl = f'"{Path(sys.executable).as_posix()}" -c "import sys; print(\'kaputt\'); sys.exit(1)"'
+    _konfig(welt, live={"befehl": "true", "url": "http://127.0.0.1:18603/", "aufraeumen": befehl})
+
+    erg = hausmeister.spec_aufraeumen(repo, int(SPEC), loeschen=True)
+    assert erg.live_aufgeraeumt is False
+    assert erg.live_aufraeumen_befehl == befehl
+    assert any("live.aufraeumen" in eintrag and "Exit 1" in eintrag for eintrag in erg.fehler), erg.fehler
+
+
+def test_capo_spec_ende_aufraeumen_meldet_live_status(welt: dict[str, Path]) -> None:
+    """#981: capo._spec_ende_aufraeumen zeigt den Übungs-Live-Aufräumstatus in der Meldungszeile."""
+    repo = welt["repo"]
+    ok_befehl = f'"{Path(sys.executable).as_posix()}" -c "pass"'
+    _konfig(welt, live={"befehl": "true", "url": "http://127.0.0.1:18603/", "aufraeumen": ok_befehl})
+    zeilen_ok = capo._spec_ende_aufraeumen(repo, int(SPEC))
+    assert zeilen_ok and "Übungs-Live aufgeräumt" in zeilen_ok[0], zeilen_ok
+
+    rot_befehl = f'"{Path(sys.executable).as_posix()}" -c "import sys; sys.exit(1)"'
+    _konfig(welt, live={"befehl": "true", "url": "http://127.0.0.1:18603/", "aufraeumen": rot_befehl})
+    zeilen_rot = capo._spec_ende_aufraeumen(repo, int(SPEC))
+    assert zeilen_rot and "Übungs-Live-Aufräumen fehlgeschlagen" in zeilen_rot[0], zeilen_rot
