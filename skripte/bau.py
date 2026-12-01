@@ -948,18 +948,21 @@ def umzug_anfragen_aufraeumen(ticket: str) -> Path:
 
 
 def starte_session(cmd: list[str], umzug_datei: Path) -> tuple[int, dict | None]:
-    """Interaktiv: stdin/stdout durchreichen, dabei auf Umzug- und Fertig-Datei achten (#212, #288).
+    """Interaktiv: stdin/stdout durchreichen, dabei auf Umzug- und Fertig-Datei achten (#212, #288, #997).
 
     Taucht ``umzug_datei`` auf, wird die Session beendet (terminate, nach 20 s kill).
-    Auf Linux achtet die Umzug-Wache zusätzlich auf ``BAU_FERTIG_DATEI`` (Stop-Hook meldet
-    geschlossenes/erledigtes Ticket → stille Session wird samt Kindern beendet); bei Werkzeugen
-    ohne Claude-Stop-Hook (z. B. ``agy``) prüft sie bei Stille regelmäßig über denselben Weg.
+    Auf Linux und Windows achtet die Umzug-Wache zusätzlich auf ``BAU_FERTIG_DATEI`` (Stop-Hook
+    meldet geschlossenes/erledigtes Ticket → stille Session wird samt Kind-Prozessbaum beendet);
+    bei Werkzeugen ohne Claude-Stop-Hook (z. B. ``agy``) sowie unter Windows ohne tmux prüft sie
+    bei Stille regelmäßig über denselben Weg.
     .cmd-Shim auf Windows: ``shell=True``-Notnagel steckt in ``umzug.starte_mit_umzug_wache``.
     """
-    fertig_roh = os.environ.get("BAU_FERTIG_DATEI", "").strip() if sys.platform != "win32" else ""
+    fertig_roh = os.environ.get("BAU_FERTIG_DATEI", "").strip()
     fertig_datei = Path(fertig_roh) if fertig_roh else None
     ist_claude = any(prozessbaum.programm_name(a) == "claude" for a in cmd[:2])
-    fertig_poll_s = umzug.FERTIG_POLL_S if (fertig_datei is not None and not ist_claude) else 0.0
+    fertig_poll_s = (
+        umzug.FERTIG_POLL_S if (fertig_datei is not None and (not ist_claude or sys.platform == "win32")) else 0.0
+    )
     return umzug.starte_mit_umzug_wache(cmd, umzug_datei, fertig_datei=fertig_datei, fertig_poll_s=fertig_poll_s)
 
 
@@ -1310,10 +1313,11 @@ def main() -> int:
     umzug_datei = out / "umzug.json"
     os.environ["BAU_UMZUG_DATEI"] = str(umzug_datei)
     os.environ["BAU_UMZUG_ANFRAGE"] = str(umzug_anfragen_aufraeumen(ticket))
-    # Fertig-Abschluss (nur Linux, #288): Stop-Hook meldet geschlossenes/erledigtes Ticket
-    # über ``fertig.json``; bau.py beendet die stille Session dann mit Exit 0 (Fenster schließt).
+    # Fertig-Abschluss (Linux + Windows, #288, #997): Stop-Hook oder Poller meldet
+    # geschlossenes/erledigtes Ticket über ``fertig.json``; bau.py beendet die stille
+    # Session samt Kind-Prozessbaum dann mit Exit 0 (Fenster/Tab schließt sich).
     fertig_datei: Path | None = None
-    if sys.platform != "win32" and not args.probesitz:
+    if not args.probesitz:
         fertig_datei = out / "fertig.json"
         os.environ["BAU_FERTIG_DATEI"] = str(fertig_datei)
     else:

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
 
 from to_spawn import config, konsole, prozessbaum, sessions_datei, starter
+from to_spawn import werkzeug as _werkzeug
 
 if TYPE_CHECKING:
     from to_spawn.respawn import Auftrag, Ergebnis
@@ -253,7 +254,7 @@ def lauf_aus(prozesse: dict[int, tuple[int, str, int]], ticket: int) -> Lauf:
     for bau in (p for p in treffer if not treffer.intersection(kinder.get(p, []))):
         for pid in nachkommen(bau):
             # Die Liste hat immer Windows-Form (``prozesse()`` unter Windows), egal wo die Logik läuft.
-            if not prozessbaum.ist_session_zeile(prozesse[pid][1], windows=True):
+            if not _werkzeug.ist_session_zeile(prozesse[pid][1], windows=True):
                 continue
             start = _unix(prozesse[pid][2])
             arbeitet = start is not None and any(

@@ -25,9 +25,10 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, NamedTuple
 
@@ -171,7 +172,12 @@ def _stat_linux(pid: int) -> tuple[str, int] | None:
 
 
 def startzeit(pid: int) -> int | None:
-    """Startzeit von ``pid`` (Linux: Ticks seit Boot aus ``/proc/<pid>/stat``); sonst ``None``."""
+    """Startzeit von ``pid`` (Linux: Ticks seit Boot, Windows: FILETIME); sonst ``None``."""
+    if _WINDOWS:
+        try:
+            return _startzeit_windows(pid)
+        except OSError:
+            return None
     info = _stat_linux(pid)
     return info[1] if info is not None else None
 
@@ -179,11 +185,17 @@ def startzeit(pid: int) -> int | None:
 def aktiv(pid: int, *, erwartet_start: int | None = None) -> bool:
     """Läuft ``pid`` noch aktiv — kein Zombie (``Z``/``X``) und keine recycelte PID?
 
-    Baut auf :func:`lebt` auf und prüft unter Linux zusätzlich Zustand und Startzeit aus
-    ``/proc/<pid>/stat`` (während :func:`lebt` Zombies bewusst als vorhanden zählt).
+    Baut auf :func:`lebt` auf und prüft zusätzlich Zustand (Linux: kein Zombie) und Startzeit
+    (Linux aus ``/proc/<pid>/stat``, Windows aus ``GetProcessTimes``).
     """
     if pid <= 0 or not lebt(pid):
         return False
+    if _WINDOWS:
+        if erwartet_start is not None:
+            aktuell_start = startzeit(pid)
+            if aktuell_start is not None and aktuell_start != erwartet_start:
+                return False
+        return True
     info = _stat_linux(pid)
     if info is not None:
         zustand, aktuell_start = info
@@ -416,6 +428,307 @@ def gruppe_beenden(
                 prozess.kill()
             except OSError:
                 pass
+
+
+def eigene_pids() -> set[int]:
+    """Eigene PID samt Vorfahren — damit Aufräumfunktionen nie sich selbst oder die Eltern-Shell treffen."""
+    if _WINDOWS:
+        try:
+            return _eigene_kette_windows(_momentaufnahme_windows())
+        except OSError:
+            return {os.getpid()}
+    return {os.getpid(), *(p for p, _ in _vorfahren_linux(os.getpid()) if p > 0)}
+
+
+def _warte_inaktiv(
+    pids: Sequence[int],
+    warte_s: float,
+    takt_s: float,
+    schlafen: Callable[[float], None],
+) -> bool:
+    """True, sobald keiner der ``pids`` mehr aktiv läuft (Zombies zählen als beendet)."""
+    schritte = max(1, round(warte_s / takt_s)) if warte_s > 0 else 1
+    for _ in range(schritte):
+        if not any(aktiv(pid) for pid in pids):
+            return True
+        if warte_s > 0:
+            schlafen(takt_s)
+    return not any(aktiv(pid) for pid in pids)
+
+
+def baum_beenden(
+    pid: int,
+    *,
+    frist_s: float = 5.0,
+    hart_s: float = 2.0,
+    takt_s: float = 0.1,
+    nur_kinder: bool = False,
+    bekannte_kinder: Sequence[int | tuple[int, int | None]] = (),
+    job: sitzungsjob.Job | None = None,
+    schlafen: Callable[[float], None] | None = None,
+) -> bool:
+    """Beendet ``pid`` samt vollständigem Kind-Prozessbaum (Linux + Windows, #997).
+
+    Einzige plattformübergreifende Stelle für sauberes Baum-Beenden:
+    - Eigene PID und Vorfahren (:func:`eigene_pids`) werden immer geschützt.
+    - ``bekannte_kinder`` nimmt vorab beobachtete Nachkommen (als ``pid`` oder ``(pid, startzeit)``)
+      mit, damit auch verwaiste Kinder (z. B. MCP-Server nach Selbstende) sicher abgeräumt werden.
+    - Windows: beendet zuerst einen gebundenen ``job``, führt für die Wurzel ``taskkill /T /F``
+      fensterlos (:func:`ohne_fenster`) aus und räumt überlebende Nachkommen über :func:`senden` ab.
+    - Linux/POSIX: beendet Blätter vor Eltern stufenweise (``SIGTERM`` → ``SIGKILL``) und zählt
+      Zombies über :func:`aktiv` sofort als beendet.
+    """
+    warte_fn = schlafen or time.sleep
+    geschuetzt = eigene_pids()
+    try:
+        teilbaum = baum(pid)
+    except OSError:
+        teilbaum = [pid] if aktiv(pid) else []
+
+    ziele: list[int] = []
+    gesehen: set[int] = set()
+    for p in teilbaum:
+        if p > 0 and p not in geschuetzt and p not in gesehen:
+            gesehen.add(p)
+            ziele.append(p)
+    for eintrag in bekannte_kinder:
+        if isinstance(eintrag, tuple):
+            k_pid, k_start = eintrag
+        else:
+            k_pid, k_start = eintrag, None
+        if k_pid <= 0 or k_pid in geschuetzt or k_pid in gesehen:
+            continue
+        if aktiv(k_pid, erwartet_start=k_start):
+            gesehen.add(k_pid)
+            ziele.append(k_pid)
+    if nur_kinder:
+        ziele = [p for p in ziele if p != pid]
+
+    if not ziele:
+        if job is not None:
+            job.beenden()
+        return True
+
+    if _WINDOWS:
+        if job is not None:
+            job.beenden()
+        if not nur_kinder and pid > 0 and pid not in geschuetzt and aktiv(pid):
+            erg = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                **ohne_fenster(),
+            )
+            log.info("taskkill /T /F %d → Exit %d %s", pid, erg.returncode, (erg.stderr or "").strip()[:160])
+        reste = [p for p in reversed(ziele) if aktiv(p)]
+        if reste:
+            senden(reste, signal.SIGTERM)
+            _warte_inaktiv(ziele, hart_s, takt_s, warte_fn)
+        return not any(aktiv(p) for p in ziele)
+
+    stufen: list[Stufe] = []
+    if frist_s > 0 and hasattr(signal, "SIGTERM"):
+        stufen.append((signal.SIGTERM, frist_s))
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    stufen.append((sigkill, hart_s))
+
+    reihenfolge = list(reversed(ziele))
+    for sig, warte_s in stufen:
+        lebende = [p for p in reihenfolge if aktiv(p)]
+        if not lebende:
+            return True
+        senden(lebende, sig)
+        if _warte_inaktiv(ziele, warte_s, takt_s, warte_fn):
+            return True
+    return not any(aktiv(p) for p in ziele)
+
+
+#: Shell-Programme, die lediglich ``bau.py`` bzw. einen Ticket-Tab umschließen.
+_SHELL_WRAPPER_NAMEN = frozenset({"pwsh", "powershell", "cmd", *("sh", "bash", "dash", "zsh", "env")})
+#: Tab-Shells unter Windows, die einen eigenen ``bau <N>``-Tab tragen können.
+_TAB_SHELL_NAMEN = frozenset({"pwsh", "powershell"})
+#: Prozesse, die ein Windows-Tab-``pwsh`` neben ``bau.py`` tragen darf (#782).
+_TAB_BEIWERK = ("conhost.exe", "openconsole.exe")
+_BAU_SKRIPT_TICKET_RE = re.compile(r"(?:^|[\s\"'/\\])bau\.py[\"']?\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
+_TICKET_TAB_RE = re.compile(r"(?:bau\.py[\"']?|(?:^|[\s\"'])bau)\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class TicketProzessGruppe:
+    """Laufender Prozessbaum einer ``bau.py``-/Tab-Session für genau ein Ticket (#997)."""
+
+    ticket: int
+    wurzeln: tuple[int, ...]
+    alle_pids: tuple[int, ...]
+    bau_pids: tuple[int, ...]
+    tab_pids: tuple[int, ...]
+
+
+def _erstes_befehlswort(zeile: str) -> str:
+    """Erstes Befehls-Token einer Kommandozeile (auch bei Anführungszeichen mit Leerzeichen)."""
+    sauber = zeile.lstrip()
+    if not sauber:
+        return ""
+    if sauber[0] in ('"', "'"):
+        ende = sauber.find(sauber[0], 1)
+        if ende > 0:
+            return sauber[1:ende]
+    return sauber.split(None, 1)[0]
+
+
+def bau_ticket_aus_zeile(zeile: str) -> int | None:
+    """Ticket-Nummer aus einer ``bau.py <N>``-Kommandozeile; ``None`` für Shells/Wrapper oder andere Skripte."""
+    if not zeile or not zeile.strip() or ist_wrapper_zeile(zeile):
+        return None
+    erstes = _erstes_befehlswort(zeile)
+    if programm_name(erstes, windows=True) in _SHELL_WRAPPER_NAMEN:
+        return None
+    treffer = _BAU_SKRIPT_TICKET_RE.search(zeile)
+    return int(treffer.group(1)) if treffer else None
+
+
+def ticket_tab_aus_zeile(zeile: str) -> int | None:
+    """Ticket-Nummer eines eigenen ``bau <N>``-Tab-``pwsh``/``powershell``; sonst ``None`` (#782, #997)."""
+    if not zeile or not zeile.strip():
+        return None
+    erstes = _erstes_befehlswort(zeile)
+    if programm_name(erstes, windows=True) not in _TAB_SHELL_NAMEN:
+        return None
+    treffer = _TICKET_TAB_RE.search(zeile)
+    return int(treffer.group(1)) if treffer else None
+
+
+def ticket_bau_prozesse(
+    prozesse_liste: Mapping[int, tuple[int, str, int]],
+    *,
+    tickets: Iterable[int] | None = None,
+    ausschliessen: Collection[int] = (),
+) -> dict[int, TicketProzessGruppe]:
+    """Ordnet laufende ``bau.py``-/``agy``-/``claude``-/Tab-Prozesse gezielt ihrem Ticket zu (#997).
+
+    Reine Logik über eine Prozessliste ``PID → (Eltern-PID, Kommandozeile, Startzeit)`` (Linux +
+    Windows gleich). Schützt geteilte Shells, fremde Tickets, Aufseher/Leitstand und ``ausschliessen``.
+    """
+    gesperrt = set(ausschliessen)
+    erlaubt = {int(t) for t in tickets} if tickets is not None else None
+
+    kinder: dict[int, list[int]] = {}
+    for pid, (eltern, _zeile, start) in prozesse_liste.items():
+        if pid == eltern or eltern not in prozesse_liste:
+            continue
+        eltern_start = prozesse_liste[eltern][2]
+        if start and eltern_start and eltern_start > start:
+            continue  # recycelte PID
+        kinder.setdefault(eltern, []).append(pid)
+
+    def _ist_beiwerk(k_pid: int) -> bool:
+        zeile = prozesse_liste.get(k_pid, (0, "", 0))[1].lower()
+        return any(b in zeile for b in _TAB_BEIWERK)
+
+    def _nachkommen_mit_wurzel(wurzel: int) -> list[int]:
+        raus: list[int] = []
+        offen = [wurzel]
+        gesehen_lokal: set[int] = set()
+        while offen:
+            aktuell = offen.pop(0)
+            if aktuell in gesehen_lokal or aktuell in gesperrt:
+                continue
+            gesehen_lokal.add(aktuell)
+            raus.append(aktuell)
+            offen.extend(sorted(kinder.get(aktuell, [])))
+        return raus
+
+    bau_je_ticket: dict[int, set[int]] = {}
+    for pid, (_eltern, zeile, _start) in prozesse_liste.items():
+        if pid in gesperrt:
+            continue
+        nr = bau_ticket_aus_zeile(zeile)
+        if nr is None or (erlaubt is not None and nr not in erlaubt):
+            continue
+        bau_je_ticket.setdefault(nr, set()).add(pid)
+
+    tabs_je_ticket: dict[int, set[int]] = {}
+    for pid, (_eltern, zeile, _start) in prozesse_liste.items():
+        if pid in gesperrt:
+            continue
+        nr = ticket_tab_aus_zeile(zeile)
+        if nr is None or (erlaubt is not None and nr not in erlaubt):
+            continue
+        tabs_je_ticket.setdefault(nr, set()).add(pid)
+
+    alle_tickets = sorted(set(bau_je_ticket) | set(tabs_je_ticket))
+    ergebnis: dict[int, TicketProzessGruppe] = {}
+    for nr in alle_tickets:
+        bau_menge = bau_je_ticket.get(nr, set())
+        # Äußerste bau.py-Wurzeln behalten (z. B. Windows-venv-Starter über realem python.exe).
+        aussen_bau: list[int] = []
+        for b_pid in sorted(bau_menge):
+            hat_bau_vorfahr = False
+            aktuell = b_pid
+            besucht = {b_pid}
+            while aktuell in prozesse_liste:
+                eltern = prozesse_liste[aktuell][0]
+                if eltern in besucht or eltern not in prozesse_liste:
+                    break
+                besucht.add(eltern)
+                if eltern in bau_menge:
+                    hat_bau_vorfahr = True
+                    break
+                aktuell = eltern
+            if not hat_bau_vorfahr:
+                aussen_bau.append(b_pid)
+
+        wurzeln: list[int] = []
+        tab_pids: list[int] = []
+        verwendete_tabs: set[int] = set()
+        for b_pid in aussen_bau:
+            eltern = prozesse_liste[b_pid][0]
+            if (
+                eltern in prozesse_liste
+                and eltern not in gesperrt
+                and b_pid in kinder.get(eltern, [])
+                and ticket_tab_aus_zeile(prozesse_liste[eltern][1]) == nr
+            ):
+                neben = [k for k in kinder.get(eltern, []) if k != b_pid and not _ist_beiwerk(k)]
+                if not neben:
+                    if eltern not in wurzeln:
+                        wurzeln.append(eltern)
+                    if eltern not in tab_pids:
+                        tab_pids.append(eltern)
+                    verwendete_tabs.add(eltern)
+                    continue
+            if b_pid not in wurzeln:
+                wurzeln.append(b_pid)
+
+        # Übrig gebliebene leere bau-<N>-Tabs (ohne bau.py-Kind und ohne fremde Kinder).
+        for t_pid in sorted(tabs_je_ticket.get(nr, set()) - verwendete_tabs):
+            fremde_kinder = [k for k in kinder.get(t_pid, []) if not _ist_beiwerk(k)]
+            if not fremde_kinder:
+                if t_pid not in wurzeln:
+                    wurzeln.append(t_pid)
+                if t_pid not in tab_pids:
+                    tab_pids.append(t_pid)
+
+        if not wurzeln:
+            continue
+        alle_pids: list[int] = []
+        gesehen_pids: set[int] = set()
+        for wurzel in wurzeln:
+            for p in _nachkommen_mit_wurzel(wurzel):
+                if p not in gesehen_pids:
+                    gesehen_pids.add(p)
+                    alle_pids.append(p)
+        ergebnis[nr] = TicketProzessGruppe(
+            ticket=nr,
+            wurzeln=tuple(wurzeln),
+            alle_pids=tuple(alle_pids),
+            bau_pids=tuple(sorted(bau_menge)),
+            tab_pids=tuple(tab_pids),
+        )
+    return ergebnis
 
 
 # --- Session der Staffel finden und beenden (Linux + Windows, #501) ----------------------

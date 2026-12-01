@@ -289,7 +289,17 @@ def ist_session_zeile(zeile: str, *, windows: bool = _WINDOWS) -> bool:
     programm = prozessbaum.programm_name(teile[0], windows=windows)
     if programm in prozessbaum.WRAPPER_NAMEN and "-c" in teile[1:3]:
         return False
-    return programm == "agy"
+    if programm == "agy":
+        return True
+    if windows and programm in ("cmd", "node"):
+        for teil in teile[1:5]:
+            if teil.startswith(("-", "/")):
+                continue
+            if prozessbaum.programm_name(teil, windows=True) == "agy":
+                return True
+            if "antigravity-cli" in PureWindowsPath(teil).parts:
+                return True
+    return False
 
 
 def ist_session_pid(pid: int) -> bool:
