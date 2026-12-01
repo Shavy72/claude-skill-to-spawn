@@ -3,7 +3,7 @@
 Prüft:
 - Extended-Length-Pfad-Hilfsfunktionen (:func:`hausmeister_windows.langpfad_text`,
   :func:`hausmeister_windows.langpfad`) für Laufwerks-, UNC-, bereits präfigierte und POSIX-Pfade.
-- Langpfad-sicheres rekursives Löschen (:func:`hausmeister_windows.rmtree_sicher`) auch bei
+- Langpfad-sicheres rekursives Löschen (:func:`hausmeister.rmtree_sicher`) auch bei
   Pfaden > 260 Zeichen und Schreibschutz.
 - ``git -c core.longpaths=true`` bei Windows-Git-Aufrufen im Hausmeister sowie sauberer
   Rückfall (``rmtree_sicher`` + ``git worktree prune``), wenn ``git worktree remove`` unter
@@ -93,7 +93,7 @@ def test_rmtree_sicher_entfernt_verschachtelten_ordner_ueber_260_zeichen(tmp_pat
     wurzel.mkdir()
     _langen_unterpfad_anlegen(wurzel, schreibschutz=True)
 
-    hausmeister_windows.rmtree_sicher(wurzel)
+    hausmeister.rmtree_sicher(wurzel)
     assert not wurzel.exists()
 
 
@@ -259,4 +259,4 @@ def test_linux_worktree_remove_ohne_core_longpaths_und_ohne_stilles_schlucken(
         assert wt.is_dir()
     finally:
         if wt.exists():
-            hausmeister_windows.rmtree_sicher(wt)
+            hausmeister.rmtree_sicher(wt)

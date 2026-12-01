@@ -17,7 +17,6 @@ import logging
 import ntpath
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -307,13 +306,3 @@ def schreibschutz_weg(funktion: Callable[[str], object], pfad: str, _: object) -
         if ziel and os.path.lexists(ziel) and not os.path.islink(ziel):
             os.chmod(ziel, os.stat(ziel).st_mode | stat.S_IWRITE)
     funktion(pfad_os)
-
-
-def rmtree_sicher(ordner: str | Path) -> None:
-    """Entfernt ``ordner`` rekursiv; nutzt unter Windows Extended-Length-Pfade (``\\\\?\\…``)
-    gegen ``WinError 206`` (#995) und hebt Schreibschutz über :func:`schreibschutz_weg` auf."""
-    ziel = langpfad(ordner)
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(ziel, onexc=schreibschutz_weg)
-    else:
-        shutil.rmtree(ziel, onerror=schreibschutz_weg)

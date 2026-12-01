@@ -3944,6 +3944,21 @@ def _als_worktree_eingetragen(hauptrepo: Path, worktree: Path) -> bool:
 # --- Löschen + Log --------------------------------------------------------------
 
 
+def rmtree_sicher(ordner: str | Path) -> None:
+    """Entfernt ``ordner`` rekursiv; nutzt unter Windows Extended-Length-Pfade (``\\\\?\\…``)
+    gegen ``WinError 206`` (#995) und hebt Schreibschutz über
+    :func:`hausmeister_windows.schreibschutz_weg` auf.
+
+    Lebt bewusst im Hausmeister-Hauptmodul, damit alle Lösch-Aufrufe zentral an einer Stelle
+    bleiben (#1368).
+    """
+    ziel = hausmeister_windows.langpfad(ordner)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(ziel, onexc=hausmeister_windows.schreibschutz_weg)
+    else:
+        shutil.rmtree(ziel, onerror=hausmeister_windows.schreibschutz_weg)
+
+
 def _worktree_entfernen(
     hauptrepo: Path,
     worktree: Path,
@@ -3985,7 +4000,7 @@ def _worktree_entfernen(
     )
     ziel_os = hausmeister_windows.langpfad(worktree)
     if os.path.lexists(ziel_os):
-        hausmeister_windows.rmtree_sicher(worktree)
+        rmtree_sicher(worktree)
     if via_spec_git:
         _git_spec_aufraeumen(hauptrepo, "worktree", "prune")
     else:
@@ -4010,7 +4025,7 @@ def _loeschen(ordner: Path, ist_worktree: bool, nur_leer: bool = False) -> None:
             if erg.fehler or (erg.art == "bleibt" and erg.fuer_mensch):
                 log.warning("Hausmeister: %s entfernt, Zweig %s bleibt: %s", ordner, zweig, erg.grund)
     else:
-        hausmeister_windows.rmtree_sicher(ordner)
+        rmtree_sicher(ordner)
 
 
 def helfer_ordner_loeschen(ort: Path, name: str) -> bool:
