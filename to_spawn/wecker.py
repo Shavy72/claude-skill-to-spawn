@@ -783,6 +783,8 @@ class WindowsWecker:
             if proc.poll() is None:
                 return True
             self._prozesse.pop(schluessel, None)
+            if not laeufer or laeufer.get("pid") == proc.pid:
+                return False
         if not laeufer:
             return False
         pid = laeufer.get("pid")
@@ -851,7 +853,10 @@ class WindowsWecker:
         session_laeuft = info.pid is not None or laeufer_laeuft or transkript_da
         status = "busy" if (info.status == "busy" or laeufer_laeuft) else info.status
         zeilen = self._transkript_zeilen(info.transkript)
-        if laeufer and not laeufer_laeuft:
+        # ``ausgabe_pfad`` wird bei ``tippen()`` mit ``"wb"`` geleert; ein geflushtes
+        # Limit auf stdout/stderr greift daher auch dann sofort, wenn der Kindprozess
+        # beim Nachprüfen noch im Abbau ist (vor ``tippen()`` sperrt ``status="busy"``).
+        if laeufer:
             ausgabe_str = str(laeufer.get("ausgabe") or "").strip()
             ausgabe_pfad = Path(ausgabe_str) if ausgabe_str else None
             if ausgabe_pfad is not None and ausgabe_pfad.is_file():

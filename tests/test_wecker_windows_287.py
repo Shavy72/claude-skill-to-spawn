@@ -21,7 +21,9 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -95,6 +97,7 @@ def _fake_claude_einrichten(
     env_beleg: Path | None = None,
     nur_stdout: bool = False,
     schlafen_s: float = 0.0,
+    nach_ausgabe_schlafen_s: float = 0.0,
 ) -> Path:
     """Schreibt eine Attrappe ``claude`` in ``TO_SPAWN_TEST_BIN`` für echte Unterprozess-Läufe."""
     from to_spawn import starter
@@ -107,12 +110,15 @@ def _fake_claude_einrichten(
                 f"#!{sys.executable}",
                 "import json, os, sys, time",
                 "from pathlib import Path",
+                "if hasattr(sys.stdout, 'reconfigure'):",
+                "    sys.stdout.reconfigure(encoding='utf-8')",
                 f"TRANSKRIPT = Path({str(transkript)!r})",
                 f"FLAG = Path({str(limit_flag)!r})",
                 f"SPUR = Path({str(spur)!r})",
-                f"ENV_BELEG = {str(env_beleg)!r}",
+                f"ENV_BELEG = {str(env_beleg) if env_beleg is not None else ''!r}",
                 f"NUR_STDOUT = {nur_stdout!r}",
                 f"SCHLAFEN_S = {schlafen_s!r}",
+                f"NACH_AUSGABE_SCHLAFEN_S = {nach_ausgabe_schlafen_s!r}",
                 "args = sys.argv[1:]",
                 "if ENV_BELEG:",
                 "    Path(ENV_BELEG).write_text(",
@@ -131,6 +137,8 @@ def _fake_claude_einrichten(
                 "        f.write(f'LIMIT:{prompt}\\n')",
                 "    if NUR_STDOUT:",
                 "        print(meldung, flush=True)",
+                "        if NACH_AUSGABE_SCHLAFEN_S > 0:",
+                "            time.sleep(NACH_AUSGABE_SCHLAFEN_S)",
                 "        sys.exit(1)",
                 "    TRANSKRIPT.parent.mkdir(parents=True, exist_ok=True)",
                 "    with TRANSKRIPT.open('a', encoding='utf-8') as f:",
@@ -158,6 +166,17 @@ def _fake_claude_einrichten(
     )
     skript.chmod(0o755)
     return skript
+
+
+def _warte_auf_weckprozess(kasten: Any, frist_s: float = 15.0) -> Callable[[float], None]:
+    """Wartet statt blindem ``time.sleep(0.6)`` deterministisch auf das Ende des
+    gestarteten Attrappen-Prozesses (verhindert Zeitrennen unter Windows-CI-Parallellast)."""
+
+    def _warten(_dauer: float) -> None:
+        for proc in list(kasten._prozesse.values()):
+            proc.wait(timeout=frist_s)
+
+    return _warten
 
 
 def test_windows_aufgabe_intervall_und_gleichheit(tmp_path: Path) -> None:
@@ -396,7 +415,14 @@ def test_echter_windows_weg_limit_scheitert_und_nach_reset_weiter(
 
     # 1) 22:07 — Weckruf trifft auf das Wochen-Limit.
     t_vor_reset = datetime(2026, 11, 22, 22, 7, tzinfo=ortszone).timestamp()
-    erg1 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_vor_reset, nachpruef_s=0.6, puffer_s=120.0)
+    erg1 = wecker.durchgang(
+        zustand,
+        werkzeug=kasten,
+        jetzt=t_vor_reset,
+        nachpruef_s=0.1,
+        puffer_s=120.0,
+        schlafen=_warte_auf_weckprozess(kasten),
+    )
     assert len(erg1) == 1
     assert erg1[0].ereignis == "gescheitert", erg1[0]
     assert "weekly limit" in erg1[0].grund.lower(), erg1[0].grund
@@ -416,14 +442,21 @@ def test_echter_windows_weg_limit_scheitert_und_nach_reset_weiter(
     # 2) 22:25 — Limit-Reset (23:00 + 2 min Puffer) noch nicht vorbei → kein Spam.
     t_waehrend = datetime(2026, 11, 22, 22, 25, tzinfo=ortszone).timestamp()
     spur_vorher = spur.read_text(encoding="utf-8")
-    erg2 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_waehrend, nachpruef_s=0.4, puffer_s=120.0)
+    erg2 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_waehrend, nachpruef_s=0.0, puffer_s=120.0)
     assert erg2[0].ereignis == "wartet_auf_reset", erg2[0]
     assert spur.read_text(encoding="utf-8") == spur_vorher
 
     # 3) 23:05 (≤ 5 min nach 23:00-Reset) — Limit weg → Session läuft ohne Eingriff weiter.
     limit_flag.unlink()
     t_nach_reset = datetime(2026, 11, 22, 23, 5, tzinfo=ortszone).timestamp()
-    erg3 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_nach_reset, nachpruef_s=0.6, puffer_s=120.0)
+    erg3 = wecker.durchgang(
+        zustand,
+        werkzeug=kasten,
+        jetzt=t_nach_reset,
+        nachpruef_s=0.1,
+        puffer_s=120.0,
+        schlafen=_warte_auf_weckprozess(kasten),
+    )
     assert erg3[0].ereignis == "geweckt", erg3[0]
     assert "WEITER:Weckruf: Stand pruefen und weiterbauen" in spur.read_text(encoding="utf-8")
 
@@ -457,10 +490,82 @@ def test_windows_limit_nur_auf_stdout_wird_erkannt(tmp_path: Path) -> None:
     kasten = wecker.WindowsWecker(heim=heim, zustand=zustand)
     ortszone = datetime(2026, 11, 22, 22, 7).astimezone().tzinfo
     t_vor = datetime(2026, 11, 22, 22, 7, tzinfo=ortszone).timestamp()
-    erg = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_vor, nachpruef_s=0.6, puffer_s=120.0)
+    erg = wecker.durchgang(
+        zustand,
+        werkzeug=kasten,
+        jetzt=t_vor,
+        nachpruef_s=0.1,
+        puffer_s=120.0,
+        schlafen=_warte_auf_weckprozess(kasten),
+    )
     assert erg[0].ereignis == "gescheitert", erg[0]
     assert "weekly limit" in erg[0].grund.lower()
     assert erg[0].warten_bis > t_vor
+
+
+def test_windows_limit_auf_stdout_waehrend_prozess_beendet(tmp_path: Path) -> None:
+    """Flusht ``claude -p`` das Limit auf stdout, während der Prozess beim Nachprüfen noch
+    beendet (Windows-CI-Last), erkennt ``WindowsWecker`` den Fehlschlag trotzdem sofort."""
+    from to_spawn import prozessbaum, waechter_lauf, wecker
+
+    heim = tmp_path / "heim"
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    zustand = tmp_path / "wecker-stdout-ende"
+    sid = f"stdout-ende-{uuid.uuid4().hex[:8]}"
+    transkript = waechter_lauf.transkript_ordner(repo, heim=heim) / f"{sid}.jsonl"
+    transkript.parent.mkdir(parents=True, exist_ok=True)
+    transkript.write_text(
+        json.dumps({"type": "assistant", "cwd": str(repo), "message": {"content": "Bereit"}}) + "\n",
+        encoding="utf-8",
+    )
+    sessions_json = repo / ".to-spawn" / "sessions" / "leit.json"
+    sessions_json.parent.mkdir(parents=True, exist_ok=True)
+    sessions_json.write_text(json.dumps({"session_id": sid, "cwd": str(repo)}), encoding="utf-8")
+
+    limit_flag = tmp_path / "limit.flag"
+    spur = tmp_path / "spur.txt"
+    limit_flag.write_text("You've hit your weekly limit · resets 11pm\n", encoding="utf-8")
+    _fake_claude_einrichten(
+        transkript=transkript,
+        limit_flag=limit_flag,
+        spur=spur,
+        nur_stdout=True,
+        nach_ausgabe_schlafen_s=5.0,
+    )
+
+    wecker.auftrag_setzen(zustand, name="leit", ziel=str(sessions_json), text="Weckruf", takt_min=5)
+    kasten = wecker.WindowsWecker(heim=heim, zustand=zustand)
+    ortszone = datetime(2026, 11, 22, 22, 7).astimezone().tzinfo
+    t_vor = datetime(2026, 11, 22, 22, 7, tzinfo=ortszone).timestamp()
+
+    def _warte_auf_ausgabe(_dauer: float) -> None:
+        frist = time.monotonic() + 10.0
+        while time.monotonic() < frist:
+            for pfad in zustand.glob("win-ausgabe-*.log"):
+                try:
+                    if pfad.read_text(encoding="utf-8", errors="replace").strip():
+                        return
+                except OSError:
+                    pass
+            time.sleep(0.05)
+
+    try:
+        erg = wecker.durchgang(
+            zustand,
+            werkzeug=kasten,
+            jetzt=t_vor,
+            nachpruef_s=0.1,
+            puffer_s=120.0,
+            schlafen=_warte_auf_ausgabe,
+        )
+        assert erg[0].ereignis == "gescheitert", erg[0]
+        assert "weekly limit" in erg[0].grund.lower()
+        assert erg[0].warten_bis > t_vor
+    finally:
+        for proc in kasten._prozesse.values():
+            if proc.poll() is None:
+                prozessbaum.gruppe_beenden(proc)
 
 
 def test_windows_laufender_weckprozess_sperrt_doppelstart(tmp_path: Path) -> None:
@@ -490,8 +595,12 @@ def test_windows_laufender_weckprozess_sperrt_doppelstart(tmp_path: Path) -> Non
     wecker.auftrag_setzen(zustand, name="leit", ziel=str(sessions_json), text="Weckruf", takt_min=1)
     kasten = wecker.WindowsWecker(heim=heim, zustand=zustand)
     try:
-        erg1 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=1000.0, nachpruef_s=0.3)
+        erg1 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=1000.0, nachpruef_s=0.0)
         assert erg1[0].ereignis == "geweckt", erg1[0]
+
+        frist = time.monotonic() + 10.0
+        while time.monotonic() < frist and not (spur.is_file() and spur.read_text(encoding="utf-8").strip()):
+            time.sleep(0.05)
 
         # Neuer Kasten (wie im nächsten geplanten Aufgaben-Lauf): erkennt lebenden Läufer aus Datei.
         kasten2 = wecker.WindowsWecker(heim=heim, zustand=zustand)
