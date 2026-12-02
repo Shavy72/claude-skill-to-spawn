@@ -21,7 +21,7 @@ SKILL = Path(__file__).resolve().parent.parent
 if str(SKILL) not in sys.path:
     sys.path.insert(0, str(SKILL))
 
-from to_spawn import starter  # noqa: E402
+from to_spawn import starter
 
 ATTRAPPE = f"""#!{sys.executable}
 import sys
@@ -165,6 +165,10 @@ KEIN_START = frozenset(
         ("to_spawn/capo.py", "live_gedeckt"),  # Repo-Skript scripts/schlange_deckung.py, Ausgabe gelesen (#859)
         ("to_spawn/gh.py", "lauf"),  # gh
         ("to_spawn/handoff_blick.py", "EchteNaht.leiter"),  # Skill-Skript, Ausgabe gelesen
+        (
+            "to_spawn/hausmeister.py",
+            "_git_pipe_bytes",
+        ),  # git log/diff | git patch-id Pipe, wartet, keine Session (#1026)
         ("to_spawn/inventur.py", "_fuehre_aus"),  # Prüfbefehle
         ("to_spawn/melder.py", "melden"),  # Mail-Befehl
         ("to_spawn/nest.py", "_bws_geheimnisse"),  # Bitwarden lesen

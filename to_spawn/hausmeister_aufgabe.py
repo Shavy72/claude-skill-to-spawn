@@ -59,6 +59,9 @@ def aufgabe_einrichten(*, trocken: bool = False, python: str = sys.executable, u
     Gleiche Aufgabe (Befehl + Uhrzeit) schon da → nichts tun. Fehlt sie oder weicht
     sie ab → ``schtasks /Create /F``. Vor dem Anlegen wird der Altbestand festgehalten.
     Wirft ``RuntimeError``, wenn ``pythonw.exe`` oder schtasks fehlt bzw. scheitert.
+    Bewusst ohne ``schtasks``-Speichergrenze (#1026): die Windows-Aufgabenplanung kennt
+    kein ``MemoryMax``/``MemorySwapMax``; der Hauptschutz (Pipe-Streaming in Blöcken und
+    Kandidaten-Obergrenze je Lauf in ``to_spawn/hausmeister.py``) greift direkt unter Windows.
     """
     if not _ist_windows():
         return "Hausmeister-Aufgabe gibt es nur unter Windows — hier nichts eingerichtet (Server: Aufpasser-Cron)."

@@ -1922,6 +1922,11 @@ def _crontab(*args: str, eingabe: str | None = None) -> subprocess.CompletedProc
         raise RuntimeError("crontab nicht installiert") from None
 
 
+#: Speichergrenze für den Linux-Aufpasser-Cron (#1026): bricht selbst ab statt Bau-Sessions mitzureißen.
+CRON_SPEICHER_MAX = "2G"
+CRON_SWAP_MAX = "0"
+
+
 def cron_einrichten(
     zustand: Path,
     skript: Path = SKRIPT_STARTER,
@@ -1933,11 +1938,15 @@ def cron_einrichten(
 
     Ersetzt wird jede Zeile mit der Marke UND jede Alt-Zeile, die ``aufpasser.py``
     aufruft (z. B. der alte Pfad ``~/aufpasser/aufpasser.py`` ohne Marke) — danach
-    gibt es genau eine Aufpasser-Zeile. ``trocken``: nur zeigen, nichts schreiben.
+    gibt es genau eine Aufpasser-Zeile. Unter Linux mit ``systemd-run``-User-Bus
+    läuft der Cron in einem speicherbegrenzten Scope (:data:`CRON_SPEICHER_MAX` /
+    :data:`CRON_SWAP_MAX`, #1026). ``trocken``: nur zeigen, nichts schreiben.
     """
     alt = _crontab("-l")
     zeilen = alt.stdout.splitlines() if alt.returncode == 0 else []
-    zeile = f"{CRON_TAKT} {python} {skript} >> {zustand}/{CRON_LOG} 2>&1  {CRON_MARKE}"
+    praefix = speicher.scope_speicher_praefix(memory_max=CRON_SPEICHER_MAX, swap_max=CRON_SWAP_MAX)
+    befehl = " ".join([*praefix, python, str(skript)])
+    zeile = f"{CRON_TAKT} {befehl} >> {zustand}/{CRON_LOG} 2>&1  {CRON_MARKE}"
 
     def ist_aufpasser(z: str) -> bool:
         return CRON_MARKE in z or ("aufpasser.py" in z and not z.lstrip().startswith("#"))
@@ -2018,6 +2027,9 @@ def windows_aufgabe_einrichten(
     """Richtet die wiederkehrende Windows-PC-Aufpasser-Aufgabe per ``schtasks`` idempotent ein (#999).
 
     Läuft alle ``takt_min`` Minuten (Vorgabe: 5 min, höchstens 15 min) fensterlos über ``pythonw.exe``.
+    Bewusst ohne ``systemd-run``-Gegenstück (#1026): die Windows-Aufgabenplanung (``schtasks``)
+    bietet keinen ``MemoryMax``/``MemorySwapMax``-Parameter; der eigentliche Speicherschutz
+    (gestreamte ``git log | git patch-id``-Blöcke + Kandidaten-Obergrenze) wirkt auf beiden Systemen.
     """
     from to_spawn import taktgeber  # spät: taktgeber importiert aufpasser
 

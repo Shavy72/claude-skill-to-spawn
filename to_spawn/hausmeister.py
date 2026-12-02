@@ -139,6 +139,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -638,12 +639,21 @@ class _Stand:
     sicherung: str | None = None
 
 
+#: Höchstzahl an Kandidaten-Ordnern je Hausmeister-Lauf (#1026); der Rest folgt beim nächsten Lauf.
+MAX_KANDIDATEN_JE_LAUF = 25
+
+
 def aufraeumen(ordner: Path, *, loeschen: bool = False, jetzt: float | None = None) -> Ergebnis:
     """Entscheidet (und löscht mit ``loeschen=True``) einen Arbeitsordner; wirft nie."""
     return _aufraeumen(ordner, loeschen=loeschen, jetzt=jetzt, platznot=False)
 
 
-def aufraeumen_alles(*, loeschen: bool = False, jetzt: float | None = None) -> list[Ergebnis]:
+def aufraeumen_alles(
+    *,
+    loeschen: bool = False,
+    jetzt: float | None = None,
+    max_kandidaten: int | None = None,
+) -> list[Ergebnis]:
     """Alle Ordner unter den Wurzeln nach den Regeln von :func:`aufraeumen`; wirft nie.
 
     Bei Platznot zuerst die Ordner mit der ältesten Ticket-Schließung, ohne 24 h
@@ -653,7 +663,14 @@ def aufraeumen_alles(*, loeschen: bool = False, jetzt: float | None = None) -> l
     Mit ``loeschen=True`` gibt derselbe Lauf einmal täglich Docker-Reste frei
     (:mod:`to_spawn.docker_reste`, #1372); Probelauf und Start-Check nie.
     """
-    return list(_rundgang_sicher(loeschen=loeschen, jetzt=jetzt, docker=loeschen).ergebnisse)
+    return list(
+        _rundgang_sicher(
+            loeschen=loeschen,
+            jetzt=jetzt,
+            docker=loeschen,
+            max_kandidaten=max_kandidaten,
+        ).ergebnisse
+    )
 
 
 def rundgang(
@@ -664,6 +681,7 @@ def rundgang(
     zeitlimit_s: float | None = None,
     nur_tickets: Collection[int] | None = None,
     nur_repo: Path | None = None,
+    max_kandidaten: int | None = None,
 ) -> Rundgang:
     """Wie :func:`aufraeumen_alles`, sagt aber, ob überhaupt aufgeräumt wurde; wirft nie.
 
@@ -673,6 +691,7 @@ def rundgang(
     statt einer leeren Liste, die wie „nichts zu tun“ aussieht. Mit ``docker=True`` gibt
     derselbe Lauf unter gehaltener Sperre einmal täglich Docker-Reste frei (#1372).
     ``zeitlimit_s``/``nur_tickets``/``nur_repo`` begrenzen den Lauf (#1003, Windows-Start-Check).
+    ``max_kandidaten`` deckelt die Ordnerzahl je Lauf (#1026), der Rest folgt im nächsten Lauf.
     """
     return _rundgang_sicher(
         loeschen=loeschen,
@@ -681,6 +700,7 @@ def rundgang(
         zeitlimit_s=zeitlimit_s,
         nur_tickets=nur_tickets,
         nur_repo=nur_repo,
+        max_kandidaten=max_kandidaten,
     )
 
 
@@ -698,6 +718,7 @@ def _rundgang_sicher(
     zeitlimit_s: float | None = None,
     nur_tickets: Collection[int] | None = None,
     nur_repo: Path | None = None,
+    max_kandidaten: int | None = None,
 ) -> Rundgang:
     """Kern von :func:`rundgang`; ``docker=True`` nur aus :func:`aufraeumen_alles`."""
     if loeschen and _testlauf_ohne_freigabe():
@@ -711,6 +732,7 @@ def _rundgang_sicher(
             zeitlimit_s=zeitlimit_s,
             nur_tickets=nur_tickets,
             nur_repo=nur_repo,
+            max_kandidaten=max_kandidaten,
         )
     except Exception as fehler:  # Vertrag: wirft nie
         log.exception("Hausmeister: Rundgang gescheitert")
@@ -725,6 +747,7 @@ def _rundgang(
     zeitlimit_s: float | None = None,
     nur_tickets: Collection[int] | None = None,
     nur_repo: Path | None = None,
+    max_kandidaten: int | None = None,
 ) -> Rundgang:
     try:
         sperre = _sperre_nehmen()
@@ -741,6 +764,7 @@ def _rundgang(
             zeitlimit_s=zeitlimit_s,
             nur_tickets=nur_tickets,
             nur_repo=nur_repo,
+            max_kandidaten=max_kandidaten,
         )
         if docker and sperre:  # nur unter gehaltener Sperre: nie zwei Docker-Läufe
             docker_reste.freigeben(_log_pfad().parent, jetzt=jetzt)
@@ -837,6 +861,61 @@ def _kandidaten_filtern(
     return gefiltert, False
 
 
+def _kandidaten_grenze(max_kandidaten: int | None) -> int | None:
+    """Wirksame Kandidaten-Obergrenze je Lauf (#1026); ``0`` hebt die Grenze auf."""
+    if max_kandidaten is not None:
+        return max_kandidaten if max_kandidaten > 0 else None
+    roh = os.environ.get("TO_SPAWN_HAUSMEISTER_MAX_KANDIDATEN", "").strip()
+    if roh:
+        try:
+            wert = int(roh)
+        except ValueError:
+            log.warning("Hausmeister: ungültiges TO_SPAWN_HAUSMEISTER_MAX_KANDIDATEN=%r — nutze Vorgabe", roh)
+        else:
+            return wert if wert > 0 else None
+    return MAX_KANDIDATEN_JE_LAUF
+
+
+def _cursor_pfad() -> Path:
+    """Merker für den letzten geprüften Kandidaten bei gekürztem Rundgang (#1026)."""
+    return _log_pfad().with_name("hausmeister-cursor.txt")
+
+
+def _kandidaten_ausschnitt(
+    kandidaten: list[Path],
+    grenze: int | None,
+    *,
+    platznot: bool,
+) -> tuple[list[Path], bool]:
+    """Kürzt ``kandidaten`` auf ``grenze`` und rotiert ab dem letzten Cursor weiter (#1026)."""
+    if grenze is None or len(kandidaten) <= grenze:
+        return kandidaten, False
+    gesamt = len(kandidaten)
+    if not platznot:
+        try:
+            letzter = _cursor_pfad().read_text(encoding="utf-8").strip()
+        except OSError:
+            letzter = ""
+        if letzter:
+            pfade = [str(k) for k in kandidaten]
+            if letzter in pfade:
+                pos = pfade.index(letzter)
+                kandidaten = kandidaten[pos + 1 :] + kandidaten[: pos + 1]
+    auswahl = kandidaten[:grenze]
+    log.info("Hausmeister: %d von %d Kandidaten in diesem Lauf (Rest beim nächsten Lauf)", len(auswahl), gesamt)
+    return auswahl, True
+
+
+def _cursor_merken(ordner: Path) -> None:
+    """Schreibt den zuletzt geprüften Kandidaten für den nächsten Lauf (best effort)."""
+    try:
+        pfad = _cursor_pfad()
+        pfad.parent.mkdir(parents=True, exist_ok=True)
+        pfad.write_text(f"{ordner}\n", encoding="utf-8")
+    except OSError as fehler:
+        log.warning("Hausmeister: Kandidaten-Cursor nicht schreibbar: %s", fehler)
+
+
 def _alle_ordner(
     *,
     loeschen: bool,
@@ -844,12 +923,14 @@ def _alle_ordner(
     zeitlimit_s: float | None = None,
     nur_tickets: Collection[int] | None = None,
     nur_repo: Path | None = None,
+    max_kandidaten: int | None = None,
 ) -> Rundgang:
     frist = (time.monotonic() + zeitlimit_s) if zeitlimit_s is not None else _LAUF_FRIST.get()
     tickets_filter = frozenset(nur_tickets) if nur_tickets is not None else _LAUF_NUR_TICKETS.get()
     repo_filter = nur_repo if nur_repo is not None else _LAUF_NUR_REPO.get()
     eingegrenzt = tickets_filter is not None or repo_filter is not None
     abgebrochen = False
+    gekuerzt = False
 
     wt_token = _WORKTREE_CACHE.set({})
     origin_token = _ORIGIN_BAEUME_CACHE.set({})
@@ -877,6 +958,12 @@ def _alle_ordner(
                     zeiten[k] = _schliesszeit(k)
                 if not abgebrochen:
                     kandidaten.sort(key=lambda k: (zeiten[k] is None, zeiten[k] or 0.0, str(k)))
+            if not abgebrochen:
+                kandidaten, gekuerzt = _kandidaten_ausschnitt(
+                    kandidaten,
+                    _kandidaten_grenze(max_kandidaten),
+                    platznot=_ist_platznot(anteil),
+                )
         except Exception as fehler:  # Vertrag: wirft nie
             log.exception("Hausmeister: Aufräumen gescheitert (Ordnersuche/Reihenfolge)")
             if not eingegrenzt and not _frist_abgelaufen(frist):
@@ -897,6 +984,8 @@ def _alle_ordner(
                     ergebnisse.append(erg)
                     if erg.art != "bleibt" and not erg.trocken:
                         anteil = _frei_anteil()
+        if gekuerzt and ergebnisse:
+            _cursor_merken(ergebnisse[-1].ordner)
     finally:
         if frist_token is not None:
             _LAUF_FRIST.reset(frist_token)
@@ -3697,8 +3786,115 @@ def _lokale_koepfe(repo: Path, ist_worktree: bool) -> list[str]:
 _REFLOG_HAPPEN = 200
 #: Obergrenze der Server-Commits für die Baum-/Patch-Prüfung (#253, Schutz vor Alt-Historie).
 _SERVER_PRUEF_LIMIT = 1000
+#: Commits je ``git log -p | git patch-id``-Block (#1026, begrenzt auch den ``git``-Objekt-Cache).
+_PATCH_ID_BLOCK = 50
 #: Deterministische Diff-Optionen ohne externe Diff-Treiber/Textconv und mit vollem Blob-Hash (#253).
 _DIFF_OPTIONEN = ("--no-ext-diff", "--no-textconv", "--no-renames", "--full-index")
+
+
+def _git_pipe_bytes(
+    cwd: Path,
+    erzeuger_args: Sequence[str],
+    verbraucher_args: Sequence[str],
+    *,
+    eingabe: bytes | None = None,
+    zeitlimit_s: float = 300.0,
+) -> bytes:
+    """Streamt ``git <erzeuger>`` per OS-Pipe direkt in ``git <verbraucher>`` ohne Python-Diff-Puffer (#1026)."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
+    frist = time.monotonic() + zeitlimit_s
+    p1: subprocess.Popen[bytes] | None = None
+    p2: subprocess.Popen[bytes] | None = None
+    err1_teile: list[bytes] = []
+    threads: list[threading.Thread] = []
+
+    def _eingabe_senden(strom: Any, daten: bytes) -> None:
+        try:
+            strom.write(daten)
+        except OSError:
+            pass
+        finally:
+            try:
+                strom.close()
+            except OSError:
+                pass
+
+    def _fehler_lesen(strom: Any) -> None:
+        try:
+            err1_teile.append(strom.read())
+        except OSError:
+            pass
+        finally:
+            try:
+                strom.close()
+            except OSError:
+                pass
+
+    try:
+        try:
+            p1 = subprocess.Popen(
+                ["git", *_win_git_args(*erzeuger_args)],
+                cwd=str(cwd),
+                stdin=subprocess.PIPE if eingabe is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                **prozessbaum.fensterlos(),
+            )
+            p2 = subprocess.Popen(
+                ["git", *_win_git_args(*verbraucher_args)],
+                cwd=str(cwd),
+                stdin=p1.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                **prozessbaum.fensterlos(),
+            )
+        except FileNotFoundError as fehler:
+            raise RuntimeError(f"git {' '.join(erzeuger_args[:3])}: {fehler}") from None
+        finally:
+            # Eltern-Handle von p1.stdout sofort schließen, damit p2 EOF bekommt und SIGPIPE wirkt.
+            if p1 is not None and p1.stdout is not None:
+                p1.stdout.close()
+
+        if p1.stderr is not None:
+            t_err = threading.Thread(target=_fehler_lesen, args=(p1.stderr,), daemon=True)
+            t_err.start()
+            threads.append(t_err)
+        if eingabe is not None and p1.stdin is not None:
+            t_in = threading.Thread(target=_eingabe_senden, args=(p1.stdin, eingabe), daemon=True)
+            t_in.start()
+            threads.append(t_in)
+
+        try:
+            ausgabe, err2 = p2.communicate(timeout=max(0.1, frist - time.monotonic()))
+            p1.wait(timeout=max(0.1, frist - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"git {' '.join(erzeuger_args[:3])}: Zeitgrenze {int(zeitlimit_s)} s") from None
+
+        for t in threads:
+            t.join(timeout=5.0)
+
+        if p1.returncode != 0:
+            meldung = b"".join(err1_teile).decode("utf-8", errors="replace").strip()[:300]
+            raise RuntimeError(f"git {' '.join(erzeuger_args[:3])}: {meldung}")
+        if p2.returncode != 0:
+            meldung = (err2 or b"").decode("utf-8", errors="replace").strip()[:300]
+            raise RuntimeError(f"git {' '.join(verbraucher_args[:3])}: {meldung}")
+        return ausgabe or b""
+    finally:
+        for proc in (p2, p1):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        for t in threads:
+            t.join(timeout=1.0)
 
 
 def _git_bytes(cwd: Path, *args: str, eingabe: bytes | None = None) -> bytes:
@@ -3762,12 +3958,17 @@ def _server_kandidaten(repo: Path, server: list[str], grenzen: set[str]) -> tupl
 
 
 def _patch_ids_von_commits(repo: Path, shas: Iterable[str]) -> dict[str, str]:
-    """``commit_sha → patch_id`` (``git patch-id --stable``) für alle Nicht-Merge-Commits mit Diff."""
-    eingabe = "".join(f"{s}\n" for s in shas).encode("ascii")
-    if not eingabe:
+    """``commit_sha → patch_id`` (``git patch-id --stable``) für alle Nicht-Merge-Commits mit Diff.
+
+    Streamt ``git log -p`` in Blöcken zu :data:`_PATCH_ID_BLOCK` Commits direkt per Pipe in
+    ``git patch-id --stable`` (#1026): kein Diff-Puffer in Python und begrenzter ``git``-Cache.
+    """
+    liste = list(shas)
+    if not liste:
         return {}
-    diffs = _git_bytes(
-        repo,
+    block = max(1, _PATCH_ID_BLOCK)
+    ids: dict[str, str] = {}
+    erzeuger = (
         "log",
         "--no-walk",
         "--no-merges",
@@ -3775,25 +3976,29 @@ def _patch_ids_von_commits(repo: Path, shas: Iterable[str]) -> dict[str, str]:
         "-p",
         *_DIFF_OPTIONEN,
         "--stdin",
-        eingabe=eingabe,
     )
-    if not diffs:
-        return {}
-    roh = _git_bytes(repo, "patch-id", "--stable", eingabe=diffs)
-    ids: dict[str, str] = {}
-    for zeile in roh.decode("ascii", errors="replace").splitlines():
-        teile = zeile.split()
-        if len(teile) >= 2:
-            ids[teile[1]] = teile[0]
+    verbraucher = ("patch-id", "--stable")
+    for start in range(0, len(liste), block):
+        eingabe = "".join(f"{s}\n" for s in liste[start : start + block]).encode("ascii")
+        roh = _git_pipe_bytes(repo, erzeuger, verbraucher, eingabe=eingabe)
+        for zeile in roh.decode("ascii", errors="replace").splitlines():
+            teile = zeile.split()
+            if len(teile) >= 2:
+                ids[teile[1]] = teile[0]
     return ids
 
 
 def _diff_patch_id(repo: Path, basis: str, ziel: str) -> str | None:
     """Stabile Patch-ID für den Gesamt-Diff ``basis..ziel`` (Squash-Merge); ``None`` bei leerem Diff."""
-    diff = _git_bytes(repo, "diff", *_DIFF_OPTIONEN, basis, ziel)
-    if not diff:
-        return None
-    roh = _git_bytes(repo, "patch-id", "--stable", eingabe=diff).decode("ascii", errors="replace").strip()
+    roh = (
+        _git_pipe_bytes(
+            repo,
+            ("diff", *_DIFF_OPTIONEN, basis, ziel),
+            ("patch-id", "--stable"),
+        )
+        .decode("ascii", errors="replace")
+        .strip()
+    )
     teile = roh.split()
     return teile[0] if teile else None
 

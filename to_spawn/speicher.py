@@ -828,6 +828,30 @@ def bau_schutz(konfig: dict[str, Any] | None) -> dict[str, Any]:
     return werte
 
 
+def _systemd_user_laufzeit(
+    *,
+    werkzeuge: tuple[str, ...],
+    kontext: str,
+    uid: int | None = None,
+    hat: Callable[[str], object] | None = None,
+    bus_da: Callable[[Path], bool] | None = None,
+) -> str | None:
+    """Prüft Linux + Werkzeuge + ``/run/user/<uid>/bus`` und liefert ``/run/user/<uid>`` oder ``None``."""
+    if sys.platform != "linux":
+        return None
+    finde = hat or shutil.which
+    fehlt = [w for w in werkzeuge if not finde(w)]
+    getuid = getattr(os, "getuid", None)
+    nutzer = uid if uid is not None else (getuid() if getuid is not None else None)
+    if nutzer is None:
+        return None
+    laufzeit = f"/run/user/{nutzer}"  # Text, nicht Path: bleibt auch in Windows-Tests POSIX
+    if fehlt or not (bus_da or Path.exists)(Path(laufzeit, "bus")):
+        log.warning("Start ohne %s: %s", kontext, f"fehlt {', '.join(fehlt)}" if fehlt else "kein User-Bus")
+        return None
+    return laufzeit
+
+
 def _slice_befehl(
     slice_name: str,
     einheit: str,
@@ -838,20 +862,17 @@ def _slice_befehl(
     bus_da: Callable[[Path], bool] | None = None,
 ) -> list[str]:
     """Baut das ``systemd-run --user --scope``-Präfix für eine cgroup-Slice (Linux), sonst ``[]``."""
-    if sys.platform != "linux" or not slice_name or os.environ.get("TO_SPAWN_BAU_SLICE") == "aus":
+    if not slice_name or os.environ.get("TO_SPAWN_BAU_SLICE") == "aus":
         return []
-    finde = hat or shutil.which
     noetig = ("systemd-run", "choom") if choom_wert is not None else ("systemd-run",)
-    fehlt = [w for w in noetig if not finde(w)]
-    getuid = getattr(os, "getuid", None)
-    nutzer = uid if uid is not None else (getuid() if getuid is not None else None)
-    if nutzer is None:
-        return []
-    laufzeit = f"/run/user/{nutzer}"  # Text, nicht Path: bleibt auch in Windows-Tests POSIX
-    if fehlt or not (bus_da or Path.exists)(Path(laufzeit, "bus")):
-        log.warning(
-            "Start ohne cgroup-Slice %s: %s", slice_name, f"fehlt {', '.join(fehlt)}" if fehlt else "kein User-Bus"
-        )
+    laufzeit = _systemd_user_laufzeit(
+        werkzeuge=noetig,
+        kontext=f"cgroup-Slice {slice_name}",
+        uid=uid,
+        hat=hat,
+        bus_da=bus_da,
+    )
+    if laufzeit is None:
         return []
     choom_teil = ["choom", "-n", str(int(choom_wert)), "--"] if choom_wert is not None else []
     return [
@@ -866,6 +887,45 @@ def _slice_befehl(
         f"--unit={einheit}-{os.getpid()}-{next(_UNIT_ZAEHLER)}",
         "--",
         *choom_teil,
+    ]
+
+
+def scope_speicher_praefix(
+    *,
+    memory_max: str = "2G",
+    swap_max: str = "0",
+    uid: int | None = None,
+    hat: Callable[[str], object] | None = None,
+    bus_da: Callable[[Path], bool] | None = None,
+) -> list[str]:
+    """Baut das ``systemd-run --user --scope``-Präfix mit fester Speicher-/Swap-Grenze (#1026).
+
+    Für Cron-Jobs wie den Aufpasser/Hausmeister unter Linux: bricht ein Lauf am Limit
+    selbst ab, statt parallele Bau-Sessions per OOM-Killer mitzureißen. Ohne Linux,
+    ``systemd-run`` oder User-Bus kommt ``[]`` mit Warnung (nie Abbruch).
+    """
+    laufzeit = _systemd_user_laufzeit(
+        werkzeuge=("systemd-run",),
+        kontext=f"Speichergrenze ({memory_max})",
+        uid=uid,
+        hat=hat,
+        bus_da=bus_da,
+    )
+    if laufzeit is None:
+        return []
+    return [
+        "env",
+        f"XDG_RUNTIME_DIR={laufzeit}",
+        f"DBUS_SESSION_BUS_ADDRESS=unix:path={laufzeit}/bus",
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        f"MemoryMax={memory_max}",
+        "-p",
+        f"MemorySwapMax={swap_max}",
+        "--",
     ]
 
 
