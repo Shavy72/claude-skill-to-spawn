@@ -124,7 +124,7 @@ def _windows_speicher_welt(
                 ],
                 "hausmeister": {
                     "wurzeln": [str(wurzeln / "wt-*")],
-                    "ordner_praefixe": ["wt-"],
+                    "ordner_praefixe": ["wt"],
                     "geschuetzte_ordner": ["hauptrepo", "fremdrepo"],
                 },
             }
@@ -243,6 +243,8 @@ def test_speicher_trocken_30_worktrees_nur_eigene_spec_ohne_globale_nacharbeiten
         return []
 
     monkeypatch.setattr(hausmeister, "_gh_ticket", _fake_gh_ticket)
+    monkeypatch.setattr(hausmeister.gh, "json_lauf", lambda *_a, **_kw: [])
+    monkeypatch.setattr(hausmeister, "_ungesichertes", lambda *_a, **_kw: ([], False, [], None))
     monkeypatch.setattr(hausmeister_windows, "_prozesse", lambda *_a, **_kw: [])
     monkeypatch.setattr(hausmeister.temp_ordner, "aufraeumen", _zaehle_temp_aufraeumen)
 
@@ -267,6 +269,7 @@ def test_speicher_trocken_30_worktrees_nur_eigene_spec_ohne_globale_nacharbeiten
     log_ordner = {Path(z["ordner"]).name for z in log_zeilen if z.get("ordner")}
     assert log_ordner == {f"wt-{nr}" for nr in eigene}, f"Erwartet nur eigene Worktrees im Log, gesehen: {log_ordner}"
     assert all(z.get("trocken") is True for z in log_zeilen), log_zeilen
+    assert all(z.get("fehler") is False for z in log_zeilen), log_zeilen
 
 
 def test_speicher_ohne_manifest_grenzt_auf_eigenes_repo_ein(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

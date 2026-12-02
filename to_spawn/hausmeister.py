@@ -852,6 +852,7 @@ def _alle_ordner(
     wt_token = _WORKTREE_CACHE.set({})
     origin_token = _ORIGIN_BAEUME_CACHE.set({})
     ticket_token = _TICKET_DATEN_CACHE.set({})
+    slug_token = _ORIGIN_SLUG_CACHE.set({}) if _ist_windows() else None
     frist_token = _LAUF_FRIST.set(frist) if zeitlimit_s is not None else None
     try:
         try:
@@ -897,6 +898,8 @@ def _alle_ordner(
     finally:
         if frist_token is not None:
             _LAUF_FRIST.reset(frist_token)
+        if slug_token is not None:
+            _ORIGIN_SLUG_CACHE.reset(slug_token)
         _TICKET_DATEN_CACHE.reset(ticket_token)
         _ORIGIN_BAEUME_CACHE.reset(origin_token)
         _WORKTREE_CACHE.reset(wt_token)
@@ -1926,6 +1929,8 @@ _ORIGIN_BAEUME_CACHE: ContextVar[dict[str, tuple[str, dict[str, str], list[str]]
 _TICKET_DATEN_CACHE: ContextVar[dict[tuple[str, int], object] | None] = ContextVar(
     "hausmeister_ticket_daten_cache", default=None
 )
+#: #1003: Origin-Slug je Arbeitsordner innerhalb eines Windows-Rundgangs einmal lesen (``None`` = kein Cache).
+_ORIGIN_SLUG_CACHE: ContextVar[dict[str, str] | None] = ContextVar("hausmeister_origin_slug_cache", default=None)
 
 
 def _worktree_eintraege(repo: Path) -> list[_WorktreeEintrag]:
@@ -3434,6 +3439,19 @@ def _origin_slug(echt: Path) -> str:
     (``ext::…``, ``fd::…``): dort führt ein Befehl statt eines Servers die Sicherung aus.
     #254: Konfiguration nicht lesbar (z. B. git < 2.26 ohne ``--show-scope``) ⇒ ``""``.
     """
+    cache = _ORIGIN_SLUG_CACHE.get()
+    if cache is not None:
+        schluessel = _pfad_schluessel(echt)
+        if schluessel in cache:
+            return cache[schluessel]
+    slug = _origin_slug_lesen(echt)
+    if cache is not None:
+        cache[schluessel] = slug
+    return slug
+
+
+def _origin_slug_lesen(echt: Path) -> str:
+    """Liest den geprüften GitHub-Slug von ``origin`` direkt über ``git`` (#1003)."""
     roh = (_git_oder_none(echt, "config", "--get-all", "remote.origin.url") or "").splitlines()
     if len(roh) != 1:
         return ""
