@@ -269,7 +269,7 @@ def test_1026_scope_speicher_praefix_mit_und_ohne_systemd(monkeypatch: pytest.Mo
         swap_max="0",
         uid=1000,
         hat=lambda name: f"/usr/bin/{name}" if name == "systemd-run" else None,
-        bus_da=lambda pfad: str(pfad) == "/run/user/1000/bus",
+        bus_da=lambda pfad: pfad.as_posix() == "/run/user/1000/bus",
     )
     assert "systemd-run" in mit
     assert "--user" in mit and "--scope" in mit
@@ -322,16 +322,15 @@ def test_1026_cron_einrichten_setzt_speichergrenze(tmp_path: Path, monkeypatch: 
         ],
     )
     zustand = tmp_path / "zustand"
-    meldung = aufpasser.cron_einrichten(zustand, python="/usr/bin/python3", skript=Path("/opt/aufpasser.py"))
+    skript = Path("/opt/aufpasser.py")
+    meldung = aufpasser.cron_einrichten(zustand, python="/usr/bin/python3", skript=skript)
     assert "Cron eingerichtet:" in meldung
     zeile = gespeichert[-1].strip()
     assert "systemd-run --user --scope" in zeile
-    assert "-p MemoryMax=2G -p MemorySwapMax=0 -- /usr/bin/python3 /opt/aufpasser.py" in zeile
+    assert f"-p MemoryMax=2G -p MemorySwapMax=0 -- /usr/bin/python3 {skript}" in zeile
     assert zeile.endswith(aufpasser.CRON_MARKE)
     # Idempotent beim zweiten Aufruf
-    assert aufpasser.cron_einrichten(zustand, python="/usr/bin/python3", skript=Path("/opt/aufpasser.py")).startswith(
-        "Cron unverändert:"
-    )
+    assert aufpasser.cron_einrichten(zustand, python="/usr/bin/python3", skript=skript).startswith("Cron unverändert:")
 
 
 def test_1026_install_sh_aktualisiert_vorhandenen_aufpasser_cron() -> None:
