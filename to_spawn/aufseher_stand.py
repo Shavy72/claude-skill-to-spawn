@@ -797,14 +797,30 @@ _DIALOG_MENUE = re.compile(
 )
 #: Erste Menü-Auswahlzeile (z. B. ``❯ 1. Yes`` oder ``1. Yes``) als Rückfall-Grenze ohne ``Do you want to``.
 _DIALOG_ERSTE_OPTION = re.compile(r"^[>❯]?\s*1\.\s", re.IGNORECASE)
+#: Maximale Suchtiefe vor dem Rückfrage-Menü für Datei-Dialog-Kopfzeilen bei langen Diffs (#1031).
+_DIALOG_KOPF_ZEILEN = 40
 #: Werkzeug-Aufruf in einer Dialog-Zeile: ``Bash(...)``, ``Write(.env)``, ``mcp__x__deploy(...)``.
-_DIALOG_TOOL = re.compile(r"^([A-Za-z_][\w.-]*)\((.*)\)$")
+_DIALOG_TOOL = re.compile(r"^(mcp__[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_]*)\((.*)\)$")
 #: MCP-Werkzeugname auch ohne Klammern (z. B. Box-Kopfzeile ``mcp__vps__deploy``).
 _DIALOG_MCP = re.compile(r"\bmcp__[A-Za-z0-9_.-]+")
 #: Datei-Werkzeuge im Rückfrage-Dialog (Basis: :data:`erlaubt.WERKZEUGE_MIT_PFAD`).
 _DIALOG_DATEI_WERKZEUGE: frozenset[str] = erlaubt.WERKZEUGE_MIT_PFAD | frozenset({"Create", "Update", "Delete"})
 #: Box-Kopfzeilen eines Datei-Dialogs ohne ``Tool(...)``-Klammern (z. B. ``Write file``, ``Edit file``).
 _DIALOG_DATEI_KOPF = re.compile(r"^(?:Write|Edit|Create|Update|Read|Delete)\s+file\b", re.IGNORECASE)
+#: Datei-Rückfragezeile mit Zielpfad (z. B. ``Do you want to make this edit to .env?``).
+_DIALOG_DATEI_FRAGE = re.compile(
+    r"^Do you want to\s+(?:make this edit to|create|write(?:\s+to)?|overwrite|delete|modify|edit|update|read)\s+(.+?)\??$",
+    re.IGNORECASE,
+)
+#: Nicht-lesende MCP-Werkzeuge mit Dateibezug bzw. Befehlsausführung im Dialog (#1031).
+_DIALOG_MCP_DATEI = re.compile(r"(?:write|edit|read|file)", re.IGNORECASE)
+_DIALOG_MCP_PFAD_ARG = re.compile(r"\b(?:path|file|filename|filepath)\s*[:=]", re.IGNORECASE)
+_DIALOG_MCP_BEFEHL_TOOL = re.compile(r"(?:exec|shell|bash|run|cmd|terminal|script|eval)", re.IGNORECASE)
+_DIALOG_MCP_BEFEHL_ARG = re.compile(
+    r"""(?:^|[,{\s])['"]?(?:command|cmd|script|shell|code|bash|sh|args|argv|exec|input)['"]?\s*[:=]\s*(?:'([^']*)'|"((?:\\.|[^"\\])*)")""",
+    re.IGNORECASE,
+)
+_DIALOG_ZITAT = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 #: Führende Claude-Ausgabe-Einrückung ``⎿`` (samt optionalem Shell-Prompt ``$ ``) in Dialog-Zeilen.
 _DIALOG_AUSGABE_PRAEFIX = re.compile(r"^⎿\s*(?:\$\s+)?")
 
@@ -816,34 +832,94 @@ def _dialog_zeile_sauber(zeile: str) -> str:
     return _DIALOG_AUSGABE_PRAEFIX.sub("", sauber).strip()
 
 
+def _ist_lesendes_mcp(tool: str) -> bool:
+    """``True`` für explizit als rein lesend freigegebene MCP-Werkzeuge aus :mod:`to_spawn.erlaubt`."""
+    klein = tool.lower()
+    return klein in erlaubt.MCP_LESEND_NAMEN or klein.startswith(erlaubt.MCP_LESEND_PRAEFIXE)
+
+
+def _mcp_befehl_werte(tool: str, arg: str) -> list[str]:
+    """Entpackt Shell-/Ausführungs-Strings aus nicht-lesenden MCP-Argumenten für :func:`befugnis.handlung_klasse_2`."""
+    werte: list[str] = [arg]
+    if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "'\"":
+        innen = arg[1:-1].strip()
+        if innen:
+            werte.append(innen)
+    muster = _DIALOG_ZITAT if _DIALOG_MCP_BEFEHL_TOOL.search(tool) else _DIALOG_MCP_BEFEHL_ARG
+    for treffer in muster.finditer(arg):
+        wert = (treffer.group(1) if treffer.group(1) is not None else treffer.group(2)).strip()
+        if wert:
+            werte.append(wert)
+    return werte
+
+
 def _dialog_handlung(text: str) -> str | None:
     """Prüft nur Dialog-Zeilen VOR dem Rückfrage-Prompt/Menü gezielt über :func:`befugnis.handlung_klasse_2` (#1031)."""
-    saubere = [s for z in unbeaufsichtigt(text) if (s := _dialog_zeile_sauber(z)) and not _DIALOG_RAHMEN.fullmatch(s)]
+    saubere: list[str] = []
+    box_anfaenge: list[int] = []
+    for z in unbeaufsichtigt(text):
+        roh = aufpasser.ohne_farben(z).strip()
+        if roh.startswith("╭"):
+            box_anfaenge.append(len(saubere))
+        if (s := _dialog_zeile_sauber(z)) and not _DIALOG_RAHMEN.fullmatch(s):
+            saubere.append(s)
     if not saubere:
         return None
-    # Aktuellen (untersten) Prompt-/Menü-Block am Dialog-Ende ausklammern.
-    fenster = saubere[-(FRAGE_ZEILEN * 2) :]
+    # Aktuellen (untersten) Prompt-/Menü-Block am Dialog-Ende finden und ausklammern.
+    such_start = max(0, len(saubere) - FRAGE_ZEILEN * 2)
     prompt_idx = next(
-        (i for i in range(len(fenster) - 1, -1, -1) if fenster[i].lower().startswith("do you want to")),
+        (i for i in range(len(saubere) - 1, such_start - 1, -1) if saubere[i].lower().startswith("do you want to")),
         None,
     )
     if prompt_idx is None:
         prompt_idx = next(
-            (i for i in range(len(fenster) - 1, -1, -1) if _DIALOG_ERSTE_OPTION.match(fenster[i])),
+            (i for i in range(len(saubere) - 1, such_start - 1, -1) if _DIALOG_ERSTE_OPTION.match(saubere[i])),
             None,
         )
     if prompt_idx is not None:
-        vor_menue = [z for z in fenster[:prompt_idx] if not _DIALOG_MENUE.match(z)][-FRAGE_ZEILEN:]
+        vor_ende = prompt_idx
+        prompt_zeile = saubere[prompt_idx]
     else:
-        ende = len(fenster)
-        while ende > 0 and _DIALOG_MENUE.match(fenster[ende - 1]):
-            ende -= 1
-        vor_menue = [z for z in fenster[:ende] if not _DIALOG_MENUE.match(z)][-FRAGE_ZEILEN:]
+        vor_ende = len(saubere)
+        while vor_ende > such_start and _DIALOG_MENUE.match(saubere[vor_ende - 1]):
+            vor_ende -= 1
+        prompt_zeile = ""
+
+    # Größeres Dialog-Fenster bis Box-Anfang bzw. _DIALOG_KOPF_ZEILEN vor dem Menü (nicht über ein älteres Menü hinaus).
+    kopf_grenze = max(0, vor_ende - _DIALOG_KOPF_ZEILEN)
+    letzter_box = max((b for b in box_anfaenge if b < vor_ende), default=None)
+    if letzter_box is not None and letzter_box < kopf_grenze:
+        kopf_grenze = letzter_box
+    kopf_start = vor_ende
+    while kopf_start > kopf_grenze and not _DIALOG_MENUE.match(saubere[kopf_start - 1]):
+        kopf_start -= 1
+    kopf_fenster = saubere[kopf_start:vor_ende]
+    vor_menue = kopf_fenster[-FRAGE_ZEILEN:]
 
     befehle: list[str] = []
     werkzeuge: list[str] = []
     pfade: list[str] = []
     ist_datei_dialog = False
+
+    # Datei-Kopfzeilen und Datei-Werkzeuge im gesamten Dialog-Kopf-Fenster (auch bei langen Diffs > 6 Zeilen) erfassen.
+    for idx, zeile in enumerate(kopf_fenster):
+        if _DIALOG_DATEI_KOPF.match(zeile):
+            ist_datei_dialog = True
+            rest = _DIALOG_DATEI_KOPF.sub("", zeile).lstrip(" :").strip()
+            if rest:
+                pfade.append(rest)
+            elif idx + 1 < len(kopf_fenster):
+                pfade.append(kopf_fenster[idx + 1])
+            continue
+        treffer = _DIALOG_TOOL.match(zeile)
+        if treffer and treffer.group(1) in _DIALOG_DATEI_WERKZEUGE:
+            ist_datei_dialog = True
+            if arg := treffer.group(2).strip():
+                pfade.append(arg)
+
+    if prompt_zeile and (datei_frage := _DIALOG_DATEI_FRAGE.match(prompt_zeile)):
+        pfade.append(datei_frage.group(1).strip())
+
     for zeile in vor_menue:
         werkzeuge.extend(_DIALOG_MCP.findall(zeile))
         treffer = _DIALOG_TOOL.match(zeile)
@@ -856,35 +932,48 @@ def _dialog_handlung(text: str) -> str | None:
             elif tool in _DIALOG_DATEI_WERKZEUGE:
                 if arg:
                     pfade.append(arg)
-            elif arg and not tool.lower().startswith("mcp__"):
+            elif tool.lower().startswith("mcp__"):
+                if arg and not _ist_lesendes_mcp(tool):
+                    befehle.extend(_mcp_befehl_werte(tool, arg))
+                    if _DIALOG_MCP_DATEI.search(tool) or _DIALOG_MCP_PFAD_ARG.search(arg):
+                        pfade.append(arg)
+            elif arg:
                 befehle.append(arg)
             continue
         if _DIALOG_DATEI_KOPF.match(zeile):
             ist_datei_dialog = True
-            rest = _DIALOG_DATEI_KOPF.sub("", zeile).strip()
-            if rest:
-                pfade.append(rest)
             continue
-        if ist_datei_dialog:
-            pfade.append(zeile)
-        else:
+        if not ist_datei_dialog:
             befehle.append(zeile)
+
+    if befehle and any(_DIALOG_MCP_DATEI.search(w) and not _ist_lesendes_mcp(w) for w in werkzeuge):
+        pfade.extend(befehle)
+    if len(befehle) > 1:
+        block = "\n".join(befehle)
+        befehle.append(block)
+        fortgesetzt = re.sub(r"\\[ \t]*\n\s*", " ", block)
+        if fortgesetzt != block:
+            befehle.append(fortgesetzt)
     return befugnis.handlung_klasse_2(befehle=befehle, werkzeuge=werkzeuge, pfade=pfade)
 
 
 def _grund_kurz(zeile: str, grenze: int) -> str:
-    """Sperr-Grund auf höchstens ``grenze`` Zeichen kürzen; :data:`befugnis.HANDLUNG_KOPF` bleibt erhalten (#1031)."""
+    """Sperr-Grund auf höchstens ``grenze`` Zeichen kürzen; Sperrmarke bleibt erhalten (#1031)."""
     if len(zeile) <= grenze:
         return zeile
-    kopf = befugnis.HANDLUNG_KOPF
-    if zeile.startswith(kopf):
-        rest = zeile[len(kopf) :].strip()
-        platz = max(20, grenze - len(kopf) - 1)
+    if befugnis.hat_sperrmarke(zeile):
+        zeile = befugnis.mit_sperrmarke(zeile)
+        marke = next((m for m in befugnis._SPERRMARKEN if zeile.startswith(m)), befugnis.HANDLUNG_KOPF)
+        rest = zeile[len(marke) :].strip()
+        platz = grenze - len(marke) - 1
+        if platz <= 0:
+            return marke if len(marke) <= grenze else _kuerzen(marke, grenze)
         kern = _wortfenster_kurz(rest, platz) if rest else ""
         if len(kern) > platz:
             kern = _kuerzen(kern, platz)
-        return f"{kopf} {kern}".strip()
-    return _wortfenster_kurz(zeile, grenze)
+        return f"{marke} {kern}".strip()
+    kern = _wortfenster_kurz(zeile, grenze)
+    return kern if len(kern) <= grenze else _kuerzen(kern, grenze)
 
 
 def frage_im_text(text: str) -> str:
@@ -919,7 +1008,7 @@ def mit_grund(frage: str, grund: str | None) -> str:
     Sonst schnitte :func:`frage_kurz` den Grund weg oder eine Prosa-Frage verdeckte die Sperrmarke.
     """
     grund_sauber = frage_normalisieren(grund) if grund else ""
-    if not frage or not grund_sauber or befugnis.hat_sperrmarke(frage):
+    if not frage or not grund_sauber or befugnis.hat_sperrmarke(frage_kurz(frage)):
         return frage
     grund_kurz = _grund_kurz(grund_sauber, FRAGE_MAX // 2 - 3)
     rest = frage_kurz(frage, max(FRAGE_MAX - len(grund_kurz) - 3, 20))
@@ -957,7 +1046,7 @@ def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str
     if grund is None and text and aufpasser.rueckfrage(text):
         treffer = _dialog_handlung(text)
         if treffer is not None:
-            grund = treffer if befugnis.hat_sperrmarke(treffer) else f"{befugnis.HANDLUNG_KOPF} {treffer}"
+            grund = befugnis.mit_sperrmarke(treffer)
     return mit_grund(frage, grund), pruefung.bis
 
 

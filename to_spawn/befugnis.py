@@ -350,6 +350,14 @@ def hat_sperrmarke(*texte: object) -> bool:
     return False
 
 
+def mit_sperrmarke(text: str) -> str:
+    """Stellt :data:`HANDLUNG_KOPF` voran, solange ``text`` nicht mit einer Sperrmarke beginnt (#1031)."""
+    sauber = unicodedata.normalize("NFKC", text).strip()
+    if sauber.startswith(_SPERRMARKEN):
+        return sauber
+    return f"{HANDLUNG_KOPF} {sauber}".strip()
+
+
 def handlung_klasse_2(
     *,
     texte: Iterable[str] = (),

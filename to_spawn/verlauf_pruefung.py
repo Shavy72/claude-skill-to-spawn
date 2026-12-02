@@ -153,7 +153,7 @@ def _grund(e: dict[str, Any]) -> str | None:
     grund = erlaubt.unbekannt(e)
     if grund is None:
         return None
-    return grund if befugnis.hat_sperrmarke(grund) else f"{befugnis.HANDLUNG_KOPF} {grund}"
+    return befugnis.mit_sperrmarke(grund)
 
 
 def _zeit(e: dict[str, Any]) -> datetime | None:
@@ -224,7 +224,7 @@ def _rueckfall(ziel: str, q: Quellen) -> Pruefung:
     treffer = _erste_zeile(aufpasser.ohne_statuszeile(text))
     if treffer is None:
         return Pruefung(None, RUECKFALL)
-    grund = treffer if befugnis.hat_sperrmarke(treffer) else f"{befugnis.HANDLUNG_KOPF} {treffer}"
+    grund = befugnis.mit_sperrmarke(treffer)
     return Pruefung(grund, RUECKFALL)
 
 

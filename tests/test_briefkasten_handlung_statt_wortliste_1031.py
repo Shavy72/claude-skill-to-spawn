@@ -607,3 +607,244 @@ def test_mit_grund_bleibt_unter_frage_max_und_kappt_sperrmarke_nie(
     assert len(offene) == 1 and offene[0]["klasse"] == "2"
     assert befugnis.hat_sperrmarke(offene[0]["frage"]), offene[0]["frage"][:80]
     assert briefkasten.lesen("1700", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+# --- Fix-Runde 4 (#1031): Lange Datei-Diffs, Mehrzeilen-Bash/MCP, eingebettete Sperrmarke ---
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "╭──────────────────────────────────────────────────────╮\n"
+            "│ Edit file                                            │\n"
+            "│ /app/.env                                            │\n"
+            + "".join(f"│ {i:2d}  KEY_{i}=wert_{i}                                 │\n" for i in range(1, 12))
+            + "│ 12 -OLD=1                                            │\n"
+            "│ 13 +NEW=2                                            │\n"
+            "│ Do you want to make this edit to .env?               │\n"
+            "│ ❯ 1. Yes                                             │\n"
+            "│   2. Yes, allow all edits during this session        │\n"
+            "│   3. No                                              │\n"
+            "╰──────────────────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭──────────────────────────────────────────────────────╮\n"
+            "│ Edit file                                            │\n"
+            "│ /app/.env                                            │\n"
+            + "".join(f"│ {i:2d}  KEY_{i}=wert_{i}                                 │\n" for i in range(1, 13))
+            + "│ Do you want to proceed?                              │\n"
+            "│ ❯ 1. Yes                                             │\n"
+            "│   2. No                                              │\n"
+            "╰──────────────────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Write file\n"
+            "  /opt/config/secrets.yaml\n"
+            + "".join(f"  {i:2d}  zeile_{i}: ok\n" for i in range(1, 13))
+            + "Do you want to create secrets.yaml?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        ("  10 -ALT=1\n  11 +NEU=2\nDo you want to overwrite .env?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+    ],
+    ids=[
+        "box-edit-env-12-diff",
+        "box-edit-env-12-diff-generic-prompt",
+        "write-secrets-12-diff",
+        "prompt-overwrite-env",
+    ],
+)
+def test_dialog_datei_mit_langem_diff_auf_env_bleibt_klasse_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Edit/Write file auf .env/Secrets mit >= 10 Diff-Zeilen darf nicht als Klasse 3 durchrutschen."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1701, frage)
+    assert briefkasten.lesen("1701", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+def test_dialog_datei_mit_langem_diff_auf_harmloser_datei_bleibt_klasse_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1031: Harmloser Datei-Dialog mit >= 10 Diff-Zeilen bleibt Klasse 3."""
+    pane = (
+        "╭──────────────────────────────────────────────────────╮\n"
+        "│ Edit file                                            │\n"
+        "│ to_spawn/anleitung.py                                │\n"
+        + "".join(f"│ {i:2d}  zeile_{i} = 'ok'                                 │\n" for i in range(1, 13))
+        + "│ Do you want to make this edit to anleitung.py?       │\n"
+        "│ ❯ 1. Yes                                             │\n"
+        "│   2. No                                              │\n"
+        "╰──────────────────────────────────────────────────────╯\n"
+        "Esc to cancel\n"
+    )
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert frage
+    assert not befugnis.hat_sperrmarke(frage), frage
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "● Bash(python3 - <<'EOF'\n"
+            "  import subprocess\n"
+            "  subprocess.run(['ssh', 'prod', 'up'])\n"
+            "  EOF)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        ('● Bash(bash -c\n  "ssh prod")\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n'),
+        (
+            "╭──────────────────────────────────────────╮\n"
+            "│ Bash command                             │\n"
+            "│   git -C /repo \\                         │\n"
+            "│   push origin main                       │\n"
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● mcp__filesystem__write_file(path='/app/.env')\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● mcp__shell__exec(command='bash scripts/deploy.sh')\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=["heredoc-ssh", "multiline-bash-c-ssh", "backslash-git-push-main", "mcp-write-env", "mcp-shell-deploy"],
+)
+def test_dialog_mehrzeilige_bash_und_kritische_mcp_args_werden_klasse_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Mehrzeilige Bash-Befehle (Heredoc/bash -c/\\) und nicht-lesende MCP-Argumente sperren fail-closed."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1702, frage)
+    assert briefkasten.lesen("1702", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "╭──────────────────────────────────────────╮\n"
+            "│ Bash command                             │\n"
+            "│   git -C /repo \\                         │\n"
+            "│   push origin ticket/1031-welle62        │\n"
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        ("● mcp__github__get_issue(number=1031)\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        ("● mcp__graphify__query(command='ssh prod')\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        (
+            "● mcp__filesystem__write_file(path='to_spawn/anleitung.py')\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=["backslash-ticket-push", "mcp-github-get-issue", "mcp-lesend-graphify", "mcp-write-harmlos"],
+)
+def test_dialog_harmlose_mehrzeilen_und_lesende_mcp_bleiben_klasse_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Harmloser Mehrzeilen-Ticket-Push und lesende/harmlose MCP-Aufrufe bleiben Klasse 3."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert frage
+    assert not befugnis.hat_sperrmarke(frage), frage
+
+
+def test_eingebettete_sperrmarke_und_ueberlanges_token_bleiben_begrenzt_und_markiert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1031: Eingebettetes HANDLUNG_KOPF mitten in langer Zeile sowie überlanges Einzel-Token
+    verlieren die Sperrmarke nicht und sprengen weder _grund_kurz noch FRAGE_MAX."""
+    monkeypatch.delenv("TO_SPAWN_TICKET", raising=False)
+    grenze = aufseher_stand.FRAGE_MAX // 2 - 3
+    eingebettet = f"ssh prod --note '{befugnis.HANDLUNG_KOPF}' " + " ".join(f"arg{i}" for i in range(90)) + " live"
+    assert len(eingebettet) > grenze
+
+    # 1. verlauf_pruefung._grund stellt HANDLUNG_KOPF voran, wenn es nicht am Anfang steht.
+    eintrag = {
+        "type": "assistant",
+        "uuid": "a1",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": eingebettet}}],
+        },
+    }
+    grund_verlauf = verlauf_pruefung._grund(eintrag)
+    assert grund_verlauf is not None
+    assert grund_verlauf.startswith(befugnis.HANDLUNG_KOPF), grund_verlauf[:80]
+
+    # 2. verlauf_pruefung._rueckfall stellt HANDLUNG_KOPF ebenfalls voran, wenn es nur eingebettet vorkommt.
+    q_rueckfall = aufseher_stand.Quellen(
+        repo=tmp_path,
+        kinder=lambda _s: [],
+        tmux=lambda args: eingebettet if args[:1] == ["capture-pane"] else None,
+    )
+    pr_rueckfall = verlauf_pruefung._rueckfall("=spec-1:4", q_rueckfall)
+    assert pr_rueckfall.grund is not None
+    assert pr_rueckfall.grund.startswith(befugnis.HANDLUNG_KOPF), pr_rueckfall.grund[:80]
+
+    # 3. fenster_blick + Dialog mit eingebettetem HANDLUNG_KOPF + langem Ende -> Sperrmarke bleibt erhalten.
+    pane_eingebettet = (
+        f"● Bash({eingebettet} && bash scripts/deploy.sh)\n\n"
+        "Do you want to proceed?\n"
+        "❯ 1. Yes\n"
+        "  2. No\n"
+        "Esc to cancel\n"
+    )
+    q_dialog = _lesbare_session_quellen(tmp_path, monkeypatch, pane_eingebettet)
+    frage_dialog, _bis = aufseher_stand.fenster_blick("=spec-1:4", q_dialog, None)
+    assert len(frage_dialog) <= aufseher_stand.FRAGE_MAX, len(frage_dialog)
+    assert frage_dialog.startswith(befugnis.HANDLUNG_KOPF), frage_dialog[:80]
+    assert befugnis.hat_sperrmarke(aufseher_stand.frage_kurz(frage_dialog))
+
+    # 4. _grund_kurz direkt mit eingebettetem HANDLUNG_KOPF + langem Ende / überlangem Einzel-Token.
+    gekuerzt_eingebettet = aufseher_stand._grund_kurz(eingebettet, grenze)
+    assert len(gekuerzt_eingebettet) <= grenze, len(gekuerzt_eingebettet)
+    assert gekuerzt_eingebettet.startswith(befugnis.HANDLUNG_KOPF), gekuerzt_eingebettet[:80]
+
+    eingebettet_riese = f"vorsatz {befugnis.HANDLUNG_KOPF} https://example.com/{'a' * 500}/live"
+    gekuerzt_riese_marke = aufseher_stand._grund_kurz(eingebettet_riese, grenze)
+    assert len(gekuerzt_riese_marke) <= grenze, len(gekuerzt_riese_marke)
+    assert gekuerzt_riese_marke.startswith(befugnis.HANDLUNG_KOPF), gekuerzt_riese_marke[:80]
+
+    # 5. _grund_kurz Rückfall-Zweig (ohne Sperrmarke) mit überlangem Einzel-Token -> hart <= grenze.
+    riesen_token = f"https://example.com/{'b' * 500}/live"
+    gekuerzt_token = aufseher_stand._grund_kurz(riesen_token, grenze)
+    assert len(gekuerzt_token) <= grenze, len(gekuerzt_token)
+
+    # 6. mit_grund + frage_kurz + leiter.frage_einwerfen erhalten Sperrmarke durchgängig.
+    lange_frage = "Kontext " * 120 + "Passt das so?"
+    kombiniert = aufseher_stand.mit_grund(lange_frage, eingebettet_riese)
+    assert len(kombiniert) <= aufseher_stand.FRAGE_MAX, len(kombiniert)
+    assert befugnis.hat_sperrmarke(aufseher_stand.frage_kurz(kombiniert))
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1703, kombiniert)
+    assert briefkasten.lesen("1703", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
