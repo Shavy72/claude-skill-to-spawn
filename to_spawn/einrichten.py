@@ -36,6 +36,7 @@ from . import (
     arbeitsstand,
     config,
     gh,
+    github_lauf,
     konsole,
     manifest,
     pc_fenster,
@@ -45,6 +46,7 @@ from . import (
     starter,
     umzug,
 )
+from .pruef import adapter_py, pipeline_vorlage
 
 log = logging.getLogger("to_spawn.einrichten")
 
@@ -570,9 +572,68 @@ def _lege_aufpasser_aufgabe_an(ort: Ort) -> None:
         log.warning("Aufpasser-Aufgabe nicht angelegt: %s", fehler)
 
 
+#: Zielpfad des Abruf-Prüf-Workflows für neue Python-Repos (#1022).
+PRUEF_WORKFLOW_PFAD = Path(".github") / "workflows" / "pruef.yml"
+
+
+def _ist_python_github_repo(ort: Ort) -> bool:
+    return adapter_py.PythonAdapter().erkennt(ort.wurzel) and bool(gh.github_slug_aus_origin(ort.wurzel))
+
+
+def _hat_konfig_github_befehl(roh: dict) -> bool:
+    ort_daten = roh.get("ort_wahl")
+    if not isinstance(ort_daten, dict):
+        return False
+    return any(
+        str(ort_daten.get(schluessel) or "").strip()
+        for schluessel in ("github_befehl", "github_befehl_schnell", "github_befehl_komplett")
+    )
+
+
+def _pruefe_github_pruef(ort: Ort) -> Befund:
+    """Prüft Workflow ``.github/workflows/pruef.yml`` und ``ort_wahl.github_befehl`` für Python-Repos (#1022)."""
+    if not _ist_python_github_repo(ort):
+        return DA, "kein Python-GitHub-Repo — ohne pruef.yml-Standard"
+    wf_datei = ort.wurzel / PRUEF_WORKFLOW_PFAD
+    if not wf_datei.is_file():
+        return FEHLT, f"{PRUEF_WORKFLOW_PFAD.as_posix()} fehlt"
+    konfig_datei = _konfig_datei(ort)
+    try:
+        roh = setup.lies_roh(konfig_datei)
+    except setup.KonfigUnlesbar:
+        return LUECKE, "Konfig unlesbar"
+    if roh is None:
+        return FEHLT, "Konfig fehlt"
+    if _hat_konfig_github_befehl(roh):
+        return DA, f"{PRUEF_WORKFLOW_PFAD.as_posix()} + ort_wahl.github_befehl"
+    if _getrackt(ort.wurzel, konfig_datei):
+        return DA, f"{PRUEF_WORKFLOW_PFAD.as_posix()} (getrackte Konfig unverändert)"
+    return FEHLT, "ort_wahl.github_befehl fehlt"
+
+
+def _lege_github_pruef_an(ort: Ort) -> None:
+    if not _ist_python_github_repo(ort):
+        return
+    wf_datei = ort.wurzel / PRUEF_WORKFLOW_PFAD
+    if not wf_datei.exists():
+        _schreib_schutz(ort.wurzel, wf_datei)
+        wf_datei.parent.mkdir(parents=True, exist_ok=True)
+        wf_datei.write_text(pipeline_vorlage.pruef_dispatch_yaml(repo=ort.wurzel), encoding="utf-8")
+    konfig_datei = _konfig_datei(ort)
+    roh = setup.lies_roh(konfig_datei)
+    if roh is None or _getrackt(ort.wurzel, konfig_datei) or _hat_konfig_github_befehl(roh):
+        return
+    ort_daten = roh.setdefault("ort_wahl", {})
+    if isinstance(ort_daten, dict):
+        ort_daten["github_befehl"] = github_lauf.STANDARD_GITHUB_BEFEHL
+        _schreib_schutz(ort.wurzel, konfig_datei)
+        setup._schreibe_atomar(konfig_datei, roh)
+
+
 _BAUSTEINE: list[Baustein] = [
     Baustein("konfig", 1, _pruefe_konfig, _lege_konfig_an),
     Baustein("worktree_basis", 1, _pruefe_worktree_basis, _lege_worktree_basis_an),
+    Baustein("github_pruef", 1, _pruefe_github_pruef, _lege_github_pruef_an),
     Baustein("manifest", 1, _pruefe_manifest, _lege_manifest_an),
     Baustein("gitignore", 1, _pruefe_gitignore, _lege_gitignore_an),
     Baustein("checkpoint_label", 2, _pruefe_label, _lege_label_an),

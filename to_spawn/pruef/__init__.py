@@ -263,6 +263,8 @@ def pruefen(
     ort_art: ort_wahl.LaufArt = "gross" if art == "komplett" else "klein"
     wahl = ort_wahl.entscheiden(konfig, art=ort_art, repo=repo)
     eigen = pruefplan.befehl(konfig, art) if art is not None else None
+    ort_genutzt = wahl.ort
+    ort_grund = wahl.grund
     if wahl.ort == ort_wahl.ORT_GITHUB:
         gh_befehl = ort_wahl.github_befehl_fuer(konfig, art or "schnell")
         if not gh_befehl:
@@ -286,7 +288,19 @@ def pruefen(
             _schreibe(repo, zeile, art, warnung)
             return Urteil(leiter.GATE_FEHLER, zeile)
         with temp_ordner.lauf(repo, von="pruef"):
-            liste = [leiter.eigener_befehl(repo, gh_befehl, art or "schnell")]
+            gh_stufe = leiter.eigener_befehl(repo, gh_befehl, art or "schnell")
+        if gh_stufe.ergebnis == leiter.GATE_FEHLER:
+            hinweis = f"GitHub-Lauf meldete Gate-Fehler ({gh_stufe.grund}) — Rückfall auf lokal"
+            log.warning("Hinweis: %s", hinweis)
+            ort_genutzt = ort_wahl.ORT_LOKAL
+            ort_grund = hinweis
+            with temp_ordner.lauf(repo, von="pruef"):
+                if eigen:
+                    liste = [leiter.eigener_befehl(repo, eigen, art)]
+                else:
+                    liste = leiter.stufen(repo, _ADAPTER, basis_sha, art)
+        else:
+            liste = [gh_stufe]
     else:
         with temp_ordner.lauf(repo, von="pruef"):
             if eigen:
@@ -339,8 +353,8 @@ def pruefen(
         push_zeit=push_zeit,
         weg=weg,
     )
-    zeile["ort"] = wahl.ort
-    zeile["ort_grund"] = wahl.grund
+    zeile["ort"] = ort_genutzt
+    zeile["ort_grund"] = ort_grund
     _schreibe(repo, zeile, art, warnung)
     cache.merke(schluessel, zeile)
     return Urteil(exit_code, zeile)

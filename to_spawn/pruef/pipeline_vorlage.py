@@ -508,6 +508,191 @@ def eigenanschluss_yaml(workflow_ref: str = "./.github/workflows/pipeline-stufe-
     )
 
 
+def erkenne_python_version(repo: Path | None, standard: str = "3.13") -> str:
+    """Liest die Python-Version aus ``.python-version`` oder ``pyproject.toml`` (Fallback: ``standard``)."""
+    if repo is None:
+        return standard
+    py_ver_datei = repo / ".python-version"
+    if py_ver_datei.is_file():
+        try:
+            treffer = re.search(r"(\d+\.\d+)", py_ver_datei.read_text(encoding="utf-8", errors="replace"))
+            if treffer:
+                return treffer.group(1)
+        except OSError:
+            pass
+    pyproject = repo / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        m = re.search(r'requires-python\s*=\s*["\'][^"\']*?(\d+\.\d+)', text)
+        if m:
+            return m.group(1)
+    return standard
+
+
+def _erkenne_anforderungen(repo: Path | None) -> str:
+    """Ermittelt eine passende pip-Abhängigkeitsdatei im Repo (sonst leer)."""
+    if repo is None:
+        return ""
+    for kandidat in ("requirements-dev.txt", "tests/requirements.txt", "requirements.txt"):
+        if (repo / kandidat).is_file():
+            return kandidat
+    return ""
+
+
+def pruef_dispatch_yaml(
+    *,
+    repo: Path | None = None,
+    python_version: str = "",
+    apt_pakete: str = "",
+    anforderungen: str = "",
+    test_pfade: str = "tests",
+) -> str:
+    """Erzeugt eine ``workflow_dispatch``-Vorlage (``.github/workflows/pruef.yml``) für ``github_lauf`` (#1022).
+
+    Enthält ``workflow_dispatch`` mit den Eingaben ``sha`` und ``teile``, Matrix-Teile,
+    Python-Version laut Repo, Hook für apt-Pakete (z. B. ``ffmpeg``) und ``pip``-Cache.
+    """
+    py_ver = python_version.strip() or erkenne_python_version(repo)
+    req_pfad = anforderungen.strip() or _erkenne_anforderungen(repo)
+    cache_pfad_zeile = f'          cache-dependency-path: "{req_pfad}"\n' if req_pfad else ""
+    install_schritt = (
+        f'          python -m pip install -r "{req_pfad}" pytest\n'
+        if req_pfad
+        else "          if [ -f pyproject.toml ]; then python -m pip install -e .; fi\n"
+        "          python -m pip install pytest\n"
+    )
+    return (
+        "# Prüfen auf Abruf über GitHub Actions (#1022 — to_spawn.github_lauf).\n"
+        f"{kopf_doku_kommentar()}"
+        "name: Pruef (Abruf)\n"
+        "\n"
+        "on:\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      sha:\n"
+        '        description: "Commit-SHA, der geprüft werden soll (leer = Branch-HEAD)."\n'
+        "        required: false\n"
+        '        default: ""\n'
+        "        type: string\n"
+        "      teile:\n"
+        '        description: "Anzahl paralleler Matrix-Teile (>= 1)."\n'
+        "        required: false\n"
+        '        default: "2"\n'
+        "        type: string\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "\n"
+        "env:\n"
+        "  # Hook für repo-spezifische Systempakete (z. B. 'ffmpeg'), leer = übersprungen.\n"
+        f"  APT_PAKETE: {_yaml_skalar(apt_pakete.strip())}\n"
+        "\n"
+        "jobs:\n"
+        "  plan:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    outputs:\n"
+        "      teile: ${{ steps.matrix.outputs.teile }}\n"
+        "    steps:\n"
+        "      - id: matrix\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          TEILE: ${{ inputs.teile }}\n"
+        "        run: |\n"
+        '          python3 -c \'import json, os; n = max(1, int(os.environ.get("TEILE") or "2")); print("teile=" + json.dumps(list(range(1, n + 1))))\' >> "$GITHUB_OUTPUT"\n'
+        "\n"
+        "  pruef:\n"
+        "    name: pruef (Teil ${{ matrix.teil }})\n"
+        "    needs: plan\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 30\n"
+        "    strategy:\n"
+        "      fail-fast: false\n"
+        "      matrix:\n"
+        "        teil: ${{ fromJson(needs.plan.outputs.teile) }}\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "\n"
+        "      - name: Commit-SHA prüfen\n"
+        "        if: ${{ inputs.sha != '' }}\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          SOLL_SHA: ${{ inputs.sha }}\n"
+        "        run: |\n"
+        '          IST_SHA="$(git rev-parse HEAD)"\n'
+        '          if [ "$IST_SHA" != "$SOLL_SHA" ]; then\n'
+        '            echo "Unerwarteter Stand: $IST_SHA != $SOLL_SHA" >&2\n'
+        "            exit 1\n"
+        "          fi\n"
+        "\n"
+        "      - uses: actions/setup-python@v5\n"
+        "        with:\n"
+        f"          python-version: {_yaml_skalar(py_ver)}\n"
+        "          cache: pip\n"
+        f"{cache_pfad_zeile}"
+        "\n"
+        "      - name: apt-Pakete installieren (Hook)\n"
+        "        if: ${{ env.APT_PAKETE != '' }}\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        "          sudo apt-get update -q\n"
+        "          # Wort-Aufteilung gewollt (leerzeichengetrennte Paketliste)\n"
+        "          sudo apt-get install -y -q $APT_PAKETE\n"
+        "\n"
+        "      - name: Abhängigkeiten installieren\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        "          python -m pip install --upgrade pip\n"
+        f"{install_schritt}"
+        "\n"
+        "      - name: pytest (Matrix-Teil)\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          TEIL: ${{ matrix.teil }}\n"
+        "          TEILE: ${{ inputs.teile }}\n"
+        f"          TEST_PFADE: {_yaml_skalar(test_pfade.strip() or 'tests')}\n"
+        "        run: |\n"
+        "          python - <<'PY'\n"
+        "          import os, pathlib, subprocess, sys\n"
+        '          teil = max(1, int(os.environ.get("TEIL") or "1"))\n'
+        '          teile = max(1, int(os.environ.get("TEILE") or "1"))\n'
+        '          wurzeln = [pathlib.Path(p) for p in os.environ.get("TEST_PFADE", "tests").split() if p]\n'
+        '          dateien = sorted({str(p) for w in wurzeln if w.exists() for p in w.rglob("test_*.py")})\n'
+        "          auswahl = [d for idx, d in enumerate(dateien) if (idx % teile) == (teil - 1)]\n"
+        "          if not auswahl:\n"
+        '              print(f"Teil {teil}/{teile}: keine Testdateien")\n'
+        "              sys.exit(0)\n"
+        '          sys.exit(subprocess.call([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *auswahl]))\n'
+        "          PY\n"
+    )
+
+
+def pruefe_pruef_dispatch_text(text: str) -> list[str]:
+    """Prüft den YAML-Text einer ``pruef.yml``-Abruf-Vorlage rein mit der Standardbibliothek (#1022)."""
+    befunde: list[str] = []
+    if _VERBOTENES_PLUGIN in text.lower():
+        befunde.append(f"verbotenes Plugin {_VERBOTENES_PLUGIN!r} gefunden")
+    if not re.search(r"(?m)^  workflow_dispatch:\s*$", text):
+        befunde.append("Auslöser 'workflow_dispatch:' fehlt")
+    if "pull_request_target" in text:
+        befunde.append("verbotener Auslöser 'pull_request_target' gefunden")
+    if not re.search(r"(?m)^permissions:\s*$", text) or "contents: read" not in text:
+        befunde.append("minimale Berechtigung 'permissions: contents: read' fehlt")
+    if not re.search(r"(?m)^      sha:\s*$", text):
+        befunde.append("Eingabe 'sha' fehlt")
+    if not re.search(r"(?m)^      teile:\s*$", text):
+        befunde.append("Eingabe 'teile' fehlt")
+    if "matrix:" not in text:
+        befunde.append("Matrix-Konfiguration ('matrix:') fehlt")
+    if "cache: pip" not in text:
+        befunde.append("pip-Cache ('cache: pip') fehlt")
+    if "apt-get" not in text:
+        befunde.append("Hook für apt-Pakete ('apt-get') fehlt")
+    return befunde
+
+
 def pruefe_vorlage_text(text: str) -> list[str]:
     """Prüft den YAML-Text einer Stufe-0+1-Vorlage rein mit der Standardbibliothek."""
     befunde: list[str] = []
@@ -850,13 +1035,22 @@ def _parser() -> argparse.ArgumentParser:
     )
     p1.add_argument("--json", dest="als_json", action="store_true", help="Ergebnis als JSON ausgeben")
 
-    pv = unter.add_parser("vorlage", help="workflow_call-Vorlage oder Eigenanschluss ausgeben bzw. prüfen.")
+    pv = unter.add_parser(
+        "vorlage", help="workflow_call-Vorlage, Abruf-Vorlage (pruef) oder Eigenanschluss ausgeben bzw. prüfen."
+    )
     pv.add_argument(
         "--stufe",
-        choices=("0-1", "2", "3", "nachtrunde"),
+        choices=("0-1", "2", "3", "nachtrunde", "pruef"),
         default="0-1",
-        help="Zielstufe der Vorlage (Standard: 0-1)",
+        help="Zielstufe der Vorlage (Standard: 0-1; 'pruef' = workflow_dispatch-Vorlage für github_lauf)",
     )
+    pv.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Optionaler Repo-Ordner für Python-Version/Anforderungen (nur --stufe pruef)",
+    )
+    pv.add_argument("--apt-pakete", default="", help="Optionale apt-Pakete für --stufe pruef (z. B. 'ffmpeg')")
     pv.add_argument("--eigenanschluss", action="store_true", help="Eigenanschluss-Workflow statt Vorlage ausgeben")
     pv.add_argument("--ausgabe", type=Path, default=None, help="Zieldatei zum Schreiben der Vorlage")
     pv.add_argument("--pruefen", type=Path, default=None, help="Bestehende YAML-Vorlage gegen Vertrag prüfen")
@@ -911,14 +1105,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.pruefen.is_file():
                 sys.stderr.write(f"Vorlage fehlt: {args.pruefen}\n")
                 return 2
-            befunde = pruefe_vorlage_text(args.pruefen.read_text(encoding="utf-8"))
+            pruefer = pruefe_pruef_dispatch_text if args.stufe == "pruef" else pruefe_vorlage_text
+            befunde = pruefer(args.pruefen.read_text(encoding="utf-8"))
             if befunde:
                 for befund in befunde:
                     sys.stderr.write(f"- {befund}\n")
                 return 1
             sys.stdout.write(f"Vorlage sauber: {args.pruefen}\n")
             return 0
-        text = eigenanschluss_yaml() if args.eigenanschluss else vorlage_yaml()
+        if args.stufe == "pruef":
+            text = pruef_dispatch_yaml(repo=args.repo, apt_pakete=args.apt_pakete)
+        else:
+            text = eigenanschluss_yaml() if args.eigenanschluss else vorlage_yaml()
         if args.ausgabe is not None:
             args.ausgabe.parent.mkdir(parents=True, exist_ok=True)
             args.ausgabe.write_text(text, encoding="utf-8")

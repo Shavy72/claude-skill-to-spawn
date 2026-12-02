@@ -77,6 +77,21 @@ starts — all three live in `.to-spawn/config.json` under `speicher`. Full mean
 (exit 5), not a slower start. The nest adds swap sized to RAM (min 8 GiB) and runs the tmux
 server as `tmux-bau.service` with `OOMScoreAdjust=-900`, so the kernel kills it last.
 
+## Ort-Wahl GitHub (#1022)
+
+Sobald in `.to-spawn/config.json` ein `ort_wahl.github_befehl` (oder `_schnell` / `_komplett`)
+konfiguriert ist, wählt die Ort-Wahl immer **GitHub Actions** als Standard — unabhängig vom freien
+RAM, damit auf dem Bau-Server Speicher für parallele Bau-Sessions frei bleibt. Der Standard-Aufruf
+`python -m to_spawn.github_lauf --workflow pruef.yml [--teile K] [--frist-min N]` pusht `HEAD` auf
+`pruef/<sha7>` (nie `ticket/*`), startet den `workflow_dispatch`-Lauf, wartet mit eigener Frist,
+gibt bei Rot die letzten 80 Zeilen aus `gh run view --log-failed` aus und löscht `pruef/<sha7>`
+im `finally` immer wieder. Meldet GitHub einen Infrastruktur-Fehler (nicht erreichbar, Login,
+Kontingent, Frist — Exit `75`), macht `leiter.eigener_befehl` daraus einen `GATE_FEHLER` und der
+Prüflauf fällt mit Hinweis-Zeile auf **lokal** zurück; bei echtem Rot (Exit `1`) gibt es keinen
+lokalen Zweitversuch. Neue Python-Repos erhalten `.github/workflows/pruef.yml` (Vorlage über
+`python -m to_spawn.pruef.pipeline_vorlage vorlage --stufe pruef`) und `ort_wahl.github_befehl`
+automatisch bei der Einrichtung; Repos ohne Workflow bleiben beim bisherigen Verhalten.
+
 ## Hard rules (learned the expensive way)
 
 - **Never kill `bau.py` without reading `sessions <S>` first.** Only state `waiting` may be killed. A killed `bau.py` leaves its Claude child orphaned; restarting creates a duplicate session on the same worktree.
