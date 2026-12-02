@@ -592,6 +592,18 @@ def _lauf(
         gh_befehl = ort_wahl.github_befehl_fuer(konfig, "komplett")
         if gh_befehl:
             stufe = leiter.eigener_befehl(klon, gh_befehl, "komplett", zeitgrenze_s, ticket=spec)
+            if stufe.ergebnis == leiter.GATE_FEHLER:
+                hinweis = f"GitHub-Lauf meldete Gate-Fehler ({stufe.grund}) — Rückfall auf lokal"
+                log.warning("komplett_lauf: Hinweis: %s", hinweis)
+                wahl = ort_wahl.WahlErgebnis(
+                    ort=ort_wahl.ORT_LOKAL,
+                    grund=hinweis,
+                    messungen=wahl.messungen,
+                    schwelle=wahl.schwelle,
+                    fallback_lokal=True,
+                    empfohlen=ort_wahl.ORT_GITHUB,
+                )
+                stufe = leiter.eigener_befehl(klon, befehl, "komplett", zeitgrenze_s, ticket=spec)
         else:
             text = (
                 f"Ort-Wahl: github ({wahl.grund}) — Komplett-Prüfung auf GitHub Actions laufen lassen "

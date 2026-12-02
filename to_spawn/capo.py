@@ -55,7 +55,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import (
     auswahl,
@@ -65,6 +65,7 @@ from . import (
     config,
     fehlermeldung,
     gh,
+    halt,
     komplett_lauf,
     konsole,
     melder,
@@ -72,6 +73,7 @@ from . import (
     prozessbaum,
     schliess_pruefer,
     sitzung_env,
+    speicher,
     staging_schalter,
     starter,
     ticket_zustand,
@@ -154,6 +156,12 @@ REGEL_VORFALL: dict[str, tuple[str, str, str, str]] = {
         "Ticket wieder offen, aber niemand baut weiter",
         "Folge-Runden-Grenze erreicht — capo startet keine neue Runde (#284)",
         "Ein Mensch prüft das Ticket und baut von Hand weiter",
+    ),
+    "oom_neustart_grenze": (
+        "infra",
+        "Ticket bricht wiederholt durch Speichermangel (OOM-Kill) ab",
+        "OOM-Neustart-Grenze erreicht — capo startet das Ticket nicht noch einmal (#1024)",
+        "Speicherlast auf dem Rechner prüfen und das Ticket nach Entlastung von Hand fortsetzen",
     ),
     "checkpoint_offen": (
         "mensch",
@@ -1432,6 +1440,333 @@ def _folge_runde(
     return [f"#{n} Folge-Runde gestartet ({weg}, {schon + 1}/{grenze}) — Auftrag: {_kurz(grund)}"]
 
 
+# --- OOM-Neustart nach Speichermangel-Abbruch (#1024) ---------------------------
+
+#: Höchstzahl automatischer OOM-Neustarts je Ticket (Vorgabe, ``waechter.oom_neustarts_max``).
+OOM_NEUSTARTS_MAX = 2
+
+#: Exit-Codes für OOM-Kill / Speichermangel- oder Fremd-Abbruch (Linux + Windows).
+#: - Linux: 137 (128 + SIGKILL), -9 (unnormiertes SIGKILL).
+#: - Windows: STATUS_NO_MEMORY (0xC0000017), STATUS_COMMITMENT_LIMIT (0xC000012D),
+#:   STATUS_STACK_OVERFLOW (0xC00000FD), STATUS_CONTROL_C_EXIT (0xC000013A),
+#:   DBG_TERMINATE_PROCESS (0x40010004) — je unsigned und signed 32-Bit.
+OOM_EXIT_CODES: frozenset[int] = frozenset(
+    {
+        137,
+        -9,
+        0xC0000017,  # 3221225495 STATUS_NO_MEMORY
+        -1073741801,
+        0xC000012D,  # 3221225773 STATUS_COMMITMENT_LIMIT
+        -1073741523,
+        0xC00000FD,  # 3221225725 STATUS_STACK_OVERFLOW
+        -1073741571,
+        0xC000013A,  # 3221225786 STATUS_CONTROL_C_EXIT
+        -1073741510,
+        0x40010004,  # 1073807364 DBG_TERMINATE_PROCESS
+    }
+)
+
+#: Labels, bei denen kein automatischer OOM-Neustart erfolgt (zusätzlich zu Checkpoint/BAU_SPERR_LABELS).
+_OOM_STOPP_LABELS: frozenset[str] = frozenset({"ready-for-human", "needs-info"})
+
+#: Exit-Zeile aus :func:`bau_startzeile` bzw. ``skripte/bau.py`` (Windows) in ``fenster_<N>.log``.
+_FENSTER_EXIT_MUSTER = re.compile(r"^(?P<zeit>\S+)\s+bau\.py\s+#(?P<ticket>\d+)\s+Exit\s+(?P<code>-?\d+)\b")
+
+#: Text-Hinweise auf OOM-Kill im Fenster-Log (z. B. systemd-Scope-Ausgabe oder Laufzeit-Fehler).
+_OOM_TEXT_MUSTER = re.compile(r"(?:killed by the oom killer|oom-kill\b|out of memory)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class OomBefund:
+    """Erkannter OOM-/Speichermangel-Abbruch eines Tickets aus ``fenster_<N>.log`` (#1024)."""
+
+    ticket: int
+    kennung: str
+    grund: str
+    exit_code: int | None = None
+    zeit: datetime | None = None
+
+
+@dataclass(frozen=True)
+class OomEntscheidung:
+    """Reines Urteil für den OOM-Neustart eines offenen Tickets (#1024)."""
+
+    aktion: Literal["keine", "warten", "neustart", "grenze"]
+    grund: str
+
+
+def ist_oom_exit(code: int) -> bool:
+    """``True``, wenn ``code`` ein OOM-Kill oder Windows-Speicher-/Fremd-Abbruch ist (#1024)."""
+    return code in OOM_EXIT_CODES
+
+
+def oom_neustarts_max(waechter: dict[str, Any]) -> int:
+    """``waechter.oom_neustarts_max``; fehlt der Wert, gilt :data:`OOM_NEUSTARTS_MAX`."""
+    roh = waechter.get("oom_neustarts_max")
+    if roh is None or (isinstance(roh, str) and not roh.strip()):
+        return OOM_NEUSTARTS_MAX
+    try:
+        wert = int(roh)
+    except (TypeError, ValueError):
+        log.warning(
+            "waechter.oom_neustarts_max=%r ist keine Zahl — nehme %s.",
+            roh,
+            OOM_NEUSTARTS_MAX,
+        )
+        return OOM_NEUSTARTS_MAX
+    return max(wert, 0)
+
+
+def letzter_oom_befund(repo: Path, ticket: int) -> OomBefund | None:
+    """Jüngster OOM-/Abbruch-Befund von ``ticket`` aus :func:`fenster_log` (#1024).
+
+    Folgt nach einem früheren OOM-Abbruch ein regulärer anderer Exit (z. B. ``Exit 1`` oder
+    ``Exit 5``), zählt der jüngste Ausgang — dann liefert die Funktion ``None``.
+    """
+    pfad = fenster_log(repo, ticket)
+    try:
+        zeilen = pfad.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    fund: OomBefund | None = None
+    for idx, zeile in enumerate(zeilen):
+        treffer = _FENSTER_EXIT_MUSTER.match(zeile.strip())
+        if treffer and int(treffer.group("ticket")) == ticket:
+            code = int(treffer.group("code"))
+            stempel = treffer.group("zeit")
+            if ist_oom_exit(code):
+                fund = OomBefund(
+                    ticket=ticket,
+                    kennung=f"oom|{ticket}|{stempel}|{code}",
+                    grund=f"Exit {code}",
+                    exit_code=code,
+                    zeit=_zeit(stempel),
+                )
+            else:
+                fund = None
+            continue
+        if _OOM_TEXT_MUSTER.search(zeile):
+            fp = hashlib.sha256(zeile.strip().encode("utf-8")).hexdigest()[:12]
+            fund = OomBefund(
+                ticket=ticket,
+                kennung=f"oom|{ticket}|text|{idx}|{fp}",
+                grund="OOM-Kill im Log",
+            )
+    return fund
+
+
+def oom_neustart_entscheide(
+    *,
+    befund: OomBefund | None,
+    erledigt: set[str],
+    laeuft: str,
+    gesperrt_grund: str,
+    platz_frei: bool,
+    speicher_grund: str,
+    schon: int,
+    grenze: int,
+) -> OomEntscheidung:
+    """Reine Entscheidungslogik für den OOM-Neustart eines offenen Tickets (#1024)."""
+    if befund is None:
+        return OomEntscheidung("keine", "kein OOM-Befund")
+    if befund.kennung in erledigt:
+        return OomEntscheidung("keine", "OOM-Befund bereits behandelt")
+    if gesperrt_grund:
+        return OomEntscheidung("keine", gesperrt_grund)
+    if laeuft:
+        return OomEntscheidung("keine", f"läuft bereits ({laeuft})")
+    if schon >= grenze:
+        return OomEntscheidung("grenze", f"OOM-Neustart-Grenze erreicht ({schon}/{grenze})")
+    if not platz_frei:
+        return OomEntscheidung("warten", speicher_grund or "Speicher knapp")
+    return OomEntscheidung("neustart", f"{befund.grund}, Neustart {schon + 1}/{grenze}")
+
+
+def _oom_laeuft_noch(
+    ticket: int,
+    fenster: list[str] | None,
+    wt_zeit: float | None,
+    jetzt: datetime,
+    befund: OomBefund,
+) -> str:
+    """Prüft, ob ``ticket`` nach einem OOM-Befund noch/wieder läuft (Linux/tmux und Windows/lokal)."""
+    if fenster is not None:
+        return laeuft_noch(ticket, fenster, wt_zeit, jetzt)
+    try:
+        aktiv = prozessbaum.ticket_bau_prozesse(prozessbaum.prozesse(), tickets=[ticket])
+    except (OSError, RuntimeError) as fehler:
+        log.warning("#%s: Prozessliste für OOM-Prüfung nicht lesbar (%s) — nutze Worktree-Spur.", ticket, fehler)
+        aktiv = {}
+    if ticket in aktiv:
+        return f"Prozess »bau {ticket}«"
+    if befund.zeit is not None and wt_zeit is not None and befund.zeit.timestamp() >= wt_zeit - 2.0:
+        return ""
+    return laeuft_noch(ticket, None, wt_zeit, jetzt)
+
+
+def _oom_neustart(
+    repo: Path,
+    konfig: dict[str, Any],
+    gh_repo: str,
+    spec: int,
+    n: int,
+    issue: dict[str, Any],
+    erledigt: set[str],
+    oom_neustarts: dict[str, int],
+    *,
+    checkpoint: str,
+    wt_zeit: float | None,
+    jetzt: datetime,
+    dry_run: bool,
+    gelernt: list[vorfall.Vorfall],
+) -> tuple[list[str], bool]:
+    """Startet ein nach OOM-Kill gestorbenes Ticket neu, sobald das Speicher-Gate frei ist (#1024).
+
+    Rückgabe: ``(aktionszeilen, behandelt)``. Bei vollem Speicher wartet das Ticket ohne den
+    Zähler zu erhöhen; nach ``waechter.oom_neustarts_max`` Neustarts meldet der Aufseher im
+    Bau-Log (``hindernis_gemeldet``) und über :func:`_melde`.
+    """
+    befund = letzter_oom_befund(repo, n)
+    if befund is None or befund.kennung in erledigt:
+        return [], False
+
+    gesperrt_grund = ""
+    labels = label_namen(issue)
+    if checkpoint in labels or OK_LABEL in labels or (labels & _OOM_STOPP_LABELS):
+        gesperrt_grund = "Stopp-/Checkpoint-Label"
+    elif not ticket_zustand.bau_startbar(issue, repo=repo):
+        gesperrt_grund = ticket_zustand.wortlaut(issue)
+    elif halt.pruefen(repo, aufheben=False) is not None:
+        gesperrt_grund = "Spec angehalten"
+
+    from . import tmux_aufruf
+
+    sitzung, fremd = tmux_aufruf.sitzung_aufloesen(repo, spec)
+    if fremd:
+        log.warning("OOM-Neustart für #%s verweigert: %s", n, fremd)
+        return [f"#{n} OOM-Neustart verweigert: {fremd}"], False
+    fenster = _fenster_fuer_sitzung(spec, sitzung)
+    laeuft = _oom_laeuft_noch(n, fenster, wt_zeit, jetzt, befund)
+
+    if not gesperrt_grund and not laeuft:
+        blocker = gh.blocked_by(gh_repo, str(n))
+        if blocker is None:
+            return [f"#{n} FEHLER: Blocker nicht lesbar — OOM-Neustart zurückgehalten"], False
+        if not all(isinstance(b, dict) and b.get("state") for b in blocker):
+            return [f"#{n} FEHLER: Blocker-Format unbekannt — OOM-Neustart zurückgehalten"], False
+        if any(not ticket_zustand.fertig_gebaut(b) for b in blocker):
+            gesperrt_grund = "offene Blocker"
+
+    waechter = konfig.get("waechter", {}) if isinstance(konfig.get("waechter"), dict) else {}
+    grenze = oom_neustarts_max(waechter)
+    schon = int(oom_neustarts.get(str(n), 0) or 0)
+    if not gesperrt_grund and not laeuft and schon < grenze:
+        frei, speicher_grund = speicher.platz_frei(konfig, sitzung=sitzung if fenster is not None else None)
+    else:
+        frei, speicher_grund = True, ""
+
+    entscheidung = oom_neustart_entscheide(
+        befund=befund,
+        erledigt=erledigt,
+        laeuft=laeuft,
+        gesperrt_grund=gesperrt_grund,
+        platz_frei=frei,
+        speicher_grund=speicher_grund,
+        schon=schon,
+        grenze=grenze,
+    )
+    if entscheidung.aktion == "keine":
+        return [], False
+    if entscheidung.aktion == "warten":
+        log.info("#%s: OOM-Neustart wartet auf Speicher (%s)", n, entscheidung.grund)
+        return [f"#{n} OOM-Neustart wartet auf Speicher ({entscheidung.grund})"], False
+    if entscheidung.aktion == "grenze":
+        zeilen = [
+            (
+                f"#{n} OOM-Neustart-Grenze erreicht ({schon}/{grenze}, {befund.grund}) "
+                "— kein weiterer Neustart, ein Mensch muss ran"
+            )
+        ]
+        zeilen += _melde(
+            repo,
+            konfig,
+            gh_repo,
+            dry_run,
+            "session_tot",
+            f"OOM-Neustart-Grenze #{n}",
+            f"Ticket #{n} ist nach Speichermangel ({befund.grund}) erneut abgebrochen, aber die "
+            f"Grenze von {grenze} OOM-Neustarts ist erreicht — es baut niemand weiter.",
+            f"oom_neustarts_max|{n}|{schon}",
+        )
+        if not dry_run:
+            erledigt.add(befund.kennung)
+            gelernt.append(ereignis_vorfall("oom_neustart_grenze", n, jetzt))
+            commit_wert = bau_log.git_kopf_kurz(repo, n)
+            try:
+                bau_log.hindernis_gemeldet(
+                    repo=repo,
+                    ticket=n,
+                    wer="aufseher",
+                    was=f"OOM-Neustart-Grenze erreicht ({schon}/{grenze})",
+                    session="capo",
+                    commit=commit_wert,
+                    grund=f"OOM-Abbruch ({befund.grund}), Grenze {schon}/{grenze} erreicht",
+                    kontextstand=bau_log.kontextstand_aktuell(repo, n),
+                    text=f"Ticket #{n} nach {befund.grund} nicht neu gestartet: Grenze {schon}/{grenze} erreicht",
+                    idempotenz_schluessel=f"oom_grenze:capo:{spec}:{n}:{befund.kennung}",
+                )
+            except (OSError, ValueError, TimeoutError) as fehler:
+                log.warning("Bau-Log hindernis_gemeldet für #%s nicht geschrieben: %s", n, fehler)
+        return zeilen, True
+
+    auftrag = f"OOM-Neustart ({befund.grund}) — vorherige Session durch Speichermangel abgebrochen"
+    befehl = folge_befehl(repo, spec, n, fenster, auftrag, sitzung=sitzung)
+    if dry_run:
+        return [
+            f"#{n} [Probe] würde OOM-Neustart starten ({schon + 1}/{grenze}, {befund.grund}): {shlex.join(befehl)}"
+        ], False
+    try:
+        fehler = _starte_folge_runde(repo, n, befehl, fenster is not None, auftrag)
+    except (OSError, subprocess.SubprocessError) as ausnahme:
+        fehler = str(ausnahme)
+    if fehler:
+        log.warning("OOM-Neustart für #%s nicht gestartet: %s", n, fehler)
+        zeilen = [f"#{n} FEHLER: OOM-Neustart nicht gestartet ({fehler})"]
+        zeilen += _melde(
+            repo,
+            konfig,
+            gh_repo,
+            dry_run,
+            "session_tot",
+            f"OOM-Neustart gescheitert #{n}",
+            f"Ticket #{n} starb durch Speichermangel ({befund.grund}), aber der OOM-Neustart "
+            f"ist gescheitert ({fehler}) — es baut niemand weiter.",
+            f"oom_neustart_fehler|{n}|{schon}|{jetzt.astimezone():%Y-%m-%d}",
+        )
+        return zeilen, False
+    oom_neustarts[str(n)] = schon + 1
+    erledigt.add(befund.kennung)
+    commit_wert = bau_log.git_kopf_kurz(repo, n)
+    try:
+        bau_log.schreibe(
+            "start",
+            repo=repo,
+            ticket=n,
+            wer="aufseher",
+            was=f"#{n} nach {befund.grund} neu gestartet ({schon + 1}/{grenze})",
+            session="capo",
+            commit=commit_wert,
+            grund=f"OOM-Neustart nach {befund.grund} ({schon + 1}/{grenze})",
+            kontextstand=bau_log.kontextstand_aktuell(repo, n),
+            ausloeser="oom_neustart",
+            idempotenz_schluessel=f"start:capo:oom:{spec}:{n}:{befund.kennung}",
+        )
+    except (OSError, ValueError, TimeoutError) as fehler:
+        log.warning("Bau-Log OOM-Neustart für #%s nicht geschrieben: %s", n, fehler)
+    weg = "tmux-Fenster" if fenster is not None else "lokal"
+    return [f"#{n} OOM-Neustart gestartet ({weg}, {schon + 1}/{grenze}, {befund.grund})"], True
+
+
 # --- Checkpoint-Annahme nach Doktrin (#285) -------------------------------------
 
 #: Minuten ohne Antwort des Menschen, nach denen der Vorschlag der Session gilt.
@@ -2443,6 +2778,7 @@ def _tick(
     erledigt = set(zustand.get("erledigt") or [])
     gelesen: dict[str, int] = dict(zustand.get("log_zeilen") or {})
     folgerunden: dict[str, int] = dict(zustand.get("folgerunden") or {})
+    oom_neustarts: dict[str, int] = dict(zustand.get("oom_neustarts") or {})
     sofort = ist_sofort(konfig)
     erster_tick = _zeit(zustand.get("erster_tick"))
     if erster_tick is None:
@@ -2477,6 +2813,7 @@ def _tick(
                 "erledigt": sorted(erledigt),
                 "log_zeilen": gelesen,
                 "folgerunden": folgerunden,
+                "oom_neustarts": oom_neustarts,
             }
         )
         melder.speichere_json(datei, zustand)
@@ -2737,6 +3074,27 @@ def _tick(
                 if folge_zeilen:
                     aktionen += folge_zeilen
                 if folge_behandelt:
+                    sichern()
+                    continue
+                # #1024: nach OOM-Kill (Exit 137 / Windows-Abbruch) selbst neu starten, sobald RAM frei ist.
+                oom_zeilen, oom_behandelt = _oom_neustart(
+                    repo,
+                    konfig,
+                    gh_repo,
+                    spec,
+                    n,
+                    issue,
+                    erledigt,
+                    oom_neustarts,
+                    checkpoint=checkpoint,
+                    wt_zeit=wt_zeit,
+                    jetzt=jetzt,
+                    dry_run=dry_run,
+                    gelernt=gelernt,
+                )
+                if oom_zeilen:
+                    aktionen += oom_zeilen
+                if oom_behandelt:
                     sichern()
                     continue
             fund = regel_verwaist(

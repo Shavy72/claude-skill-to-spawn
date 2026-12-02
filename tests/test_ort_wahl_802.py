@@ -517,11 +517,18 @@ def test_aufseher_zaehlt_nicht_als_bau_session_fuer_ort_wahl_965(
     assert speicher.laufende_sessions(proc=proc, mit_vergebenen=False) == 0
 
     repo_wf = _probe_repo(tmp_path / "mit-nachtrunde", mit_github_workflow=True)
-    konfig_mit_gh = config._mische(config.DEFAULTS, {"ort_wahl": {"github_befehl": "echo gh-test"}})
+    # Ohne github_befehl (Schwellen-Messung) bleibt ein aktiver Aufseher lokal:
     erg_ruhig = ort_wahl.entscheiden(
-        konfig_mit_gh, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
+        config.DEFAULTS, art="gross", repo=None, plattform="linux", schlafen=lambda _: None
     )
     assert erg_ruhig.ort == ort_wahl.ORT_LOKAL, erg_ruhig.grund
+
+    # #1022: Mit konfiguriertem github_befehl ist GitHub immer Standard, egal wie viel RAM frei ist:
+    konfig_mit_gh = config._mische(config.DEFAULTS, {"ort_wahl": {"github_befehl": "echo gh-test"}})
+    erg_gh_standard = ort_wahl.entscheiden(
+        konfig_mit_gh, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
+    )
+    assert erg_gh_standard.ort == ort_wahl.ORT_GITHUB
 
     # Echte aktive Bau-Session (TO_SPAWN_TICKET) zählt dagegen weiter und kippt zu GitHub:
     bau = proc / "1002"
@@ -531,7 +538,7 @@ def test_aufseher_zaehlt_nicht_als_bau_session_fuer_ort_wahl_965(
     assert speicher.claude_sessions(proc=proc) == 2
     assert speicher.laufende_sessions(proc=proc, mit_vergebenen=False) == 1
     erg_aktiv = ort_wahl.entscheiden(
-        konfig_mit_gh, art="gross", repo=repo_wf, plattform="linux", schlafen=lambda _: None
+        config.DEFAULTS, art="gross", repo=None, plattform="linux", schlafen=lambda _: None
     )
     assert erg_aktiv.ort == ort_wahl.ORT_GITHUB
     assert "1 laufende Bau-Session" in erg_aktiv.grund

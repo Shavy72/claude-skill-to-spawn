@@ -616,6 +616,16 @@ def entscheiden(
     """
     lauf_art = _normalisiere_art(art)
     ziel_plattform = sys.platform if plattform is None else plattform
+    if github_befehl_fuer(konfig, lauf_art):
+        return _abschluss_ergebnis(
+            ORT_GITHUB,
+            "ort_wahl.github_befehl konfiguriert — GitHub Actions ist Standard (#1022)",
+            (),
+            None,
+            repo=repo,
+            konfig=konfig,
+            art=lauf_art,
+        )
     g = grenzen(konfig)
 
     punkte: list[Messpunkt] = []
