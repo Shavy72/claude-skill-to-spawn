@@ -387,3 +387,37 @@ def test_konfig_frisch_liest_lokal_override_neu_und_bleibt_bei_kaputtem_json_sta
         stabil = config.frisch(neu)
     assert stabil is not None and stabil["max_sessions"] == 20
     assert "config.local.json" in caplog.text
+
+
+def test_server_repo_python_github_bleibt_ohne_pruef_workflow_sauber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python-``server_repo`` mit GitHub-Origin bleibt bei ``einrichten`` / ``--pruefen`` ohne ``pruef.yml`` sauber (#1022)."""
+    welt = _server_repo_welt(tmp_path, monkeypatch)
+    quelle, srv = welt["quelle"], welt["srv"]
+
+    (quelle / "pyproject.toml").write_text(
+        '[project]\nname = "srv-app"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    _commit(quelle, "pyproject")
+    _git(quelle, "push", "-q", "origin", "master")
+    _git(srv, "pull", "-q", "origin", "master")
+    _git(srv, "remote", "set-url", "origin", "https://github.com/test-org/srv-app.git")
+
+    assert config.ist_server_repo(srv) is True
+
+    aus_pruef_vor = io.StringIO()
+    einrichten.einrichten(srv, pruefen=True, ausgabe=aus_pruef_vor)
+    assert "github_pruef: da_aktuell" in aus_pruef_vor.getvalue(), aus_pruef_vor.getvalue()
+    assert "github_pruef: weicht_ab" not in aus_pruef_vor.getvalue(), aus_pruef_vor.getvalue()
+
+    aus_ein = io.StringIO()
+    assert einrichten.einrichten(srv, ausgabe=aus_ein) == 0, aus_ein.getvalue()
+    assert not (srv / ".github" / "workflows" / "pruef.yml").exists()
+    assert _getrackte_aenderungen(srv) == ""
+    assert _git(srv, "status", "--porcelain") == ""
+
+    aus_pruef_nach = io.StringIO()
+    assert einrichten.einrichten(srv, pruefen=True, ausgabe=aus_pruef_nach) == 0, aus_pruef_nach.getvalue()
+    assert "github_pruef: da_aktuell" in aus_pruef_nach.getvalue(), aus_pruef_nach.getvalue()
