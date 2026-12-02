@@ -1,4 +1,6 @@
 # Volle Skill-Suite bei GitHub Actions (#537, #927): Linux blockiert, Windows nur Anzeige (#68).
+# Windows läuft in 4 parallelen Shards (shards.py, Gewichte windows_dauern.json); Job-Namen
+# "pytest (windows-latest, <n>)" stabil halten — der Takt filtert darauf.
 # Takt-PRs (ticket/*-welle*) laufen voll gebündelt über den Merge-Zug (zug/*), nicht einzeln.
 # Jeder PR bekommt zusätzlich pr-pytest-linux (#988): gezielter Linux-Lauf per Import-Graph,
 # damit rote PRs vor dem Zug auffallen. Check-Name stabil halten — der Takt filtert darauf.
@@ -19,7 +21,7 @@ concurrency:
 
 jobs:
   pytest:
-    name: pytest (${{ matrix.os }})
+    name: pytest (${{ matrix.os }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     if: ${{ github.event_name != 'pull_request' || !(startsWith(github.head_ref, 'ticket/') && contains(github.head_ref, '-welle')) }}
     runs-on: ${{ matrix.os }}
     # Windows nur Anzeige, bis #68 abgearbeitet ist.
@@ -28,7 +30,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Linux ungeteilt; Windows in WINDOWS_SHARDS Teile (Liste muss dazu passen).
+        include:
+          - os: ubuntu-latest
+          - { os: windows-latest, shard: 1 }
+          - { os: windows-latest, shard: 2 }
+          - { os: windows-latest, shard: 3 }
+          - { os: windows-latest, shard: 4 }
+    env:
+      WINDOWS_SHARDS: 4
     defaults:
       run:
         shell: bash
@@ -61,6 +71,7 @@ jobs:
           # #872: Gate-Schalter aktiv — fehlendes Ziel-Repo scheitert laut statt stillem Skip.
           TO_SPAWN_HAUPT_REPO_PFLICHT: "1"
           TO_SPAWN_HAUPT_REPO_TEST: ${{ github.workspace }}/tests/hilfen/haupt_repo_attrappe
+          SHARD: ${{ matrix.shard }}
         run: |
           set +e
           # Auslassungen nur aus auslassungen.txt; veraltete IDs machen den Schritt rot.
@@ -68,8 +79,14 @@ jobs:
           python -m pytest tests --collect-only -q -p no:cacheprovider > "$RUNNER_TEMP/gesammelt.txt"
           python .github/workflows/auslassungen.py .github/workflows/auslassungen.txt "$RUNNER_TEMP/gesammelt.txt" > "$RUNNER_TEMP/deselect.txt" || exit 1
           mapfile -t args < "$RUNNER_TEMP/deselect.txt"
+          ziele=(tests)
+          if [ -n "$SHARD" ]; then
+            # Jede tests/test_*.py genau einem Shard; --deselect fremder Shards ist wirkungslos.
+            python .github/workflows/shards.py "$SHARD" "$WINDOWS_SHARDS" .github/workflows/windows_dauern.json "$RUNNER_TEMP/gesammelt.txt" > "$RUNNER_TEMP/shard.txt" || exit 1
+            mapfile -t ziele < "$RUNNER_TEMP/shard.txt"
+          fi
           start=$(date +%s)
-          python -m pytest tests -q -n auto -p no:cacheprovider --junitxml="$RUNNER_TEMP/junit.xml" "${args[@]}"
+          python -m pytest "${ziele[@]}" -q -n auto -p no:cacheprovider --junitxml="$RUNNER_TEMP/junit.xml" "${args[@]}"
           code=$?
           echo "LAUFZEIT_S=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
           exit $code
@@ -82,7 +99,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-${{ matrix.os }}
+          name: junit-${{ matrix.os }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: warn
 
