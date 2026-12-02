@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import shlex
 import subprocess
 import sys
@@ -29,9 +30,11 @@ from typing import Any
 
 import pytest
 
-from to_spawn import config, einrichten, github_lauf, hausmeister, komplett_lauf, ort_wahl, pruef
+from to_spawn import config, einrichten, github_lauf, hausmeister, komplett_lauf, ort_wahl, pruef, skill_stand
 from to_spawn.komplett_lauf import Moment
 from to_spawn.pruef import leiter, pipeline_vorlage
+
+_SKILL_WURZEL = Path(__file__).resolve().parent.parent
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -113,12 +116,16 @@ def test_github_lauf_gruen_pusht_wartet_und_loescht_zweig(tmp_path: Path) -> Non
             return 0, sha + "\n", ""
         return 0, "", ""
 
+    gestartet = False
+
     def gh_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        nonlocal gestartet
         aufrufe.append(("gh", list(args)))
         if args[:2] == ["workflow", "run"]:
+            gestartet = True
             return 0, "", ""
         if args[:2] == ["run", "list"]:
-            daten = [{"databaseId": 98765, "headSha": sha, "status": "in_progress"}]
+            daten = [{"databaseId": 98765, "headSha": sha, "status": "in_progress"}] if gestartet else []
             return 0, json.dumps(daten), ""
         if args[:2] == ["run", "watch"]:
             return 0, "✓ test\n", ""
@@ -162,11 +169,16 @@ def test_github_lauf_rot_gibt_letzte_80_zeilen_aus_und_loescht_zweig(tmp_path: P
             geloescht.append(list(args))
         return 0, "", ""
 
+    gestartet = False
+
     def gh_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        nonlocal gestartet
         if args[:2] == ["workflow", "run"]:
+            gestartet = True
             return 0, "", ""
         if args[:2] == ["run", "list"]:
-            return 0, json.dumps([{"databaseId": 555, "headSha": sha, "status": "completed"}]), ""
+            daten = [{"databaseId": 555, "headSha": sha, "status": "completed"}] if gestartet else []
+            return 0, json.dumps(daten), ""
         if args[:2] == ["run", "watch"]:
             return 1, "", "run failed"
         if args[:2] == ["run", "view"] and "--json" in args:
@@ -255,11 +267,16 @@ def test_github_lauf_frist_ueberschritten_gibt_gate_exit_und_raeumt_auf(tmp_path
             geloescht.append(list(args))
         return 0, "", ""
 
+    gestartet = False
+
     def gh_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        nonlocal gestartet
         if args[:2] == ["workflow", "run"]:
+            gestartet = True
             return 0, "", ""
         if args[:2] == ["run", "list"]:
-            return 0, json.dumps([{"databaseId": 777, "headSha": sha, "status": "in_progress"}]), ""
+            daten = [{"databaseId": 777, "headSha": sha, "status": "in_progress"}] if gestartet else []
+            return 0, json.dumps(daten), ""
         if args[:2] == ["run", "watch"]:
             return 124, "", "timeout"
         return 0, "", ""
@@ -453,3 +470,223 @@ def test_einrichten_ohne_python_legt_keinen_pruef_workflow_an(
     assert not (ort / ".github" / "workflows" / "pruef.yml").exists()
     konfig = json.loads((ort / config.KONFIG_PFAD).read_text(encoding="utf-8"))
     assert konfig["ort_wahl"]["github_befehl"] == ""
+
+
+# --- 6. Nachbesserung #1022: PYTHONPATH, _suche_lauf_id, einrichten-Schutz, pruef.yml ---
+
+
+def test_leiter_eigener_befehl_ergaenzt_skill_pfad_vor_pythonpath(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``leiter.eigener_befehl`` stellt den Skill-Wurzelpfad vor ``PYTHONPATH`` ohne Alt-Einträge zu verlieren."""
+    marker = tmp_path / "pypath_erg.txt"
+    alt_pfad = str(tmp_path / "fremd_pkg")
+    skript = (
+        f"import os, pathlib; pathlib.Path({str(marker)!r}).write_text(os.environ.get('PYTHONPATH', ''), "
+        "encoding='utf-8')"
+    )
+    befehl = f"{shlex.quote(sys.executable)} -c {shlex.quote(skript)}"
+
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    stufe_leer = leiter.eigener_befehl(tmp_path, befehl, "schnell")
+    assert stufe_leer.ergebnis == leiter.GRUEN, stufe_leer.ausgabe
+    eintraege_leer = [t for t in marker.read_text(encoding="utf-8").split(os.pathsep) if t]
+    assert eintraege_leer[0] == str(_SKILL_WURZEL)
+
+    monkeypatch.setenv("PYTHONPATH", alt_pfad)
+    stufe_alt = leiter.eigener_befehl(tmp_path, befehl, "schnell")
+    assert stufe_alt.ergebnis == leiter.GRUEN, stufe_alt.ausgabe
+    eintraege_alt = [t for t in marker.read_text(encoding="utf-8").split(os.pathsep) if t]
+    assert eintraege_alt[0] == str(_SKILL_WURZEL)
+    assert alt_pfad in eintraege_alt
+
+
+def test_e2e_app_repo_ohne_pythonpath_findet_github_lauf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frisches App-Repo ohne ``PYTHONPATH``: ``to_spawn.py pruefen`` findet ``to_spawn.github_lauf`` (kein ROT)."""
+    repo = _python_repo(tmp_path / "fremd-app")
+    stub = tmp_path / "gh_stub.py"
+    stub.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    monkeypatch.setenv("TO_SPAWN_GH_STUB", str(stub))
+
+    assert einrichten.einrichten(repo, ausgabe=io.StringIO()) == 0
+    _git(repo, "add", "-f", ".github/workflows/pruef.yml", ".to-spawn/config.json")
+    _git(repo, "commit", "-qm", "einrichten")
+    (repo / "app.py").write_text(
+        "def wert() -> int:\n    return 1\n\n\ndef extra() -> int:\n    return 2\n", encoding="utf-8"
+    )
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-qm", "kleine aenderung")
+    # Offline-sicherer Push-Fehlschlag, damit github_lauf deterministisch mit EXIT_GATE_FEHLER endet (kein Netz).
+    _git(repo, "config", f"url.{tmp_path / 'nicht-vorhanden'}.insteadOf", "https://github.com/")
+
+    umgebung = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+    umgebung["GIT_TERMINAL_PROMPT"] = "0"
+    umgebung["TO_SPAWN_GH_STUB"] = str(stub)
+
+    fertig = subprocess.run(
+        [sys.executable, str(_SKILL_WURZEL / "to_spawn.py"), "pruefen", "HEAD~1", "HEAD"],
+        cwd=repo,
+        env=umgebung,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    kombi = f"{fertig.stdout}\n{fertig.stderr}"
+    assert "ModuleNotFoundError" not in kombi, kombi
+    assert fertig.returncode == 0, kombi
+    zeilen = [z for z in fertig.stdout.splitlines() if z.strip().startswith("{")]
+    assert zeilen, kombi
+    urteil = json.loads(zeilen[-1])
+    assert urteil["urteil"] == "grün", urteil
+    assert urteil["ort"] == ort_wahl.ORT_LOKAL, urteil
+    assert "Rückfall" in str(urteil.get("ort_grund", "")), urteil
+
+
+def test_github_lauf_ignoriert_alten_lauf_derselben_sha_und_findet_neuen(tmp_path: Path) -> None:
+    """Alter ``completed``-Lauf (100) derselben ``headSha`` wird ignoriert; neuer Lauf (200) ab Poll 2 gefunden."""
+    repo = _python_repo(tmp_path / "repo-alt-lauf")
+    sha = _git(repo, "rev-parse", "HEAD")
+    erwarteter_zweig = f"pruef/{sha[:7]}"
+    gestartet = False
+    polls_nach_start = 0
+    watched_ids: list[str] = []
+    geloescht: list[list[str]] = []
+
+    def git_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        if args[:2] == ["rev-parse", "HEAD"]:
+            return 0, sha + "\n", ""
+        if args[:1] == ["push"] and "--delete" in args:
+            geloescht.append(list(args))
+        return 0, "", ""
+
+    def gh_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        nonlocal gestartet, polls_nach_start
+        if args[:2] == ["workflow", "run"]:
+            gestartet = True
+            return 0, "", ""
+        if args[:2] == ["run", "list"]:
+            alter = {"databaseId": 100, "headSha": sha, "status": "completed"}
+            if not gestartet:
+                return 0, json.dumps([alter]), ""
+            polls_nach_start += 1
+            if polls_nach_start == 1:
+                return 0, json.dumps([alter]), ""
+            neuer = {"databaseId": 200, "headSha": sha, "status": "in_progress"}
+            return 0, json.dumps([neuer, alter]), ""
+        if args[:2] == ["run", "watch"]:
+            watched_ids.append(args[2])
+            return 0, "✓ ok\n", ""
+        return 0, "", ""
+
+    ausgabe = io.StringIO()
+    code = github_lauf.starten(
+        repo,
+        workflow="pruef.yml",
+        teile=1,
+        frist_min=5.0,
+        git_lauf=git_attrappe,
+        gh_lauf=gh_attrappe,
+        schlafen=lambda _: None,
+        ausgabe=ausgabe,
+    )
+
+    assert code == 0, ausgabe.getvalue()
+    assert polls_nach_start >= 2
+    assert watched_ids == ["200"], watched_ids
+    assert any(erwarteter_zweig in a for a in geloescht)
+
+
+def test_einrichten_laesst_bestehendes_python_github_repo_und_skill_repo_sauber(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bestehende Python-GitHub-Repos (getrackte oder bestehende Konfig) und Skill-Repo bleiben sauber (#1022)."""
+    stub = tmp_path / "gh_stub.py"
+    stub.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    monkeypatch.setenv("TO_SPAWN_GH_STUB", str(stub))
+    monkeypatch.setattr(skill_stand, "vergleich", lambda *a, **k: (skill_stand.AKTUELL, "abc123456789 = main"))
+
+    # (a) Bestehendes Python-GitHub-Repo mit getrackter .to-spawn/config.json ohne pruef.yml
+    repo_getrackt = _python_repo(tmp_path / "alt-getrackt")
+    (repo_getrackt / ".to-spawn").mkdir()
+    konfig_alt = json.dumps({"hauptzweig": "main", "ort_wahl": {"github_befehl": ""}}, indent=2) + "\n"
+    (repo_getrackt / config.KONFIG_PFAD).write_text(konfig_alt, encoding="utf-8")
+    _git(repo_getrackt, "add", ".to-spawn/config.json")
+    _git(repo_getrackt, "commit", "-qm", "bestehende konfig")
+
+    aus = io.StringIO()
+    assert einrichten.einrichten(repo_getrackt, ausgabe=aus) == 0, aus.getvalue()
+    assert not (repo_getrackt / ".github" / "workflows" / "pruef.yml").exists()
+    assert (repo_getrackt / config.KONFIG_PFAD).read_text(encoding="utf-8") == konfig_alt
+    assert _git(repo_getrackt, "status", "--porcelain") == ""
+
+    aus_pruef = io.StringIO()
+    assert einrichten.einrichten(repo_getrackt, pruefen=True, ausgabe=aus_pruef) == 0, aus_pruef.getvalue()
+    assert "github_pruef: da_aktuell" in aus_pruef.getvalue()
+
+    # (b) Bereits eingerichtetes Python-GitHub-Repo (ungetrackte Konfig + stand.json) ohne pruef.yml
+    repo_eingerichtet = _python_repo(tmp_path / "alt-eingerichtet")
+    (repo_eingerichtet / ".to-spawn").mkdir()
+    (repo_eingerichtet / config.KONFIG_PFAD).write_text(konfig_alt, encoding="utf-8")
+    (repo_eingerichtet / einrichten.STAND_PFAD).write_text(
+        json.dumps({"skill_stand": "alt", "bausteine": {"konfig": 1}}),
+        encoding="utf-8",
+    )
+
+    aus_b = io.StringIO()
+    assert einrichten.einrichten(repo_eingerichtet, ausgabe=aus_b) == 0, aus_b.getvalue()
+    assert not (repo_eingerichtet / ".github" / "workflows" / "pruef.yml").exists()
+    assert (
+        json.loads((repo_eingerichtet / config.KONFIG_PFAD).read_text(encoding="utf-8"))["ort_wahl"]["github_befehl"]
+        == ""
+    )
+    assert _git(repo_eingerichtet, "status", "--porcelain") == ""
+
+    aus_b_pruef = io.StringIO()
+    assert einrichten.einrichten(repo_eingerichtet, pruefen=True, ausgabe=aus_b_pruef) == 0, aus_b_pruef.getvalue()
+    assert "github_pruef: da_aktuell" in aus_b_pruef.getvalue()
+
+    # (c) Skill-Repo-Form: pruef.yml getrackt vorhanden, bestehende ungetrackte Konfig ohne github_befehl
+    repo_skill = _python_repo(tmp_path / "skill-form")
+    wf = repo_skill / ".github" / "workflows" / "pruef.yml"
+    wf.parent.mkdir(parents=True)
+    wf.write_text(pipeline_vorlage.pruef_dispatch_yaml(repo=repo_skill), encoding="utf-8")
+    _git(repo_skill, "add", ".github/workflows/pruef.yml")
+    _git(repo_skill, "commit", "-qm", "pruef workflow")
+    (repo_skill / ".to-spawn").mkdir()
+    (repo_skill / config.KONFIG_PFAD).write_text(konfig_alt, encoding="utf-8")
+
+    aus_c = io.StringIO()
+    assert einrichten.einrichten(repo_skill, ausgabe=aus_c) == 0, aus_c.getvalue()
+    assert json.loads((repo_skill / config.KONFIG_PFAD).read_text(encoding="utf-8"))["ort_wahl"]["github_befehl"] == ""
+    assert _git(repo_skill, "status", "--porcelain") == ""
+
+    aus_c_pruef = io.StringIO()
+    assert einrichten.einrichten(repo_skill, pruefen=True, ausgabe=aus_c_pruef) == 0, aus_c_pruef.getvalue()
+    assert "github_pruef: da_aktuell" in aus_c_pruef.getvalue()
+
+
+def test_repo_pruef_workflow_erfuellt_vertrag_und_ist_gueltiges_yaml() -> None:
+    """``.github/workflows/pruef.yml`` liegt im Skill-Repo, erfüllt den Vertrag und ist gültiges YAML (#1022)."""
+    wf = _SKILL_WURZEL / ".github" / "workflows" / "pruef.yml"
+    assert wf.is_file(), f"{wf} fehlt"
+    text = wf.read_text(encoding="utf-8")
+    assert pipeline_vorlage.pruefe_pruef_dispatch_text(text) == []
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return
+    daten = yaml.safe_load(text)
+    assert isinstance(daten, dict)
+    on_block = daten.get("on") or daten.get(True)
+    assert isinstance(on_block, dict) and "workflow_dispatch" in on_block
+    eingaben = on_block["workflow_dispatch"]["inputs"]
+    assert "sha" in eingaben and "teile" in eingaben
+    assert daten.get("permissions") == {"contents": "read"}
+    assert "plan" in daten["jobs"] and "pruef" in daten["jobs"]

@@ -101,10 +101,11 @@ class PruefBefund:
 
 @dataclass(frozen=True)
 class Ort:
-    """Was ein Baustein braucht: Repo-Wurzel und Ausgabe (für den Setup-Dialog)."""
+    """Was ein Baustein braucht: Repo-Wurzel, Ausgabe (Setup-Dialog) und Neueinrichtungs-Marker."""
 
     wurzel: Path
     ausgabe: TextIO
+    neueinrichtung: bool = False
 
 
 @dataclass(frozen=True)
@@ -592,13 +593,17 @@ def _hat_konfig_github_befehl(roh: dict) -> bool:
 
 
 def _pruefe_github_pruef(ort: Ort) -> Befund:
-    """Prüft Workflow ``.github/workflows/pruef.yml`` und ``ort_wahl.github_befehl`` für Python-Repos (#1022)."""
+    """Prüft ``.github/workflows/pruef.yml`` und ``ort_wahl.github_befehl`` nur bei Neueinrichtung (#1022)."""
+    if config.ist_server_repo(ort.wurzel):
+        return DA, "server_repo — keine Workflow-Anlage"
     if not _ist_python_github_repo(ort):
         return DA, "kein Python-GitHub-Repo — ohne pruef.yml-Standard"
     wf_datei = ort.wurzel / PRUEF_WORKFLOW_PFAD
-    if not wf_datei.is_file():
-        return FEHLT, f"{PRUEF_WORKFLOW_PFAD.as_posix()} fehlt"
     konfig_datei = _konfig_datei(ort)
+    if not wf_datei.is_file():
+        if not ort.neueinrichtung or (konfig_datei.exists() and _getrackt(ort.wurzel, konfig_datei)):
+            return DA, f"bestehendes Repo ohne {PRUEF_WORKFLOW_PFAD.as_posix()} — unverändert"
+        return FEHLT, f"{PRUEF_WORKFLOW_PFAD.as_posix()} fehlt"
     try:
         roh = setup.lies_roh(konfig_datei)
     except setup.KonfigUnlesbar:
@@ -609,18 +614,22 @@ def _pruefe_github_pruef(ort: Ort) -> Befund:
         return DA, f"{PRUEF_WORKFLOW_PFAD.as_posix()} + ort_wahl.github_befehl"
     if _getrackt(ort.wurzel, konfig_datei):
         return DA, f"{PRUEF_WORKFLOW_PFAD.as_posix()} (getrackte Konfig unverändert)"
+    if not ort.neueinrichtung:
+        return DA, f"{PRUEF_WORKFLOW_PFAD.as_posix()} (bestehende Konfig unverändert)"
     return FEHLT, "ort_wahl.github_befehl fehlt"
 
 
 def _lege_github_pruef_an(ort: Ort) -> None:
-    if not _ist_python_github_repo(ort):
+    if not ort.neueinrichtung or config.ist_server_repo(ort.wurzel) or not _ist_python_github_repo(ort):
+        return
+    konfig_datei = _konfig_datei(ort)
+    if konfig_datei.exists() and _getrackt(ort.wurzel, konfig_datei):
         return
     wf_datei = ort.wurzel / PRUEF_WORKFLOW_PFAD
     if not wf_datei.exists():
         _schreib_schutz(ort.wurzel, wf_datei)
         wf_datei.parent.mkdir(parents=True, exist_ok=True)
         wf_datei.write_text(pipeline_vorlage.pruef_dispatch_yaml(repo=ort.wurzel), encoding="utf-8")
-    konfig_datei = _konfig_datei(ort)
     roh = setup.lies_roh(konfig_datei)
     if roh is None or _getrackt(ort.wurzel, konfig_datei) or _hat_konfig_github_befehl(roh):
         return
@@ -704,10 +713,12 @@ def einrichten(repo: Path, *, pruefen: bool = False, ausgabe: TextIO = sys.stdou
     Exit: 0 = eingerichtet (große Lücken nur gemeldet) bzw. alles da und aktuell;
     1 = ein Anleger scheiterte; 3 = beim Prüfen eine Abweichung.
     """
-    ort = Ort(config.repo_wurzel(repo), ausgabe)
-    stand_datei = ort.wurzel / STAND_PFAD
+    wurzel = config.repo_wurzel(repo)
+    stand_datei = wurzel / STAND_PFAD
     roh = _lies_stand(stand_datei)
     alt = roh.get("bausteine") if isinstance(roh.get("bausteine"), dict) else {}
+    neueinrichtung = not (wurzel / config.KONFIG_PFAD).exists() and not alt
+    ort = Ort(wurzel, ausgabe, neueinrichtung=neueinrichtung)
     neu: dict[str, int] = {}
     abweichungen: list[str] = []
     luecken: list[str] = []

@@ -28,8 +28,9 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from to_spawn import gh, konsole, prozessbaum
 
@@ -54,6 +55,8 @@ _KURZ_TIMEOUT_S = 60.0
 _POLL_ABSTAND_S = 3.0
 #: Höchstzahl Abfragen beim Suchen der Lauf-ID, bis abgebrochen wird.
 _MAX_SUCH_VERSUCHE = 20
+#: Puffer gegen Uhrzeit-Versatz zwischen Bau-Server und GitHub beim ``createdAt``-Abgleich.
+_ZEIT_TOLERANZ = timedelta(seconds=60)
 
 _SHA_MUSTER = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _GATE_MUSTER = (
@@ -139,6 +142,76 @@ def _gh_ausfuehren(args: list[str], cwd: Path, timeout: float) -> tuple[int, str
     return code, "", text
 
 
+def _parse_iso_utc(wert: object) -> datetime | None:
+    """Parst einen ISO-8601-Zeitstempel (z. B. GitHub ``createdAt``) nach UTC."""
+    if not isinstance(wert, str) or not wert.strip():
+        return None
+    text = wert.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        zeit = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if zeit.tzinfo is None:
+        return zeit.replace(tzinfo=UTC)
+    return zeit.astimezone(UTC)
+
+
+def _liste_laeufe(
+    repo: Path,
+    workflow: str,
+    zweig: str,
+    *,
+    timeout: float,
+    gh_lauf: BefehlLauf,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Liest ``workflow_dispatch``-Läufe für ``(workflow, zweig)`` über ``gh run list``."""
+    code, stdout, stderr = gh_lauf(
+        [
+            "run",
+            "list",
+            "--workflow",
+            workflow,
+            "--branch",
+            zweig,
+            "--event",
+            "workflow_dispatch",
+            "--json",
+            "databaseId,headSha,status,createdAt",
+            "--limit",
+            "20",
+        ],
+        repo,
+        timeout,
+    )
+    if code != 0:
+        return None, f"gh run list gescheitert (Exit {code}): {(stderr or stdout).strip()}"
+    try:
+        eintraege = json.loads(stdout or "[]")
+    except ValueError as fehler:
+        return None, f"gh run list lieferte ungültiges JSON: {fehler}"
+    if not isinstance(eintraege, list):
+        return [], ""
+    return [e for e in eintraege if isinstance(e, dict)], ""
+
+
+def _bekannte_lauf_ids(
+    repo: Path,
+    workflow: str,
+    zweig: str,
+    *,
+    timeout: float,
+    gh_lauf: BefehlLauf,
+) -> frozenset[int]:
+    """Fragt vor ``gh workflow run`` bereits vorhandene Lauf-IDs für ``(workflow, zweig)`` ab (#1022)."""
+    eintraege, fehler = _liste_laeufe(repo, workflow, zweig, timeout=timeout, gh_lauf=gh_lauf)
+    if eintraege is None:
+        log.debug("github_lauf: Vorab-Abfrage bekannter Läufe fehlgeschlagen: %s", fehler)
+        return frozenset()
+    return frozenset(lauf_id for eintrag in eintraege if isinstance((lauf_id := eintrag.get("databaseId")), int))
+
+
 def _suche_lauf_id(
     repo: Path,
     workflow: str,
@@ -148,44 +221,35 @@ def _suche_lauf_id(
     ende: float,
     gh_lauf: BefehlLauf,
     schlafen: Callable[[float], object],
+    bekannte_ids: frozenset[int] = frozenset(),
+    start_utc: datetime | None = None,
 ) -> tuple[int | None, str]:
-    """Sucht die ``databaseId`` des frisch gestarteten ``workflow_dispatch``-Laufs."""
+    """Sucht die ``databaseId`` des frisch gestarteten ``workflow_dispatch``-Laufs (ignoriert Alt-Läufe)."""
+    grenze_utc = (start_utc - _ZEIT_TOLERANZ) if start_utc is not None else None
     for versuch in range(_MAX_SUCH_VERSUCHE):
         rest = ende - time.monotonic()
         if rest <= 0:
             return None, "Frist beim Suchen der GitHub-Lauf-ID überschritten"
-        code, stdout, stderr = gh_lauf(
-            [
-                "run",
-                "list",
-                "--workflow",
-                workflow,
-                "--branch",
-                zweig,
-                "--event",
-                "workflow_dispatch",
-                "--json",
-                "databaseId,headSha,status",
-                "--limit",
-                "10",
-            ],
+        eintraege, fehler = _liste_laeufe(
             repo,
-            min(_KURZ_TIMEOUT_S, rest),
+            workflow,
+            zweig,
+            timeout=min(_KURZ_TIMEOUT_S, rest),
+            gh_lauf=gh_lauf,
         )
-        if code != 0:
-            return None, f"gh run list gescheitert (Exit {code}): {(stderr or stdout).strip()}"
-        try:
-            eintraege = json.loads(stdout or "[]")
-        except ValueError as fehler:
-            return None, f"gh run list lieferte ungültiges JSON: {fehler}"
-        if isinstance(eintraege, list):
-            for eintrag in eintraege:
-                if not isinstance(eintrag, dict):
+        if eintraege is None:
+            return None, fehler
+        for eintrag in eintraege:
+            if str(eintrag.get("headSha") or "").lower() != sha.lower():
+                continue
+            lauf_id = eintrag.get("databaseId")
+            if not isinstance(lauf_id, int) or lauf_id in bekannte_ids:
+                continue
+            if grenze_utc is not None:
+                erstellt = _parse_iso_utc(eintrag.get("createdAt"))
+                if erstellt is not None and erstellt < grenze_utc:
                     continue
-                if str(eintrag.get("headSha") or "").lower() == sha.lower():
-                    lauf_id = eintrag.get("databaseId")
-                    if isinstance(lauf_id, int):
-                        return lauf_id, ""
+            return lauf_id, ""
         if versuch + 1 < _MAX_SUCH_VERSUCHE:
             schlafen(min(_POLL_ABSTAND_S, max(0.0, ende - time.monotonic())))
     return None, f"Keinen GitHub-Actions-Lauf für {workflow} auf {zweig} ({sha[:7]}) gefunden"
@@ -252,6 +316,20 @@ def starten(
             ausgabe.write(f"github_lauf: Frist ({frist_min:g} min) vor Start überschritten\n")
             return EXIT_GATE_FEHLER
 
+        bekannte_ids = _bekannte_lauf_ids(
+            repo,
+            workflow,
+            zweig,
+            timeout=min(_KURZ_TIMEOUT_S, rest),
+            gh_lauf=gh_lauf,
+        )
+        start_utc = datetime.now(UTC)
+
+        rest = ende - time.monotonic()
+        if rest <= 0:
+            ausgabe.write(f"github_lauf: Frist ({frist_min:g} min) vor Start überschritten\n")
+            return EXIT_GATE_FEHLER
+
         code, stdout, stderr = gh_lauf(
             [
                 "workflow",
@@ -281,6 +359,8 @@ def starten(
             ende=ende,
             gh_lauf=gh_lauf,
             schlafen=schlafen,
+            bekannte_ids=bekannte_ids,
+            start_utc=start_utc,
         )
         if lauf_id is None:
             ausgabe.write(f"github_lauf: {fehler_text}\n")

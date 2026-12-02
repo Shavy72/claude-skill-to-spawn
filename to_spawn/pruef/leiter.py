@@ -33,6 +33,8 @@ FEHLER_ZEILEN = 20
 #: Orte des Bau-Werkzeugs im App-Repo: deren Tests sammelt die App-Prüfung nie ein,
 #: auch wenn die App ihre eigene Ausschluss-Liste setzt (#425 Abnahme 4, #415, #446).
 WERKZEUG_ORTE: tuple[str, ...] = (".to-spawn", ".claude")
+#: Skill-Wurzelpfad, damit ``python -m to_spawn.github_lauf`` auch in App-Repos ohne ``PYTHONPATH`` läuft (#1022).
+_SKILL_WURZEL = Path(__file__).resolve().parent.parent.parent
 
 
 @dataclass(frozen=True)
@@ -280,6 +282,15 @@ def stufen(repo: Path, adapter_liste: tuple[Adapter, ...], basis: str, art: str 
     return vorn + [_pruefe(repo, adapter, basis, pfade, art) for adapter in erkannt]
 
 
+def _kind_umgebung(repo: Path, *, ticket: int | None = None) -> dict[str, str]:
+    """Kind-Umgebung für :func:`eigener_befehl`: Ticket-Temp-Ordner + Skill-Wurzel vorn in ``PYTHONPATH`` (#1022)."""
+    umg = {**os.environ, **temp_ordner.umgebung(ticket, ordner=repo, von="pruef", wiederverwenden=True)}
+    skill = str(_SKILL_WURZEL)
+    bisher = [teil for teil in umg.get("PYTHONPATH", "").split(os.pathsep) if teil]
+    umg["PYTHONPATH"] = os.pathsep.join([skill, *(teil for teil in bisher if teil != skill)])
+    return umg
+
+
 def eigener_befehl(
     repo: Path, befehl: str, art: str, zeitgrenze_s: float | None = None, *, ticket: int | None = None
 ) -> Stufe:
@@ -295,7 +306,7 @@ def eigener_befehl(
             ["-c", befehl],
             zeitgrenze_s=zeitgrenze_s,
             cwd=repo,
-            env={**os.environ, **temp_ordner.umgebung(ticket, ordner=repo, von="pruef", wiederverwenden=True)},
+            env=_kind_umgebung(repo, ticket=ticket),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
