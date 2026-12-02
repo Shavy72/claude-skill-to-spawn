@@ -272,6 +272,12 @@ fi
 PYTHONPATH="$ZIEL" "$PY" -m to_spawn.install_pruefung verbuchen --klon "$HIER" --ziel "$ZIEL"
 # --- 3f. Maschinen-Liste: veraltete ticket_repo-Vorgaben nachziehen (#261) ----
 "$PY" "$ZIEL/to_spawn.py" ticket-repo --nachziehen || echo "Hinweis: Maschinen-Liste nicht nachgezogen" >&2
+# --- 3g. Aufpasser-Cron (#1026): falls bereits eingerichtet (Standard-Ziel, Linux), Speichergrenze mitziehen ----
+if ! ist_windows && [ "$SKILLS" = "$(nativ "$HOME/.claude/skills")" ] && command -v crontab >/dev/null 2>&1; then
+  if crontab -l 2>/dev/null | grep -qE '(# to-spawn aufpasser|aufpasser\.py)'; then
+    "$PY" "$ZIEL/skripte/aufpasser.py" --cron-einrichten || echo "Hinweis: Aufpasser-Cron nicht aktualisiert" >&2
+  fi
+fi
 
 # --- 4. Repo-Hälfte (optional): nur fehlende Dateien --------------------------
 if [ -n "$REPO" ]; then
