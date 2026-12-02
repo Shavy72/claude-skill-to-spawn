@@ -102,7 +102,9 @@ Ereignis-Protokoll `origin/protokoll` (`bau_log/*.jsonl`) der Probe-Repos, `<rep
 - `-ohne`: Teilabnahme 23:54, Kritik 00:02 → #31/#32, Runde 2 00:31, „passt“ 01:01; Live-Schritt erst nach
   „passt — Server-Werkzeug ist aktualisiert, bitte Live-Schritt jetzt ausführen“ (01:42) = 1 Eingriff; live 01:47, Spec zu 01:48.
 - Anomalien: 5 Prüf-Läufe Urteil `gate-fehler` in 0,02 s, Grund „Ort-Wahl: github (… laufende Bau-Session(s), Obergrenze 0 /
-  Systemlast zu hoch) — kein `ort_wahl.github_befehl` konfiguriert“ (`-mit` 00:02, 00:16, 00:50; `-ohne` 01:04, 01:31);
+  Systemlast zu hoch) — kein `ort_wahl.github_befehl` konfiguriert“ (`-mit` 00:02, 00:16, 00:50; `-ohne` 01:04, 01:31;
+  behoben durch #980: fehlender `github_befehl` fällt sauber auf lokal zurück; ergänzt durch #1022: `to_spawn.github_lauf`
+  als GitHub-Actions-Standard mit lokalem Rückfall nur bei Gate-Fehler);
   Neustarts `-mit` #29 (23:55), `-ohne` #31 (00:17), #32 (00:18); fehlende Session `-mit` #40 vom Aufpasser gestartet (01:49).
 - Reste und Rückfragen: siehe Zeilen M6, M7. Kein Beleg für M3 (Einrichter-Ausgabe), M4 (Nachziehen beim echten Spawn), M5 (Ablösung).
 

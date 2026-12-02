@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from to_spawn import bash_wahl, temp_ordner
+from to_spawn import bash_wahl, github_lauf, temp_ordner
 from to_spawn.pruef import ausfuehren, protokoll, regeln, sofort, wackler
 
 GRUEN, ROT, GATE_FEHLER = 0, 1, 2
@@ -312,7 +312,12 @@ def eigener_befehl(
         return Stufe(
             art, "", True, text, round(time.monotonic() - start, 2), befehl, "bash", ROT, f"{bisher}\n{text}".lstrip()
         )
-    ergebnis = GRUEN if erg.returncode == 0 else ROT
+    if erg.returncode == 0:
+        ergebnis = GRUEN
+    elif erg.returncode == github_lauf.EXIT_GATE_FEHLER:
+        ergebnis = GATE_FEHLER
+    else:
+        ergebnis = ROT
     return Stufe(
         art,
         "",
