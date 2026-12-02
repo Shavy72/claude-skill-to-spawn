@@ -307,6 +307,22 @@ def pruefen(
                 liste = [leiter.eigener_befehl(repo, eigen, art)]
             else:
                 liste = leiter.stufen(repo, _ADAPTER, basis_sha, art)
+        if any(ort_wahl.ist_speicher_deckel(stufe.roh_exit, stufe.ausgabe) for stufe in liste):
+            gh_befehl = ort_wahl.github_befehl_fuer(konfig, art or "schnell")
+            if gh_befehl:
+                hinweis = "Speicher-Deckel gerissen — Übergabe an GitHub (#1022/#1031)"
+                log.warning("Ort-Wahl: %s", hinweis)
+                with temp_ordner.lauf(repo, von="pruef"):
+                    gh_stufe = leiter.eigener_befehl(repo, gh_befehl, art or "schnell")
+                liste = [gh_stufe]
+                ort_genutzt = ort_wahl.ORT_GITHUB
+                ort_grund = hinweis
+            else:
+                ort_grund = (
+                    "Speicher-Deckel gerissen (kein ort_wahl.github_befehl konfiguriert) — "
+                    "GitHub-Prüfung (#1022) einrichten, nicht den Nutzer fragen"
+                )
+                log.warning("Ort-Wahl: %s", ort_grund)
     if not liste:
         return _gate_fehler(
             repo,

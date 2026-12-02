@@ -612,6 +612,25 @@ def _lauf(
             stufe = leiter.Stufe("komplett", "", False, text, 0.0, befehl, "ort-wahl", leiter.GATE_FEHLER, text)
     else:
         stufe = leiter.eigener_befehl(klon, befehl, "komplett", zeitgrenze_s, ticket=spec)
+        if ort_wahl.ist_speicher_deckel(stufe.roh_exit, stufe.ausgabe):
+            gh_befehl = ort_wahl.github_befehl_fuer(konfig, "komplett")
+            if gh_befehl:
+                hinweis = "Speicher-Deckel gerissen — Übergabe an GitHub (#1022/#1031)"
+                log.warning("komplett_lauf: %s", hinweis)
+                wahl = ort_wahl.WahlErgebnis(
+                    ort=ort_wahl.ORT_GITHUB,
+                    grund=hinweis,
+                    messungen=wahl.messungen,
+                    schwelle=wahl.schwelle,
+                    fallback_lokal=False,
+                    empfohlen=ort_wahl.ORT_GITHUB,
+                )
+                stufe = leiter.eigener_befehl(klon, gh_befehl, "komplett", zeitgrenze_s, ticket=spec)
+            else:
+                log.warning(
+                    "komplett_lauf: Speicher-Deckel gerissen (kein ort_wahl.github_befehl konfiguriert) — "
+                    "GitHub-Prüfung (#1022) einrichten, nicht den Nutzer fragen"
+                )
     dauer = round(time.monotonic() - start, 2)
     exit_code = stufe.ergebnis
     if exit_code == leiter.GRUEN:

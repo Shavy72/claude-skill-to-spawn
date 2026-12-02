@@ -49,7 +49,7 @@ import sys
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -186,7 +186,7 @@ def _lade(datei: Path) -> dict[str, Any] | None:
 
 
 def _jetzt() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _ist_klasse_2(f: Mapping[str, Any]) -> bool:
@@ -202,17 +202,18 @@ _LIVE_ART_WOERTER = frozenset(
     {"deploy", "deployen", "ausrollen", "live", "schalten", "freigabe", "freigeben", "starten"}
 )
 _LOESCH_WOERTER = frozenset({"lösch", "loesch", "delete", "entfern", "drop", "truncate", "destroy"})
-_NICHT_LIVE_WOERTER = (befugnis._KLASSE_2_WOERTER - {"live", "prod", "vps"}) | _LOESCH_WOERTER  # noqa: SLF001
+_NICHT_LIVE_WOERTER = (befugnis._KLASSE_2_WOERTER - {"live", "prod", "vps"}) | _LOESCH_WOERTER
 
 
 def _enthaelt_nicht_live_klasse_2(f: Mapping[str, Any]) -> bool:
     """True, sobald Frage, Vorschlag, Ziel oder Art ein Nicht-Live-Klasse-2-Wort trägt (Kosten, Konto, Löschen…)."""
     for feld in (f.get("frage"), f.get("vorschlag"), f.get("ziel"), f.get("art")):
-        norm = befugnis._norm(feld)  # noqa: SLF001 — einzige Normalisierung aus befugnis
+        text = befugnis._ohne_pfade_und_testnamen(feld) if isinstance(feld, str) else feld
+        norm = befugnis._norm(text)
         if not norm:
             continue
         teile = re.split(r"\W+", norm)
-        if any(w in norm for w in _NICHT_LIVE_WOERTER) or any(w in teile for w in befugnis._KLASSE_2_GANZWORT):  # noqa: SLF001
+        if any(w in norm for w in _NICHT_LIVE_WOERTER) or any(w in teile for w in befugnis._KLASSE_2_GANZWORT):
             return True
     return False
 
@@ -223,9 +224,9 @@ def ist_live_frage(f: Mapping[str, Any]) -> bool:
         return False
     if _enthaelt_nicht_live_klasse_2(f):
         return False
-    ziel = befugnis._norm(f.get("ziel"))  # noqa: SLF001
-    art = befugnis._norm(f.get("art"))  # noqa: SLF001
-    frage = befugnis._norm(f.get("frage"))  # noqa: SLF001
+    ziel = befugnis._norm(f.get("ziel"))
+    art = befugnis._norm(f.get("art"))
+    frage = befugnis._norm(f.get("frage"))
     ziel_live = any(w in ziel for w in _LIVE_ZIEL_WOERTER)
     art_teile = set(re.split(r"\W+", art)) if art else set()
     art_live = bool(art_teile & _LIVE_ART_WOERTER)
@@ -358,7 +359,7 @@ def einwerfen(
             raise OSError(f"Ticket {nummer}: {inhalt.stoerung}")
         if inhalt.beiseitelegen:
             # Nie überschreiben, was nicht lesbar ist (Datenverlust): beiseitelegen.
-            stempel = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            stempel = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
             datei.replace(datei.with_name(f"{datei.name}.kaputt-{stempel}"))
             log.warning("Kaputter Briefkasten %s nach .kaputt-%s verschoben.", datei, stempel)
         daten = daten or {"ticket": str(nummer), "fragen": []}

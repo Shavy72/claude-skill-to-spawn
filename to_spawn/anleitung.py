@@ -37,6 +37,32 @@ def master_rot_regel(hauptzweig: str = "", kennzeichen: str = MASTER_ROT_KENNZEI
     )
 
 
+def aufseher_master_rot_regel(hauptzweig: str = "", kennzeichen: str = MASTER_ROT_KENNZEICHEN) -> str:
+    """Aufseher-Regel für roten Hauptzweig durch einen fremden Commit (#1031), einzige Quelle.
+
+    Ohne geschweifte Klammern (Aufseher-Vorlagen laufen danach durch ``str.format``).
+    """
+    zweig = f"`origin/{hauptzweig}`" if hauptzweig else "der Hauptzweig (`origin/master`/`origin/main`)"
+    return (
+        f"Hauptzweig rot durch fremden Commit ({zweig}): Klasse 3, nie den Nutzer fragen — "
+        "du startest selbst ein master-rot-Ticket (`to_spawn.py befund --spec <S> --ticket <N> "
+        f'--stufe gelb --text "master-rot: …"`, Spitzen-Commit trägt „{kennzeichen}“ laut '
+        "`master_rot_regel`) und fährst es per `to_spawn.py neustart <S> <neu>` an."
+    )
+
+
+#: Aufseher-Regel bei rotem Hauptzweig (#1031), einzige Quelle für alle Aufseher-Texte.
+AUFSEHER_MASTER_ROT = aufseher_master_rot_regel()
+
+#: Aufseher-Regel bei gerissenem Speicher-Deckel in Prüfungen (#1031, Ort-Wahl #1022), einzige Quelle.
+AUFSEHER_SPEICHER_DECKEL = (
+    "Speicher-Deckel bei Prüfungen (OOM / MemoryMax / Exit 137): Klasse 3, nie den Nutzer fragen — "
+    "die Ort-Wahl prüft über GitHub (`ort_wahl.github_befehl` / `to_spawn.github_lauf`, GitHub zuerst, #1022); "
+    "fehlt im Repo noch `ort_wahl.github_befehl`, richtet ein Ticket den GitHub-Workflow ein oder du "
+    "entscheidest als Klasse 3 selbst."
+)
+
+
 #: Mindset (E10, E41, E40, E42): steht wortgleich im Aufseher-Prompt, in jedem
 #: Anstupser und in der Bau-Prompt-Vorlage.
 MINDSET = (

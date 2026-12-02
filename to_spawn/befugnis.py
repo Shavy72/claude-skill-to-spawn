@@ -236,18 +236,20 @@ _KLASSE_2_AM_WORTANFANG = re.compile(
 #: ``test_deploy_x.py`` nicht als Ganzwort treffen. ``staging`` nimmt Staging-Deploys aus,
 #: ``merge-base`` den Lese-Befehl, eigene ``ticket/``- oder ``wip/``-Zweige ohne Gefahr-Marke den
 #: alltäglichen Zweig-Push. :func:`einordnen` behält seine eigene Ziel/Art-Tabelle unverändert.
-_AKTION_DEPLOY_FRAGE = re.compile(r"(?<!\w)deploy(?:en|e|t|st)?(?!\w)", re.I)
-_AKTION_DEPLOY_GANZWORT = re.compile(r"(?<!\w)deploy(?!\w)", re.I)
-_AKTION_MERGE_FRAGE = re.compile(r"(?<!\w)merg(?:e|en|t|st)(?!\w)(?!-base)", re.I)
-_AKTION_MERGE_GANZWORT = re.compile(r"(?<!\w)merge(?!\w)(?!-base)", re.I)
-_AKTION_PUSH_FRAGE = re.compile(r"(?<!\w)push(?:en|e|t)?(?!\w)", re.I)
-_STAGING_GANZWORT = re.compile(r"(?<!\w)staging(?!\w)", re.I)
-_EIGENER_ZWEIG_TEXT = re.compile(r"(?:(?<=[\s:/(„\"'])|^)(?:refs/heads/)?(?:ticket|wip)/[a-z0-9][a-z0-9._-]*", re.I)
-_PUSH_LOESCH_ODER_PLUS = re.compile(r"(?:^|\s)[:+][^\s;]+", re.I)
+_AKTION_DEPLOY_FRAGE = re.compile(r"(?<!\w)deploy(?:en|e|t|st)?(?!\w)", re.IGNORECASE)
+_AKTION_DEPLOY_GANZWORT = re.compile(r"(?<!\w)deploy(?!\w)", re.IGNORECASE)
+_AKTION_MERGE_FRAGE = re.compile(r"(?<!\w)merg(?:e|en|t|st)(?!\w)(?!-base)", re.IGNORECASE)
+_AKTION_MERGE_GANZWORT = re.compile(r"(?<!\w)merge(?!\w)(?!-base)", re.IGNORECASE)
+_AKTION_PUSH_FRAGE = re.compile(r"(?<!\w)push(?:en|e|t)?(?!\w)", re.IGNORECASE)
+_STAGING_GANZWORT = re.compile(r"(?<!\w)staging(?!\w)", re.IGNORECASE)
+_EIGENER_ZWEIG_TEXT = re.compile(
+    r"(?:(?<=[\s:/(„\"'])|^)(?:refs/heads/)?(?:ticket|wip)/[a-z0-9][a-z0-9._-]*", re.IGNORECASE
+)
+_PUSH_LOESCH_ODER_PLUS = re.compile(r"(?:^|\s)[:+][^\s;]+", re.IGNORECASE)
 _PUSH_GEFAHR_TEXT = re.compile(
     r"(?:--(?:all|mirror|tags|delete)\b|(?<!\S)-[a-z]*d[a-z]*\b|--force(?!-with-lease)\b"
     r"|(?<!\S)-[a-z]*f[a-z]*\b|\b(?:main|master|hauptzweig)\b|:(?!//)[^\s;]+)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -298,17 +300,116 @@ def einordnen(ziel: str, art: str, gesichert: bool = False) -> int:
     return 3
 
 
+_TOKEN_RAND_LINKS = "`\"'„“‚‘([{<,:;!?"
+_TOKEN_RAND_RECHTS = "`\"'„“‚‘)]}>.,;:;!?"
+#: Echte ``.env``-Geheimnisdatei (nie maskieren); Beispiel-Vorlagen (.env.example etc.) sind harmlos.
+_ENV_ECHT = re.compile(r"(?<!\w)\.env(?!\.(?:example|sample|template|dist))(?!\w)", re.IGNORECASE)
+_ENV_VORLAGE = re.compile(r"(?:^|[\\/])\.env\.(?:example|sample|template|dist)$", re.IGNORECASE)
+#: Gefährliche Push-Refspecs wie ``ticket/12-x:main`` bleiben für :func:`_ist_aktion_klasse_2` sichtbar.
+_REFSPEC_GEFAHR = re.compile(r":(?:refs/heads/)?(?:main|master|hauptzweig)\b", re.IGNORECASE)
+#: Typische Code-, Skript-, Log-, Konfig- und Doku-Dateiendungen (Linux + Windows, #1031).
+_DATEI_ENDUNG = re.compile(
+    r"\.(?:py|pyi|sh|bash|zsh|ps1|bat|cmd|log|txt|md|rst|json|jsonl|ya?ml|toml|ini|cfg|conf"
+    r"|ts|tsx|js|jsx|mjs|cjs|css|scss|html|htm|xml|csv|sql|lock|bak|tmp|out|err|pid|sock"
+    r"|pyc|whl|tar|gz|zip|png|jpg|jpeg|svg|pdf)$",
+    re.IGNORECASE,
+)
+#: Temp-/Log-Dateinamen im ``mktemp``-Muster (z. B. ``safe-deploy-pytest.U2i042``): Bindestrich/Unterstrich
+#: im Stamm und kurze Endung mit mindestens einer Ziffer (TLDs wie ``.com``/``.de`` bleiben geschützt).
+_TEMP_DATEI = re.compile(
+    r"^[A-Za-z0-9_./\\~-]*[-_][A-Za-z0-9_.-]+\.(?=[A-Za-z0-9]{2,10}$)[A-Za-z0-9]*[0-9][A-Za-z0-9]*$"
+)
+#: Pfad-Anfänge (absolut, relativ, Windows-Laufwerk, typische Repo-Ordner; #1031).
+_PFAD_START = re.compile(
+    r"^(?:/|\\|\.{1,2}[\\/]|~[\\/]|[A-Za-z]:[\\/]"
+    r"|(?:tests?|src|app|scripts|skripte|to_spawn|docs|tmp|var|opt|logs?|config|lib|pkg|bin"
+    r"|frontend|backend|services|models|views|routes|migrations|fixtures)[\\/])",
+    re.IGNORECASE,
+)
+#: Testnamen und Testgruppen (``test_preis``, ``TestPreisRechner``, ``Depot/Serie/Preis-Tests``, #1031).
+_TEST_NAME_CI = re.compile(r"(?:^|[\\/])tests?_[A-Za-z0-9_]+$|[-_](?:tests?|testsuite|specs?)$", re.IGNORECASE)
+_TEST_KLASSE = re.compile(r"(?:^|[\\/])Test[A-Z][A-Za-z0-9_]*$")
+#: Echte Ausführung eines Deploy-/Live-/VPS-Skripts (keine bloße Nennung im Fehlerbericht, #1031).
+_DEPLOY_SKRIPT_ZIEL = (
+    r"[`'\"„“]?(?P<skript>[^\s;&|()`'\"„“]*(?:deploy|rollout|release|publish|live|prod|vps)"
+    r"[^\s;&|()`'\"„“]*\.(?:sh|bash|ps1|py|bat|cmd))[`'\"„“]?"
+)
+_SKRIPT_SHELL_AUFRUF = re.compile(
+    r"(?:(?<![\w.-])(?:bash|sh|zsh|source|python3?|node)\s+(?:-\S+\s+)*|\./)" + _DEPLOY_SKRIPT_ZIEL,
+    re.IGNORECASE,
+)
+_SKRIPT_VERB_DANACH = re.compile(
+    _DEPLOY_SKRIPT_ZIEL
+    + r"[^.!?;,()\n]{0,35}(?<!\w)(?:ausführ\w*|start\w*|deploy\w*|ausroll\w*|schalt\w*|laufen\s+lassen|run|execute)\b",
+    re.IGNORECASE,
+)
+_SKRIPT_VERB_DAVOR = re.compile(
+    r"(?<!\w)(?:starte|führe|fuehre|deploye|execute|run)\s+(?:\S+\s+){0,2}" + _DEPLOY_SKRIPT_ZIEL,
+    re.IGNORECASE,
+)
+
+
+def _ist_pfad_oder_testname(kern: str) -> bool:
+    """``True``, wenn ``kern`` ein Pfad, Dateiname oder Testname ohne geheime ``.env``/URL/Refspec ist (#1031)."""
+    if not kern or "://" in kern or "-/" in kern:
+        return False
+    if _ENV_ECHT.search(kern) or _REFSPEC_GEFAHR.search(kern):
+        return False
+    if "::" in kern or _ENV_VORLAGE.search(kern):
+        return True
+    if _DATEI_ENDUNG.search(kern) or _TEMP_DATEI.match(kern):
+        return True
+    if _PFAD_START.match(kern):
+        return True
+    return bool(_TEST_NAME_CI.search(kern) or _TEST_KLASSE.search(kern))
+
+
+def _ohne_pfade_und_testnamen(text: str) -> str:
+    """Maskiert Pfade, Dateinamen und Testnamen in freiem Text, damit sie keinen Klasse-2-Fehlalarm auslösen (#1031).
+
+    URLs (``https://…``), echte ``.env``-Pfade, ``Live-/Kosten-/Konto-Handlung:`` und gefährliche
+    Git-Refspecs bleiben bewusst unberührt.
+    """
+    norm = unicodedata.normalize("NFKC", text)
+
+    def _ersetze(m: re.Match[str]) -> str:
+        wort = m.group(0)
+        kern = wort.lstrip(_TOKEN_RAND_LINKS).rstrip(_TOKEN_RAND_RECHTS)
+        return " " if _ist_pfad_oder_testname(kern) else wort
+
+    return re.sub(r"\S+", _ersetze, norm)
+
+
+def _ist_skript_ausfuehrung(text: str) -> bool:
+    """``True``, wenn ``text`` ausdrücklich das Ausführen eines Live-/Deploy-/VPS-Skripts nennt (#1031)."""
+    norm = unicodedata.normalize("NFKC", text)
+    for muster in (_SKRIPT_SHELL_AUFRUF, _SKRIPT_VERB_DANACH, _SKRIPT_VERB_DAVOR):
+        for treffer in muster.finditer(norm):
+            skript = treffer.group("skript").lower().replace("\\", "/")
+            if any(a in skript for a in ("staging", "tests/", "test_", "pytest")):
+                continue
+            return True
+    return False
+
+
 def ist_klasse_2(*texte: object) -> bool:
     """``True``, sobald einer der Texte ein Klasse-2-Wort oder ein Klasse-2-Aktionswort trägt.
 
     Für freie Texte ohne Ziel/Art-Raster (z. B. Frage und Vorschlag im Briefkasten); Nicht-Strings
-    zählen nicht. Prüft :data:`_KLASSE_2_WOERTER`/:data:`_KLASSE_2_GANZWORT` sowie die Ganzwort-Regel
-    für ``deploy`` (ohne Staging), ``merge`` und ``push`` außerhalb eigener Zweige (#383).
+    zählen nicht. Wörter, die nur in Pfaden, Dateinamen oder Testnamen stehen (``/``, ``.py``,
+    ``.sh``, ``tests/…``, ``Depot/Serie/Preis-Tests``, ``safe-deploy-pytest.U2i042``), lösen ohne
+    echte Handlung keine Klasse 2 aus (#1031). Prüft :data:`_KLASSE_2_WOERTER`/:data:`_KLASSE_2_GANZWORT`,
+    ausdrückliche Deploy-/Live-Skript-Ausführungen sowie die Ganzwort-Regel für ``deploy``
+    (ohne Staging), ``merge`` und ``push`` außerhalb eigener Zweige (#383).
     """
     sauber = [t for t in texte if isinstance(t, str) and t.strip()]
     if not sauber:
         return False
-    return any(_ist_klasse_2(_norm(t)) for t in sauber) or _ist_aktion_klasse_2("\n".join(sauber), mit_push=True)
+    gesamt = "\n".join(sauber)
+    if _ist_skript_ausfuehrung(gesamt):
+        return True
+    bereinigt = [_ohne_pfade_und_testnamen(t) for t in sauber]
+    return any(_ist_klasse_2(_norm(t)) for t in bereinigt) or _ist_aktion_klasse_2("\n".join(bereinigt), mit_push=True)
 
 
 def ist_klasse_2_am_wortanfang(*texte: object) -> bool:
@@ -369,9 +470,12 @@ def handlung_klasse_2(
 
 def _erste(werte: Iterable[str], finde: Callable[[str], str | None]) -> str | None:
     for wert in werte:
-        if isinstance(wert, str) and wert.strip():
-            if (treffer := finde(unicodedata.normalize("NFKC", wert))) is not None:
-                return treffer
+        if (
+            isinstance(wert, str)
+            and wert.strip()
+            and (treffer := finde(unicodedata.normalize("NFKC", wert))) is not None
+        ):
+            return treffer
     return None
 
 
@@ -401,7 +505,7 @@ _DEPLOY_SKRIPT = re.compile(
     r"(?:=|\bin\s+|['\"(\[,]\s*)[\w./~-]*(?:deploy|rollout|release|publish)[\w.-]*\.(?:sh|ps1)(?![\w.])"
 )
 #: Heredoc-Inhalt; dort zählt auch Zitiertes (``subprocess.run(['ssh', …])``).
-_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)(?=\n[ \t]*\2[ \t]*(?:\n|$)|\Z)", re.S)
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)(?=\n[ \t]*\2[ \t]*(?:\n|$)|\Z)", re.DOTALL)
 #: ``git`` samt beliebigen Global-Optionen (``-C <pfad>``, ``-C "…"``, ``-P``, ``--no-pager``, ``-c k=v``).
 _GIT = (
     r"\bgit(?:\s+(?:-[a-z](?:\s+(?!push\b)[^-\s;&|\n][^\s;&|\n]*)?"
@@ -422,8 +526,10 @@ _BEFEHL = re.compile(
             # Merge (``git push`` prüft gesammelt :func:`_push_treffer`)
             r"\bgh\s+pr\s+merge\b|\bgh\s+api\b[^;&|\n]*/merge\b",
             # HTTP mit Schreib-Methode
-            r"\bcurl\b[^;&|\n]*?(?:\s-[a-z]*x\s*(?:post|put|delete|patch)\b|--request[\s=]+(?:post|put|delete|patch)\b"
-            r"|\s-d(?![\w-])|\s--data[\w-]*|\s--form\b)",
+            (
+                r"\bcurl\b[^;&|\n]*?(?:\s-[a-z]*x\s*(?:post|put|delete|patch)\b|--request[\s=]+(?:post|put|delete|patch)\b"
+                r"|\s-d(?![\w-])|\s--data[\w-]*|\s--form\b)"
+            ),
             r"\bwget\b[^;&|\n]*--post",
             # Zugang
             r"(?<![\w.-])bw\s+[a-z]",
@@ -539,24 +645,24 @@ def _befehl_zeile(befehl: str) -> str | None:
 
 #: Ziel einer Live-Handlung; als Wortteil erlaubt („neuerVps“, „deployProd“), aber nicht vor einem
 #: weiteren Buchstaben („deliver“, „reproduziert“, „Produkt“).
-_LIVE_ZIEL = re.compile(r"(?:live|prod|produktion|production|vps|hauptapp)(?![a-zäöüß])", re.I)
+_LIVE_ZIEL = re.compile(r"(?:live|prod|produktion|production|vps|hauptapp)(?![a-zäöüß])", re.IGNORECASE)
 _LIVE_VERB = re.compile(
     # Trennbare Verben („spiele … ein“, „rolle … aus“, „starte … neu“): Stamm allein zählt.
     r"(?<!\w)(?:(?:ein|aus|neu)?(?:ge)?(?:deploy|schalt|roll|spiel|start|restart)|aus(?:ge)?liefer"
     r"|veröffentlich|hoch(?:ge)?lad)\w*",
-    re.I,
+    re.IGNORECASE,
 )
 _TEXT_FEST = re.compile(
     r"go[-_ ]?live(?![a-zäöüß])"
     r"|(?<!\w)(?:geht|ging|gehen|gegangen)\s+(?:(?:jetzt|direkt|sofort|gleich)\s+)?live(?!\w)"
     r"|(?<!\w)(?:live|prod)[-_ ]?(?:deploy\w*|stand|server|system|db|datenbank|daten|umgebung|app|instanz"
     r"|container|api)(?!\w)",
-    re.I,
+    re.IGNORECASE,
 )
 #: (Verb, Objekt) je Satz, höchstens :data:`_ABSTAND` Zeichen auseinander, beliebige Reihenfolge;
 #: Konto-Objekte dürfen Wortteil sein („Kundenkonto“).
 _TEXT_PAARE = tuple(
-    (re.compile(v, re.I), re.compile(o, re.I))
+    (re.compile(v, re.IGNORECASE), re.compile(o, re.IGNORECASE))
     for v, o in (
         (  # Kosten
             r"(?<!\w)(?:kauf|bestell|bezahl|abonnier|kündig|überweis|gekauf|gekündig|buch(?:e|en|t|te|ten|ung))\w*",
@@ -620,7 +726,8 @@ def klasse_2_erkennung() -> str:
     ganzwort = ", ".join(sorted(_KLASSE_2_GANZWORT))
     return (
         f"{_KLASSE_2.text} (erkannt an: {teilwort}, auch als Wortteil; "
-        f"{ganzwort} nur als ganzes Wort; sowie deploy ohne Staging, merge und push außerhalb eigener ticket-/wip-Zweige)"
+        f"{ganzwort} nur als ganzes Wort; sowie deploy ohne Staging, merge und push außerhalb eigener ticket-/wip-Zweige; "
+        "Wörter nur in Pfaden, Dateinamen oder Testnamen ohne echte Handlung zählen nicht)"
     )
 
 
@@ -690,7 +797,7 @@ def aufseher_text(befehl: str) -> str:
         "gleiche Klassen; Klasse 3 per Issue-Kommentar (max. 2 Zeilen) + "
         f"`{b} eintrag --ticket <N> --typ entscheidung --frage … --wahl … --grund …`; "
         f"Klasse 2 {KLASSE_2_WEITERGABE}: Kommentar im Ticket „{KLASSE_2_KOMMENTAR}: <Frage>“. "
-        f"Maßstab für deine Antworten auf Fragen der Bau-Sessions: {_linie()}"
+        f"Maßstab für deine Antworten auf Fragen der Bau-Sessions: {_linie()} {_aufseher_betriebsregeln()}"
     )
 
 
@@ -720,3 +827,10 @@ def _linie() -> str:
     from .anleitung import entscheidungs_linie
 
     return entscheidungs_linie()
+
+
+def _aufseher_betriebsregeln() -> str:
+    """Aufseher-Regeln für roten Hauptzweig und Speicher-Deckel aus ``anleitung`` (#1031); spät importiert."""
+    from .anleitung import AUFSEHER_MASTER_ROT, AUFSEHER_SPEICHER_DECKEL
+
+    return f"{AUFSEHER_MASTER_ROT} {AUFSEHER_SPEICHER_DECKEL}"
