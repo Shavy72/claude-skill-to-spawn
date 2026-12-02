@@ -210,6 +210,65 @@ def test_speicher_30_worktrees_nur_eigene_spec_unter_20s(tmp_path: Path, monkeyp
             assert f"wt-{nr}" not in log_ordner, f"Fremder Worktree wt-{nr} wurde angefasst"
 
 
+def test_speicher_trocken_30_worktrees_nur_eigene_spec_ohne_globale_nacharbeiten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``speicher.cli(..., trocken=True, sitzung="spec-42")`` bei 30 Worktrees unter Windows
+    und Platznot: < 20 s, nur die 5 eigenen Spec-Worktrees geprüft/geloggt, fremde Worktrees
+    unberührt/ungeloggt und keine globalen Nacharbeiten (``temp_ordner.aufraeumen`` unaufgerufen)."""
+    eigene = [1001, 1002, 1003, 1004, 1005]
+    fremde_spec = list(range(2001, 2021))  # 20 fremde Tickets im selben Repo
+    fremde_repo = list(range(3001, 3006))  # 5 Tickets in fremdem Repo
+    assert len(eigene) + len(fremde_spec) + len(fremde_repo) == 30
+
+    konfig, wurzeln = _basis_repo_und_worktrees(
+        tmp_path,
+        eigene_tickets=eigene,
+        fremde_spec_tickets=fremde_spec,
+        fremde_repo_tickets=fremde_repo,
+    )
+    log_datei = _windows_speicher_welt(tmp_path, monkeypatch, wurzeln, platte="0.095")
+
+    gh_abfragen: list[int] = []
+
+    def _fake_gh_ticket(ticket: int, _repo: str | None) -> dict[str, Any]:
+        gh_abfragen.append(ticket)
+        return {"state": "CLOSED", "closedAt": "2026-11-01T10:00:00Z"}
+
+    temp_aufrufe = 0
+
+    def _zaehle_temp_aufraeumen(**_kw: object) -> list[object]:
+        nonlocal temp_aufrufe
+        temp_aufrufe += 1
+        return []
+
+    monkeypatch.setattr(hausmeister, "_gh_ticket", _fake_gh_ticket)
+    monkeypatch.setattr(hausmeister_windows, "_prozesse", lambda *_a, **_kw: [])
+    monkeypatch.setattr(hausmeister.temp_ordner, "aufraeumen", _zaehle_temp_aufraeumen)
+
+    start = time.monotonic()
+    rc = speicher.cli(konfig, trocken=True, sitzung="spec-42")
+    dauer = time.monotonic() - start
+
+    assert rc == 0
+    assert dauer < 20.0, f"speicher.cli --trocken dauerte {dauer:.2f} s (Grenze < 20 s)"
+    assert set(gh_abfragen) == set(eigene), (
+        f"Nur eigene Spec-Tickets dürfen im Trockenlauf geprüft werden, gesehen: {sorted(set(gh_abfragen))}"
+    )
+    assert temp_aufrufe == 0, f"Keine globalen Nacharbeiten im eingegrenzten Trockenlauf ({temp_aufrufe}×)"
+
+    # Alle 30 Worktrees bleiben im Trockenlauf stehen (fremde sowieso unberührt).
+    for nr in (*eigene, *fremde_spec, *fremde_repo):
+        assert (wurzeln / f"wt-{nr}").is_dir()
+
+    # Hausmeister-Log enthält genau die 5 eigenen Spec-Worktrees (trocken=True), keine fremden.
+    assert log_datei.is_file(), "Hausmeister-Log für die 5 eigenen Spec-Worktrees erwartet"
+    log_zeilen = [json.loads(z) for z in log_datei.read_text(encoding="utf-8").splitlines() if z.strip()]
+    log_ordner = {Path(z["ordner"]).name for z in log_zeilen if z.get("ordner")}
+    assert log_ordner == {f"wt-{nr}" for nr in eigene}, f"Erwartet nur eigene Worktrees im Log, gesehen: {log_ordner}"
+    assert all(z.get("trocken") is True for z in log_zeilen), log_zeilen
+
+
 def test_speicher_ohne_manifest_grenzt_auf_eigenes_repo_ein(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ohne Spec-Manifest prüft ``speicher.cli`` unter Windows nur Worktrees des eigenen Repos."""
     eigene = [1101, 1102]

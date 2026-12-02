@@ -1154,6 +1154,24 @@ def _windows_eigenes_repo(konfig: dict[str, Any] | None) -> Path | None:
     return None
 
 
+def _windows_platte_parameter(konfig: dict[str, Any] | None, sitzung: str | None) -> dict[str, Any]:
+    """Start-Check-Parameter für Windows (Zeitgrenze + aktuelle Spec/eigenes Repo, #1003).
+
+    Außerhalb von Windows leer (``{}``) — Linux bleibt unverändert.
+    """
+    from to_spawn import hausmeister  # spät: hausmeister → aufpasser → speicher
+
+    if not (sys.platform == "win32" or hausmeister._ist_windows()):
+        return {}
+    win_tickets, _ = _windows_spec_kontext(konfig, sitzung)
+    win_repo = _windows_eigenes_repo(konfig)
+    return {
+        "zeitlimit_s": hausmeister.START_ZEITLIMIT_S,
+        "nur_tickets": win_tickets,
+        "nur_repo": win_repo,
+    }
+
+
 def _platte_pruefen(
     loeschen: bool = True,
     nur_messen: bool = False,
@@ -1226,19 +1244,8 @@ def _platte_je_start(sitzung: str | None, konfig: dict[str, Any] | None = None) 
                     return ok, grund
         except OSError:
             pass
-    from to_spawn import hausmeister  # spät: hausmeister → aufpasser → speicher
-
-    if sys.platform == "win32" or hausmeister._ist_windows():
-        effektiv_konfig = konfig if konfig is not None else _START_KONFIG.get()
-        win_tickets, _ = _windows_spec_kontext(effektiv_konfig, sitzung)
-        win_repo = _windows_eigenes_repo(effektiv_konfig)
-        ergebnis = _platte_pruefen(
-            zeitlimit_s=hausmeister.START_ZEITLIMIT_S,
-            nur_tickets=win_tickets,
-            nur_repo=win_repo,
-        )
-    else:
-        ergebnis = _platte_pruefen()
+    effektiv_konfig = konfig if konfig is not None else _START_KONFIG.get()
+    ergebnis = _platte_pruefen(**_windows_platte_parameter(effektiv_konfig, sitzung))
     if sitzung:
         try:
             stempel = _stempel(sitzung)
@@ -1323,7 +1330,7 @@ def cli(
         print(staffel_s(konfig))
         return 0
     if trocken:
-        platte_ok, platte_grund = _platte_pruefen(loeschen=False)
+        platte_ok, platte_grund = _platte_pruefen(loeschen=False, **_windows_platte_parameter(konfig, sitzung))
     else:
         konfig_token = _START_KONFIG.set(konfig)
         try:
