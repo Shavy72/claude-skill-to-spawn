@@ -78,7 +78,13 @@ def test_windows_pfad_unter_linux_ignoriert_und_plattform_standard(
     assert pfad1 == erwartet
     assert pfad2 == erwartet
     assert pfad3 == (tmp_path / "heim" / "wt" / "FLOWBASE" / "wt-147").as_posix()
-    assert "C:/" not in pfad1 and "d:/" not in pfad1 and "server" not in pfad1
+    # Unter Windows liegt tmp_path selbst unter C:/… — daher gegen die fremden Zielpfade prüfen.
+    assert (
+        "C:/dev/" not in pfad1
+        and "d:/wt/" not in pfad1
+        and "freigabe" not in pfad1
+        and fremd_pfad.replace("\\", "/") not in pfad1
+    )
 
     # Genau eine Warnung beim Start — keine Dauerschleife bei wiederholten Aufrufen.
     warnungen = [r for r in caplog.records if r.levelno == logging.WARNING and "worktree_basis" in r.getMessage()]

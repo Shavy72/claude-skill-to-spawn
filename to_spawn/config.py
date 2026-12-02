@@ -429,7 +429,7 @@ def ist_plattfremder_pfad(pfad: str, plattform: str | None = None) -> bool:
 
     Unter POSIX (Linux/macOS): Windows-Laufwerksbuchstabe (``C:/…``, ``C:\\…``) oder
     Windows-UNC-Pfad (``\\\\server\\…``). Unter Windows: absoluter POSIX-Pfad ohne
-    Laufwerksbuchstabe (``/home/…``, ``/tmp/…``; nicht ``//server/…``). ``~``-Pfade
+    Laufwerksbuchstabe (``/home/…``, ``/srv/…``; nicht ``//server/…``). ``~``-Pfade
     (``~/wt/…``) gelten auf beiden Plattformen.
     """
     text = pfad.strip()
