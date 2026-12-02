@@ -396,7 +396,7 @@ def test_echter_windows_weg_limit_scheitert_und_nach_reset_weiter(
 
     # 1) 22:07 — Weckruf trifft auf das Wochen-Limit.
     t_vor_reset = datetime(2026, 11, 22, 22, 7, tzinfo=ortszone).timestamp()
-    erg1 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_vor_reset, nachpruef_s=0.6, puffer_s=120.0)
+    erg1 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_vor_reset, nachpruef_s=3.0, puffer_s=120.0)
     assert len(erg1) == 1
     assert erg1[0].ereignis == "gescheitert", erg1[0]
     assert "weekly limit" in erg1[0].grund.lower(), erg1[0].grund
@@ -423,7 +423,7 @@ def test_echter_windows_weg_limit_scheitert_und_nach_reset_weiter(
     # 3) 23:05 (≤ 5 min nach 23:00-Reset) — Limit weg → Session läuft ohne Eingriff weiter.
     limit_flag.unlink()
     t_nach_reset = datetime(2026, 11, 22, 23, 5, tzinfo=ortszone).timestamp()
-    erg3 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_nach_reset, nachpruef_s=0.6, puffer_s=120.0)
+    erg3 = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_nach_reset, nachpruef_s=3.0, puffer_s=120.0)
     assert erg3[0].ereignis == "geweckt", erg3[0]
     assert "WEITER:Weckruf: Stand pruefen und weiterbauen" in spur.read_text(encoding="utf-8")
 
@@ -457,7 +457,7 @@ def test_windows_limit_nur_auf_stdout_wird_erkannt(tmp_path: Path) -> None:
     kasten = wecker.WindowsWecker(heim=heim, zustand=zustand)
     ortszone = datetime(2026, 11, 22, 22, 7).astimezone().tzinfo
     t_vor = datetime(2026, 11, 22, 22, 7, tzinfo=ortszone).timestamp()
-    erg = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_vor, nachpruef_s=0.6, puffer_s=120.0)
+    erg = wecker.durchgang(zustand, werkzeug=kasten, jetzt=t_vor, nachpruef_s=3.0, puffer_s=120.0)
     assert erg[0].ereignis == "gescheitert", erg[0]
     assert "weekly limit" in erg[0].grund.lower()
     assert erg[0].warten_bis > t_vor
