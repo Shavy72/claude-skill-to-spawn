@@ -77,7 +77,7 @@ def aktive_laeufe(
     tmux_sitzungen: Sequence[str] | None = None,
     eigene_pids: Collection[int] | None = None,
 ) -> list[str]:
-    """Liste aktiver Bau-/Aufseher-/Wache-/Leitstand-Läufe und ``spec-*``-tmux-Sitzungen.
+    """Liste aktiver Bau-/Aufseher-/Capo-/Leitstand-Läufe und ``spec-*``-tmux-Sitzungen.
 
     Nutzt dieselbe Prozess- und tmux-Erkennung wie ``prozessbaum``, ``speicher``,
     ``tmux_aufruf`` und ``hausmeister`` (plattformgleich Linux + Windows).
@@ -219,7 +219,6 @@ def _installer_windows(
         "capture_output": True,
         "timeout": INSTALL_ZEITLIMIT_S,
         **konsole.UNTERPROZESS_TEXT,
-        **prozessbaum.fensterlos(),
     }
     try:
         try:
@@ -239,6 +238,7 @@ def _installer_windows(
                     ],
                     check=False,
                     **lauf_kw,
+                    **prozessbaum.fensterlos(),
                 )
             else:
                 fertig = subprocess.run(
@@ -254,6 +254,7 @@ def _installer_windows(
                     ],
                     check=False,
                     **lauf_kw,
+                    **prozessbaum.fensterlos(),
                 )
         except FileNotFoundError:
             if profil is not None:
@@ -272,6 +273,7 @@ def _installer_windows(
                     ],
                     check=False,
                     **lauf_kw,
+                    **prozessbaum.fensterlos(),
                 )
             else:
                 fertig = subprocess.run(
@@ -287,6 +289,7 @@ def _installer_windows(
                     ],
                     check=False,
                     **lauf_kw,
+                    **prozessbaum.fensterlos(),
                 )
     except (OSError, subprocess.TimeoutExpired) as fehler:
         return False, str(fehler)

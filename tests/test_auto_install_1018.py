@@ -67,6 +67,8 @@ def _setup_auto_install_umgebung(
         origin_url=ORIGIN_URL,
         marker_text="Stand Alt\n",
     )
+    for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        _git(klon, "config", k, v)
     # .gitignore (wie im echten Repo, damit __pycache__ den Klon nicht dirty macht)
     # + globale_regeln.py braucht mindestens eine Regel-Datei in kette/global/.
     (klon / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
