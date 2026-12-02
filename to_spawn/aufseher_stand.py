@@ -70,6 +70,7 @@ from to_spawn import (
     briefkasten,
     capo,
     config,
+    erlaubt,
     gh,
     komplett_lauf,
     manifest,
@@ -780,6 +781,97 @@ def _wortfenster_kurz(zeile: str, grenze: int) -> str:
     return ("…" if a else "") + " ".join(w[a:b]) + ("…" if b < len(w) else "")
 
 
+#: Pure Rahmen-Zeilen (z. B. ``╭────╮``, ``╰────╯``, ``────``, ``╌╌╌╌``) in Rückfrage-Dialogen.
+_DIALOG_RAHMEN = re.compile(r"^[╭╮╰╯─━┄┅┈┉╌╍═\s]+$")
+#: Beginn des Rückfrage-Prompts/Menüs (ab hier stehen Auswahloptionen, keine Werkzeug-Aufrufe).
+_DIALOG_MENUE = re.compile(
+    r"^(?:"
+    r"Do you want to\b"
+    r"|[>❯]\s*\d+\.\s"
+    r"|\d+\.\s*(?:Yes|No)\b"
+    r"|Yes,\s+and\s+don['’]t\s+ask\s+again\b"
+    r"|Esc to cancel\b"
+    r"|Enter to confirm\b"
+    r")",
+    re.IGNORECASE,
+)
+#: Erste Menü-Auswahlzeile (z. B. ``❯ 1. Yes`` oder ``1. Yes``) als Rückfall-Grenze ohne ``Do you want to``.
+_DIALOG_ERSTE_OPTION = re.compile(r"^[>❯]?\s*1\.\s", re.IGNORECASE)
+#: Werkzeug-Aufruf in einer Dialog-Zeile: ``Bash(...)``, ``Write(.env)``, ``mcp__x__deploy(...)``.
+_DIALOG_TOOL = re.compile(r"^([A-Za-z_][\w.-]*)\((.*)\)$")
+#: MCP-Werkzeugname auch ohne Klammern (z. B. Box-Kopfzeile ``mcp__vps__deploy``).
+_DIALOG_MCP = re.compile(r"\bmcp__[A-Za-z0-9_.-]+")
+#: Datei-Werkzeuge im Rückfrage-Dialog (Basis: :data:`erlaubt.WERKZEUGE_MIT_PFAD`).
+_DIALOG_DATEI_WERKZEUGE: frozenset[str] = erlaubt.WERKZEUGE_MIT_PFAD | frozenset({"Create", "Update", "Delete"})
+#: Box-Kopfzeilen eines Datei-Dialogs ohne ``Tool(...)``-Klammern (z. B. ``Write file``, ``Edit file``).
+_DIALOG_DATEI_KOPF = re.compile(r"^(?:Write|Edit|Create|Update|Read|Delete)\s+file\b", re.IGNORECASE)
+#: Führende Claude-Ausgabe-Einrückung ``⎿`` (samt optionalem Shell-Prompt ``$ ``) in Dialog-Zeilen.
+_DIALOG_AUSGABE_PRAEFIX = re.compile(r"^⎿\s*(?:\$\s+)?")
+
+
+def _dialog_zeile_sauber(zeile: str) -> str:
+    """Dialog-Zeile ohne Farben, Box-Ränder (``│``) und führende Status-Zeichen (#1031)."""
+    sauber = aufpasser.ohne_farben(zeile).strip().strip("│┃").strip()
+    sauber = _STATUS_PRAEFIX.sub("", sauber).strip()
+    return _DIALOG_AUSGABE_PRAEFIX.sub("", sauber).strip()
+
+
+def _dialog_handlung(text: str) -> str | None:
+    """Prüft nur Dialog-Zeilen VOR dem Rückfrage-Prompt/Menü gezielt über :func:`befugnis.handlung_klasse_2` (#1031)."""
+    saubere = [s for z in unbeaufsichtigt(text) if (s := _dialog_zeile_sauber(z)) and not _DIALOG_RAHMEN.fullmatch(s)]
+    if not saubere:
+        return None
+    # Aktuellen (untersten) Prompt-/Menü-Block am Dialog-Ende ausklammern.
+    fenster = saubere[-(FRAGE_ZEILEN * 2) :]
+    prompt_idx = next(
+        (i for i in range(len(fenster) - 1, -1, -1) if fenster[i].lower().startswith("do you want to")),
+        None,
+    )
+    if prompt_idx is None:
+        prompt_idx = next(
+            (i for i in range(len(fenster) - 1, -1, -1) if _DIALOG_ERSTE_OPTION.match(fenster[i])),
+            None,
+        )
+    if prompt_idx is not None:
+        vor_menue = [z for z in fenster[:prompt_idx] if not _DIALOG_MENUE.match(z)][-FRAGE_ZEILEN:]
+    else:
+        ende = len(fenster)
+        while ende > 0 and _DIALOG_MENUE.match(fenster[ende - 1]):
+            ende -= 1
+        vor_menue = [z for z in fenster[:ende] if not _DIALOG_MENUE.match(z)][-FRAGE_ZEILEN:]
+
+    befehle: list[str] = []
+    werkzeuge: list[str] = []
+    pfade: list[str] = []
+    ist_datei_dialog = False
+    for zeile in vor_menue:
+        werkzeuge.extend(_DIALOG_MCP.findall(zeile))
+        treffer = _DIALOG_TOOL.match(zeile)
+        if treffer:
+            tool, arg = treffer.group(1), treffer.group(2).strip()
+            werkzeuge.append(tool)
+            if tool == "Bash":
+                if arg:
+                    befehle.append(arg)
+            elif tool in _DIALOG_DATEI_WERKZEUGE:
+                if arg:
+                    pfade.append(arg)
+            elif arg and not tool.lower().startswith("mcp__"):
+                befehle.append(arg)
+            continue
+        if _DIALOG_DATEI_KOPF.match(zeile):
+            ist_datei_dialog = True
+            rest = _DIALOG_DATEI_KOPF.sub("", zeile).strip()
+            if rest:
+                pfade.append(rest)
+            continue
+        if ist_datei_dialog:
+            pfade.append(zeile)
+        else:
+            befehle.append(zeile)
+    return befugnis.handlung_klasse_2(befehle=befehle, werkzeuge=werkzeuge, pfade=pfade)
+
+
 def _grund_kurz(zeile: str, grenze: int) -> str:
     """Sperr-Grund auf höchstens ``grenze`` Zeichen kürzen; :data:`befugnis.HANDLUNG_KOPF` bleibt erhalten (#1031)."""
     if len(zeile) <= grenze:
@@ -789,6 +881,8 @@ def _grund_kurz(zeile: str, grenze: int) -> str:
         rest = zeile[len(kopf) :].strip()
         platz = max(20, grenze - len(kopf) - 1)
         kern = _wortfenster_kurz(rest, platz) if rest else ""
+        if len(kern) > platz:
+            kern = _kuerzen(kern, platz)
         return f"{kopf} {kern}".strip()
     return _wortfenster_kurz(zeile, grenze)
 
@@ -827,8 +921,8 @@ def mit_grund(frage: str, grund: str | None) -> str:
     grund_sauber = frage_normalisieren(grund) if grund else ""
     if not frage or not grund_sauber or befugnis.hat_sperrmarke(frage):
         return frage
-    grund_kurz = _grund_kurz(grund_sauber, FRAGE_MAX // 2)
-    rest = frage_kurz(frage, max(FRAGE_MAX - len(grund_kurz) - 3, FRAGE_MAX // 2))
+    grund_kurz = _grund_kurz(grund_sauber, FRAGE_MAX // 2 - 3)
+    rest = frage_kurz(frage, max(FRAGE_MAX - len(grund_kurz) - 3, 20))
     return " ".join(f"{grund_kurz} … {rest.lstrip('…')}".split())
 
 
@@ -861,8 +955,7 @@ def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str
     pruefung = verlauf_pruefung.pruefen(ziel, q, stelle)
     grund = pruefung.grund
     if grund is None and text and aufpasser.rueckfrage(text):
-        dialog_zeilen = [sauber for z in unbeaufsichtigt(text) if (sauber := _zeile_normalisieren(z))][-FRAGE_ZEILEN:]
-        treffer = befugnis.handlung_klasse_2(befehle=dialog_zeilen)
+        treffer = _dialog_handlung(text)
         if treffer is not None:
             grund = treffer if befugnis.hat_sperrmarke(treffer) else f"{befugnis.HANDLUNG_KOPF} {treffer}"
     return mit_grund(frage, grund), pruefung.bis

@@ -365,8 +365,10 @@ def handlung_klasse_2(
     ``befehle`` = Shell-Befehle (ohne Inhalte von Anführungszeichen und Heredocs, außer hinter
     ``bash -c``/``eval``/``ssh <host>`` …), ``werkzeuge`` = Werkzeug-Namen, ``pfade`` =
     Datei-Pfade (Inhalte nie). Rückgabe: die Zeile, zusammengezogen; trägt sie selbst kein
-    Klasse-2-Wort, steht :data:`HANDLUNG_KOPF` davor. Freie Fragen und Vorschläge bleiben bei der
-    breiten :func:`ist_klasse_2` (Wortteile zählen dort).
+    Klasse-2-Wort, steht :data:`HANDLUNG_KOPF` davor. Für Briefkasten- und Fenster-Fragen gilt
+    seit #1031 nicht mehr die Wortliste :func:`ist_klasse_2`, sondern explizite Klasse 2,
+    :func:`einordnen` (``ziel``/``art``) sowie :func:`hat_sperrmarke` (:func:`ist_klasse_2` bleibt
+    für enge Rückfall- und Sicherheitsprüfungen).
 
     Bekannte Rest-Risiken: ein Deploy-Weg ohne Muster rutscht durch (Skript ohne Deploy-Wort im
     Namen und ohne ``--prod``, Befehl in einer Datei); Kosten durch Lese-Aufrufe bezahlter
@@ -465,7 +467,7 @@ _BEFEHL = re.compile(
 _SQL = re.compile(r"\b(?:drop\s+(?:table|database|schema)|delete\s+from|truncate\s+table)\b")
 _RM = re.compile(r"(?:^|[;&|(`\s])rm\s+([^;&|\n`)]*)")
 _RM_ERLAUBT = re.compile(r"(?:/tmp/|/var/tmp/|(?:~|\$\{?home\}?|/home/[^/\s]+|/root)/wt/)")
-_PUSH = re.compile(_GIT + r"\s+push\b([^;&|\n]*)")
+_PUSH = re.compile(_GIT + r"\s+push\b([^;&|\n`)]*)")
 _EIGENER_ZIEL = re.compile(r"(?:refs/heads/)?(?:wip|ticket)/[a-z0-9][a-z0-9._-]*$")
 
 

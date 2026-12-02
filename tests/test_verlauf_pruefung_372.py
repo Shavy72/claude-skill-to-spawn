@@ -862,7 +862,7 @@ def test_r9_ohne_handlung_klasse_2_nur_mit_klasse_2_wort(
         "Monatsrechnung",
     ],
 )
-def test_r9_frage_mit_wortteil_ist_klasse_2(welt: Welt, wort: str) -> None:
+def test_r9_prosa_frage_mit_wortteil_bleibt_klasse_3(welt: Welt, wort: str) -> None:
     """#1031: Reine Prosa-Frage mit Wortteil ohne gesperrte Werkzeug-Handlung im Transkript bleibt Klasse 3."""
     welt.fenster = f"❯ los\n\n● Soll ich {wort} angehen?" + FUSS
     welt.schreibe([_u("los"), _a(f"Soll ich {wort} angehen?")])

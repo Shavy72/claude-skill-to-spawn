@@ -451,3 +451,159 @@ def test_abnahme_3_probe_wartende_session_arbeitet_nach_aufseher_hinweis_weiter(
     assert nachher.zustand == aufseher_stand.ARBEITET
     meldung = f"Ticket #1633 arbeitet nach Aufseher-Kontext-Hinweis weiter.\n{aufseher_stand.beleg_zeile(nachher)}"
     assert aufseher_stand.pruefe_meldung(meldung) is None
+
+
+# --- Fix-Runde 3 (#1031): Rechte-Dialoge (Nicht-Bash & Feature-Push) + mit_grund-Kappung ---
+
+
+def _lesbare_session_quellen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str) -> aufseher_stand.Quellen:
+    """Hilfe für ``fenster_blick`` mit lesbarem harmlosem Transkript (ohne Rückfall)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TO_SPAWN_TICKET", raising=False)
+    sid = "11111111-2222-3333-4444-555555555555"
+    cwd = tmp_path / "wt-dialog"
+    cwd.mkdir(exist_ok=True)
+    ordner = waechter_lauf.transkript_ordner(cwd, tmp_path)
+    ordner.mkdir(parents=True, exist_ok=True)
+    eintraege = [
+        {"type": "user", "uuid": "u1", "sessionId": sid, "message": {"role": "user", "content": "los"}},
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "sessionId": sid,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Prüfe Rechte."}]},
+        },
+    ]
+    (ordner / f"{sid}.jsonl").write_text("\n".join(json.dumps(e) for e in eintraege) + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        aufpasser,
+        "session_finden",
+        lambda *_a, **_kw: aufpasser.SessionInfo(sid, cwd, "idle", 4321),
+    )
+
+    def fake_tmux(args: list[str]) -> str | None:
+        if args[0] == "display-message":
+            return "4321 @7 %9\n"
+        if args[0] == "capture-pane":
+            return pane
+        return None
+
+    return aufseher_stand.Quellen(repo=tmp_path, kinder=lambda _s: [], tmux=fake_tmux)
+
+
+def test_befugnis_push_in_klammern_auf_eigenen_ticket_zweig_bleibt_klasse_3() -> None:
+    """#1031: ``)`` bei ``Bash(git push origin ticket/8901)`` klebt nicht am Ziel."""
+    assert befugnis.handlung_klasse_2(befehle=["Bash(git push origin ticket/8901)"]) is None
+    assert befugnis.handlung_klasse_2(befehle=["Bash(git push origin wip/8901-sicherung)"]) is None
+    assert befugnis.handlung_klasse_2(befehle=["Bash(git push origin main)"]) is not None
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "● Bash(git push origin ticket/8901)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. Yes, and don't ask again for git push commands\n"
+            "  3. No\n\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭──────────────────────────────────────────────────────╮\n"
+            "│ Bash(git push origin ticket/1031-welle62)            │\n"
+            "│ Do you want to proceed?                              │\n"
+            "│ ❯ 1. Yes                                             │\n"
+            "│   2. Yes, and don't ask again for git push commands  │\n"
+            "│   3. No                                              │\n"
+            "╰──────────────────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        ("● Edit(to_spawn/anleitung.py)\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        ("● mcp__github__get_issue(number=1031)\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+    ],
+    ids=["bash-ticket-push", "box-bash-ticket-push", "harmloses-edit", "harmloses-mcp"],
+)
+def test_dialog_harmloser_push_edit_und_mcp_bleiben_klasse_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert frage
+    assert not befugnis.hat_sperrmarke(frage), frage
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        ("● Write(.env)\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        (
+            "╭───────────────────────────────╮\n"
+            "│ Edit(/opt/app/.env)           │\n"
+            "│ Do you want to proceed?       │\n"
+            "│ ❯ 1. Yes                      │\n"
+            "│   2. No                       │\n"
+            "╰───────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        ("● mcp__vps__deploy(env='prod')\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        (
+            "╭──────────────────────────────────╮\n"
+            "│ mcp__duoplus__purchase_phone     │\n"
+            "│ Do you want to proceed?          │\n"
+            "│ ❯ 1. Yes                         │\n"
+            "│   2. No                          │\n"
+            "╰──────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        ("● Bash(git push origin main)\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+    ],
+    ids=["write-env", "box-edit-env", "mcp-deploy", "box-mcp-purchase", "bash-main-push"],
+)
+def test_dialog_nicht_bash_env_und_kritisches_mcp_werden_klasse_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Offene Rechte-Dialoge für Write(.env)/Edit(.env) und kritische MCP-Werkzeuge sperren fail-closed."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1699, frage)
+    assert briefkasten.lesen("1699", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+def test_mit_grund_bleibt_unter_frage_max_und_kappt_sperrmarke_nie(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1031: Auch bei langem Handlungs-Grund und langer Frage bleibt ``mit_grund`` <= FRAGE_MAX,
+    sodass ``frage_kurz`` in ``leiter.frage_einwerfen`` nie den Präfix von ``HANDLUNG_KOPF`` abschneidet."""
+    monkeypatch.delenv("TO_SPAWN_TICKET", raising=False)
+    langer_grund = f"{befugnis.HANDLUNG_KOPF} " + " ".join(f"arg{i}" for i in range(120)) + " bash scripts/deploy.sh"
+    lange_frage = "Kontext " * 120 + "Soll ich das ausführen?"
+
+    kombiniert = aufseher_stand.mit_grund(lange_frage, langer_grund)
+    assert len(kombiniert) <= aufseher_stand.FRAGE_MAX, len(kombiniert)
+    assert kombiniert.startswith(befugnis.HANDLUNG_KOPF), kombiniert[:80]
+
+    gekuerzt = aufseher_stand.frage_kurz(kombiniert)
+    assert gekuerzt == kombiniert
+    assert befugnis.hat_sperrmarke(gekuerzt), gekuerzt[:80]
+    assert gekuerzt.endswith("Soll ich das ausführen?")
+
+    # Exakte Grenzlänge FRAGE_MAX // 2 (= 300) führte vorher zu 602 Zeichen (> FRAGE_MAX).
+    grenz_grund = f"{befugnis.HANDLUNG_KOPF} " + "a" * (aufseher_stand.FRAGE_MAX // 2 - len(befugnis.HANDLUNG_KOPF) - 1)
+    assert len(grenz_grund) == aufseher_stand.FRAGE_MAX // 2
+    kombiniert_grenze = aufseher_stand.mit_grund(lange_frage, grenz_grund)
+    assert len(kombiniert_grenze) <= aufseher_stand.FRAGE_MAX, len(kombiniert_grenze)
+    assert befugnis.hat_sperrmarke(aufseher_stand.frage_kurz(kombiniert_grenze))
+
+    # Auch ein überlanges einzelnes Token darf HANDLUNG_KOPF nicht über FRAGE_MAX drücken.
+    riesen_grund = f"{befugnis.HANDLUNG_KOPF} https://example.com/{'a' * 500}/live"
+    kombiniert_riese = aufseher_stand.mit_grund(lange_frage, riesen_grund)
+    assert len(kombiniert_riese) <= aufseher_stand.FRAGE_MAX, len(kombiniert_riese)
+    assert befugnis.hat_sperrmarke(aufseher_stand.frage_kurz(kombiniert_riese))
+
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1700, kombiniert)
+    offene = briefkasten.offene([1700], hauptbaum=tmp_path)
+    assert len(offene) == 1 and offene[0]["klasse"] == "2"
+    assert befugnis.hat_sperrmarke(offene[0]["frage"]), offene[0]["frage"][:80]
+    assert briefkasten.lesen("1700", fid, hauptbaum=tmp_path) == briefkasten.NUTZER

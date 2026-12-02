@@ -53,7 +53,7 @@ def typische_faelle_text(hauptzweig: str = "", kennzeichen: str = MASTER_ROT_KEN
         "und arbeitet an ihren eigenen Teilen weiter. "
         "(2) Speicher-Deckel bei Prüfungen gerissen (OOM / MemoryMax / Exit 137) → Ort-Wahl GitHub "
         "(#1022: `ort_wahl.github_befehl` / `to_spawn.github_lauf`, GitHub-Standard nutzen; fehlt im "
-        "Repo noch `ort_wahl.github_befehl`, startet der Aufseher ein Ticket für den GitHub-Workflow "
+        "Repo noch `ort_wahl.github_befehl`, startet der Aufseher ein Ticket für den GitHub-Prüflauf "
         "oder entscheidet als Klasse 3 selbst)."
     )
 
@@ -65,7 +65,7 @@ TYPISCHE_FAELLE = typische_faelle_text()
 #: Steht im Dauer-Aufseher-Prompt (``skripte/wache.py``) und in :func:`aufseher_befugnis`,
 #: bewusst NICHT im kopflosen Aufseher-Takt (``to_spawn/waechter_takt.py`` spricht keine Fenster an).
 AUFSEHER_KONTEXT_HILFE = (
-    "Zweite Instanz bei verhedderten oder wartenden Sessions (kein neues Wächter-Skript): "
+    "Zweite Instanz bei verhedderten oder wartenden Sessions (kein neues Hintergrund- oder Überwachungs-Skript): "
     "Bleibt eine Bau-Session verheddert oder wartend stehen — z. B. weil sie den Auftrag vergessen hat "
     "(Lost in the Middle), eine harmlose Warnung fehlinterpretiert oder unnötig auf den Menschen wartet —, "
     "erkennst du das aus dem Fenster (`aufseher-stand` / gezielter Blick ins Pane `bau <N>`) und dem "

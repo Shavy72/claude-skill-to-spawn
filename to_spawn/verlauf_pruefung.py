@@ -1,9 +1,12 @@
 """Was hat seit der letzten weitergegebenen Frage kein Mensch geprüft? (#372, #389 Variante E)
 
-Eine Fenster-Frage ist Klasse 2, wenn sie selbst ein Klasse-2-Wort trägt
-(:func:`befugnis.ist_klasse_2`, breit: Wortteile zählen) oder die Session seit der Stelle, die
-der Leiter zuletzt weitergegeben hat, eine Werkzeug-Handlung ausgeführt hat, die nicht auf der
-Erlaubt-Liste steht (:func:`erlaubt.unbekannt`, Variante E). Quelle ist das Transkript der
+Eine Fenster-Frage ist Klasse 2, wenn sie eine Handlungs-/Transkript-Sperrmarke trägt
+(:func:`befugnis.hat_sperrmarke`, #1031), ein offener Rechte-Dialog eine Klasse-2-Handlung anfragt
+(:func:`befugnis.handlung_klasse_2`) oder die Session seit der Stelle, die der Leiter zuletzt
+weitergegeben hat, eine Werkzeug-Handlung ausgeführt hat, die nicht auf der Erlaubt-Liste steht
+(:func:`erlaubt.unbekannt`, Variante E). Prosa-Fragetexte allein lösen keine Klasse 2 mehr aus;
+nur im Rückfall bei unlesbarem Transkript prüft :func:`_rueckfall` fail-closed den Fenster-Verlauf.
+Quelle ist das Transkript der
 Session, nicht der Fenster-Text: wer etwas ins Fenster getippt hat (Mensch, Aufpasser,
 Aufseher, Entscheider), spielt keine Rolle — Eingaben sind nie eine Grenze und werden nicht
 durchsucht.

@@ -38,11 +38,13 @@ Frage im Fenster (#372, Lastenheft L9 A60): Zeigt das Fenster eine Rückfrage �
 still (ab Mindest-Ruhe, Stufe 0/1, Ticket offen) und endet mit einer Frage an den Menschen
 (:func:`aufseher_stand.frage_im_text`) —, entsteht genau ein Auftrag: die Frage geht in den
 Briefkasten (:func:`frage_einwerfen`) und die Zeile sagt dem Aufseher „Frage von Ticket N per
-Entscheider-Helfer beantworten“ (Aktion ``entscheider``). Klasse 2 (:func:`befugnis.ist_klasse_2`,
-dieselbe Stelle wie im Briefkasten) wird nie selbst entschieden: Aktion ``mensch``, die Zeile sagt
-„braucht den Menschen“. Klasse 2 ist die Frage auch, wenn die Session seit der zuletzt
-weitergegebenen Stelle ein Klasse-2-Wort geschrieben hat (:func:`aufseher_stand.fenster_blick`,
-Quelle Transkript, :mod:`verlauf_pruefung`); wer ins Fenster getippt hat, spielt keine Rolle.
+Entscheider-Helfer beantworten“ (Aktion ``entscheider``). Klasse 2 (:func:`befugnis.hat_sperrmarke`,
+dieselbe Handlungs-/Transkript-Sperrmarke wie im Briefkasten, #1031) wird nie selbst entschieden:
+Aktion ``mensch``, die Zeile sagt „braucht den Menschen“. Die Sperrmarke entsteht, wenn die Session
+seit der zuletzt weitergegebenen Stelle eine nicht erlaubte Werkzeug-Handlung ausgeführt hat, das
+Transkript ungeprüft/kaputt ist oder ein offener Rechte-Dialog eine Klasse-2-Handlung anfragt
+(:func:`aufseher_stand.fenster_blick`, Quelle Transkript, :mod:`verlauf_pruefung`); wer ins Fenster
+getippt hat, spielt keine Rolle.
 Gemerkt wird der Frage-Schlüssel (:func:`frage_schluessel`) je Ticket, nach geglückter Weitergabe
 auch die neue Stelle (Notiz ``leiter-grenze-<N>``); dieselbe Frage löst nie erneut aus, eine neue
 schon; arbeitet das Fenster wieder, wird die Frage vergessen, die Stelle bleibt.
