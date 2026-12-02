@@ -290,6 +290,37 @@ def test_spawn_srv_hilfe_und_repo_aus_umgebung(repo: Path) -> None:
     assert "$HOME/.claude/skills/to-spawn" not in text
 
 
+@pytest.mark.parametrize("schalter", ["-h", "--help"])
+def test_spawn_srv_hilfe_vollstaendiger_kopfkommentar(repo: Path, schalter: str) -> None:
+    """``spawn_srv.sh -h/--help`` gibt den gesamten Kopfkommentar ab Zeile 2 bis zur
+    ersten Nicht-Kommentar-Zeile aus — ohne festen Zeilenbereich und ohne Shell-Code (#1033)."""
+    ergebnis = subprocess.run(
+        [_bash(), str(SKRIPTE / "spawn_srv.sh"), schalter],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert ergebnis.returncode == 0, ergebnis.stdout + ergebnis.stderr
+    ausgabe = ergebnis.stdout
+    for erwartet in ("to_spawn/spawn_exit.py", "tmux", "sessions <S>", "tmux attach"):
+        assert erwartet in ausgabe, f"{erwartet!r} fehlt in Hilfe:\n{ausgabe}"
+    assert "set -euo pipefail" not in ausgabe
+    assert "#!/usr/bin/env bash" not in ausgabe
+
+    quellzeilen = (SKRIPTE / "spawn_srv.sh").read_text(encoding="utf-8").splitlines()
+    kopf: list[str] = []
+    for zeile in quellzeilen[1:]:
+        if not zeile.startswith("#"):
+            break
+        kopf.append(zeile)
+    assert ausgabe.splitlines() == kopf
+    assert all(zeile.startswith("#") for zeile in ausgabe.splitlines())
+
+
 def test_repo_scripts_sind_nur_weiterleitungen() -> None:
     for name in ("bau", "wache", "sessions_stand", "spec_stand"):
         text = (SKILL / "repo-scripts" / f"{name}.py").read_text(encoding="utf-8")
