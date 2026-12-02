@@ -842,6 +842,10 @@ _DIALOG_ZITAT = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 _DIALOG_AUSGABE_PRAEFIX = re.compile(r"^⎿\s*(?:\$\s+)?")
 #: Shell-Befehlszeile im L233-Rückfrage-Dialog (``⎿ $ <befehl>``).
 _DIALOG_SHELL_PROMPT = re.compile(r"^⎿\s+\$\s+")
+#: Rahmenzeichen, die beim Extrahieren eines Box-Titels aus ``╭─ … ─╮`` abgestreift werden.
+_DIALOG_BOX_TITEL_RAND = "╭╮─━┄┅┈┉╌╍═ \t"
+#: Beginn eines Shell-Heredocs (z. B. ``<<'EOF'``), um Box-Zeichen im Inhalt von echten TUI-Boxen zu trennen.
+_DIALOG_HEREDOC_START = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
 
 
 def _dialog_zeile_sauber(zeile: str) -> str:
@@ -849,6 +853,34 @@ def _dialog_zeile_sauber(zeile: str) -> str:
     sauber = aufpasser.ohne_farben(zeile).strip().strip("│┃").strip()
     sauber = _STATUS_PRAEFIX.sub("", sauber).strip()
     return _DIALOG_AUSGABE_PRAEFIX.sub("", sauber).strip()
+
+
+def _ist_echtes_box_ende(
+    ende: int,
+    vor_ende: int,
+    box_anfaenge: list[int],
+    ist_box_titel: list[bool],
+    hat_seitenraender: list[bool],
+    saubere: list[str],
+    hat_bullets: list[bool],
+) -> bool:
+    """``True``, wenn ``ende`` eine echte, geschlossene TUI-Box vor ``vor_ende`` abschließt (#1031)."""
+    anfang = max((b for b in box_anfaenge if b <= ende), default=None)
+    if anfang is None:
+        return False
+    koerper_start = anfang + 1 if anfang < len(ist_box_titel) and ist_box_titel[anfang] else anfang
+    if koerper_start >= ende or not any(hat_seitenraender[i] for i in range(koerper_start, ende)):
+        return False
+    for i in range(ende - 1, -1, -1):
+        if _DIALOG_MENUE.match(saubere[i]):
+            break
+        for treffer in _DIALOG_HEREDOC_START.finditer(saubere[i]):
+            delim = treffer.group(1)
+            if any(saubere[j].rstrip(");") == delim for j in range(ende, vor_ende)):
+                return False
+        if hat_bullets[i]:
+            break
+    return True
 
 
 def _ist_lesendes_mcp(tool: str) -> bool:
@@ -899,19 +931,52 @@ def _dialog_handlung(text: str) -> str | None:
     saubere: list[str] = []
     hat_bullets: list[bool] = []
     ist_shell_prompts: list[bool] = []
+    ist_ausgabe_unterzeilen: list[bool] = []
+    hat_seitenraender: list[bool] = []
+    ist_box_titel: list[bool] = []
     box_anfaenge: list[int] = []
-    box_enden: list[int] = []
+    box_enden: list[tuple[int, bool]] = []
+    scan_klammern = 0
     for z in unbeaufsichtigt(text):
         roh = aufpasser.ohne_farben(z).strip()
-        if roh.startswith("╭"):
+        if not roh:
+            continue
+        if roh.startswith("╭") and roh.endswith("╮"):
             box_anfaenge.append(len(saubere))
-        elif roh.startswith("╰"):
-            box_enden.append(len(saubere))
+            titel_roh = roh.strip(_DIALOG_BOX_TITEL_RAND)
+            if titel_roh and (s := _dialog_zeile_sauber(titel_roh)) and not _DIALOG_RAHMEN.fullmatch(s):
+                saubere.append(s)
+                hat_bullets.append(False)
+                ist_shell_prompts.append(False)
+                ist_ausgabe_unterzeilen.append(False)
+                hat_seitenraender.append(False)
+                ist_box_titel.append(True)
+            continue
+        if roh.startswith("╰") and roh.endswith("╯"):
+            box_enden.append((len(saubere), scan_klammern > 0))
+            continue
         if (s := _dialog_zeile_sauber(z)) and not _DIALOG_RAHMEN.fullmatch(s):
+            hat_rand = roh.startswith(("│", "┃"))
             ohne_rand = roh.strip("│┃").strip()
+            hat_bullet = bool(_STATUS_PRAEFIX.match(ohne_rand))
+            ist_shell_prompt = bool(_DIALOG_SHELL_PROMPT.match(ohne_rand))
+            ist_ausgabe = ohne_rand.startswith("⎿") and not ist_shell_prompt
             saubere.append(s)
-            hat_bullets.append(bool(_STATUS_PRAEFIX.match(ohne_rand)))
-            ist_shell_prompts.append(bool(_DIALOG_SHELL_PROMPT.match(ohne_rand)))
+            hat_bullets.append(hat_bullet)
+            ist_shell_prompts.append(ist_shell_prompt)
+            ist_ausgabe_unterzeilen.append(ist_ausgabe)
+            hat_seitenraender.append(hat_rand)
+            ist_box_titel.append(False)
+            if hat_bullet or _DIALOG_MENUE.match(s):
+                scan_klammern = 0
+            if scan_klammern > 0:
+                scan_klammern = max(0, scan_klammern + s.count("(") - s.count(")"))
+            elif (
+                not ist_ausgabe
+                and _DIALOG_TOOL_START.match(s)
+                and (not _DIALOG_TOOL.match(s) or s.count("(") > s.count(")"))
+            ):
+                scan_klammern = max(0, s.count("(") - s.count(")"))
     if not saubere:
         return None
     # Aktuellen (untersten) Prompt-/Menü-Block am Dialog-Ende finden und ausklammern.
@@ -935,13 +1000,32 @@ def _dialog_handlung(text: str) -> str | None:
         prompt_zeile = ""
 
     # Aktuellen Dialog strikt abgrenzen:
-    # - Geboxter Dialog: ab letzter_box (nicht abgeschlossen vor vor_ende, ohne älteres Menü dazwischen).
-    # - Ungeboxter Dialog: höchstens _DIALOG_KOPF_ZEILEN vor vor_ende (nie über älteres Menü/Box hinaus),
-    #   eingegrenzt ab dem letzten Werkzeug-/Datei-Kopf, damit vorherige harmlose Read/Edit nicht hineinwirken.
+    # - Geboxter Dialog: echte TUI-Box ab letzter_box (seitlich mit │/┃ gerahmt oder schließendes ╰…╯ ab vor_ende,
+    #   nicht vor vor_ende abgeschlossen, ohne älteres Menü dazwischen).
+    # - Ungeboxter Dialog: höchstens _DIALOG_KOPF_ZEILEN vor vor_ende (nie über älteres Menü/echte Box hinaus),
+    #   eingegrenzt ab dem letzten Werkzeug-/Datei-Kopf, ohne dass ⎿-Unterzeilen oder Box-Zeichen im Inhalt abschneiden.
     letzter_box = max((b for b in box_anfaenge if b < vor_ende), default=None)
-    box_abgeschlossen = letzter_box is not None and any(letzter_box < e < vor_ende for e in box_enden)
+    box_abgeschlossen = letzter_box is not None and any(letzter_box < e < vor_ende for e, _ in box_enden)
+    if letzter_box is not None:
+        box_koerper_start = letzter_box + 1 if ist_box_titel[letzter_box] else letzter_box
+        hat_box_seitenrand = (prompt_idx is not None and hat_seitenraender[prompt_idx]) or any(
+            hat_seitenraender[i] for i in range(box_koerper_start, vor_ende)
+        )
+        hat_box_abschluss = any(e >= vor_ende for e, _ in box_enden)
+        ist_echte_box = (
+            (prompt_idx is not None and hat_seitenraender[prompt_idx])
+            or (hat_box_seitenrand and hat_box_abschluss)
+            or (
+                prompt_idx is None
+                and box_koerper_start < vor_ende
+                and all(hat_seitenraender[i] for i in range(box_koerper_start, vor_ende))
+            )
+        )
+    else:
+        ist_echte_box = False
     ist_geboxt = (
         letzter_box is not None
+        and ist_echte_box
         and not box_abgeschlossen
         and not any(_DIALOG_MENUE.match(z) for z in saubere[letzter_box:vor_ende])
     )
@@ -951,7 +1035,14 @@ def _dialog_handlung(text: str) -> str | None:
         dialog_bullets = hat_bullets[letzter_box:vor_ende]
     else:
         kopf_grenze = max(0, vor_ende - _DIALOG_KOPF_ZEILEN)
-        if letztes_ende := max((e for e in box_enden if e < vor_ende), default=0):
+        echte_box_enden = [
+            e
+            for e, war_in_klammer in box_enden
+            if e < vor_ende
+            and not war_in_klammer
+            and _ist_echtes_box_ende(e, vor_ende, box_anfaenge, ist_box_titel, hat_seitenraender, saubere, hat_bullets)
+        ]
+        if letztes_ende := max(echte_box_enden, default=0):
             kopf_grenze = max(kopf_grenze, letztes_ende)
         kopf_start = vor_ende
         while kopf_start > kopf_grenze and not _DIALOG_MENUE.match(saubere[kopf_start - 1]):
@@ -959,7 +1050,10 @@ def _dialog_handlung(text: str) -> str | None:
         kandidaten = saubere[kopf_start:vor_ende]
         kandidaten_bullets = hat_bullets[kopf_start:vor_ende]
         kandidaten_shell_prompts = ist_shell_prompts[kopf_start:vor_ende]
+        kandidaten_unterzeilen = ist_ausgabe_unterzeilen[kopf_start:vor_ende]
+        kandidaten_box_titel = ist_box_titel[kopf_start:vor_ende]
         dialog_start = 0
+        dialog_kopf: str | None = None
         klammer_tiefe = 0
         for idx, zeile in enumerate(kandidaten):
             if kandidaten_bullets[idx]:
@@ -967,13 +1061,17 @@ def _dialog_handlung(text: str) -> str | None:
             if klammer_tiefe > 0:
                 klammer_tiefe = max(0, klammer_tiefe + zeile.count("(") - zeile.count(")"))
                 continue
-            if (
-                kandidaten_bullets[idx]
-                or kandidaten_shell_prompts[idx]
-                or _dialog_kopf_art(zeile, kandidaten_bullets[idx]) is not None
-            ):
+            if kandidaten_unterzeilen[idx] or kandidaten_box_titel[idx]:
+                continue
+            art = _dialog_kopf_art(zeile, kandidaten_bullets[idx])
+            if dialog_kopf == "shell" and not kandidaten_bullets[idx] and art == "datei":
+                continue
+            if kandidaten_bullets[idx] or kandidaten_shell_prompts[idx] or art is not None:
                 dialog_start = idx
-                if _DIALOG_TOOL_START.match(zeile) and not _DIALOG_TOOL.match(zeile):
+                dialog_kopf = "shell" if kandidaten_shell_prompts[idx] else art
+                if _DIALOG_TOOL_START.match(zeile) and (
+                    not _DIALOG_TOOL.match(zeile) or zeile.count("(") > zeile.count(")")
+                ):
                     klammer_tiefe = max(0, zeile.count("(") - zeile.count(")"))
         dialog_fenster = kandidaten[dialog_start:]
         dialog_bullets = kandidaten_bullets[dialog_start:]
@@ -1006,8 +1104,7 @@ def _dialog_handlung(text: str) -> str | None:
             werkzeuge.append(treffer.group(1))
             if arg := treffer.group(2).strip():
                 pfade.append(arg)
-            else:
-                pfade.extend(z for z in dialog_fenster[1:] if _DIALOG_MCP_PFAD_ARG.search(z))
+            pfade.extend(z for z in dialog_fenster[1:] if _DIALOG_MCP_PFAD_ARG.search(z))
         return befugnis.handlung_klasse_2(befehle=befehle, werkzeuge=werkzeuge, pfade=pfade)
 
     aktives_mcp: str | None = None

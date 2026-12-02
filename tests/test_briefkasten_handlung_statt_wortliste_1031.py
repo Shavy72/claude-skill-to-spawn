@@ -1026,3 +1026,205 @@ def test_dialog_nach_read_und_box_mcp_harmlos_bleiben_klasse_3(
     frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
     assert frage
     assert not befugnis.hat_sperrmarke(frage), frage
+
+
+# --- Fix-Runde 6 (#1031): Box-Titel im Rahmen, Box-Zeichen im Inhalt, ⎿-Unterzeile, Write({ ---
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "╭─ mcp__shell__exec ─────────────────────────╮\n"
+            '│   command: "bash scripts/deploy.sh"        │\n'
+            "│ Do you want to proceed?                    │\n"
+            "│ ❯ 1. Yes                                   │\n"
+            "│   2. No                                    │\n"
+            "╰────────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Write file .env ─╮\n"
+            "│ SECRET=123        │\n"
+            "│ Do you want to proceed? │\n"
+            "│ ❯ 1. Yes          │\n"
+            "│   2. No           │\n"
+            "╰───────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Edit file ─────────────╮\n"
+            "│ /app/.env               │\n"
+            "│  1 -OLD=1               │\n"
+            "│  2 +NEW=2               │\n"
+            "│ Do you want to proceed? │\n"
+            "│ ❯ 1. Yes                │\n"
+            "│   2. No                 │\n"
+            "╰─────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ mcp__filesystem__write_file ─╮\n"
+            "│   path: /app/.env             │\n"
+            "│ Do you want to proceed?       │\n"
+            "│ ❯ 1. Yes                      │\n"
+            "│   2. No                       │\n"
+            "╰───────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Bash(bash scripts/deploy.sh\n"
+            "  cat <<'EOF'\n"
+            "╭─ done ─╮\n"
+            "╰────────╯\n"
+            "EOF)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Bash(ssh prod 'echo ok'\n"
+            "  cat <<'EOF'\n"
+            "╭─ summary ─╮\n"
+            "  all good\n"
+            "EOF)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Bash(bash scripts/deploy.sh\n"
+            "  cat <<'EOF'\n"
+            "╭─ done ─╮\n"
+            "│  ok    │\n"
+            "╰────────╯\n"
+            "EOF)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "Bash command\n"
+            "  bash scripts/deploy.sh\n"
+            "  cat <<'EOF'\n"
+            "╭─ done ─╮\n"
+            "│  ok    │\n"
+            "╰────────╯\n"
+            "EOF\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Bash(bash scripts/deploy.sh)\n"
+            "  ⎿  Update file config on server\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "Bash command\n"
+            "  bash scripts/deploy.sh\n"
+            "  Update file config on server\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Write({\n"
+            '  "file_path": "/app/.env",\n'
+            '  "content": "SECRET=123"\n'
+            "})\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=[
+        "box-titel-mcp-shell-exec",
+        "box-titel-write-file-env",
+        "box-titel-edit-file-env",
+        "box-titel-mcp-write-env",
+        "unboxed-heredoc-box-rahmen-deploy",
+        "unboxed-heredoc-offener-box-anfang-ssh",
+        "unboxed-heredoc-volle-box-in-klammern-deploy",
+        "unboxed-bash-command-heredoc-volle-box-deploy",
+        "unboxed-bash-mit-unterzeile-update-file",
+        "unboxed-bash-command-mit-update-file",
+        "multiline-write-json-env",
+    ],
+)
+def test_dialog_box_titel_heredoc_rahmen_unterzeile_und_write_json_werden_klasse_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Box-Titel im Rahmen, Box-Zeichen im unboxed Inhalt, ⎿-Unterzeile und Write({…}) sperren fail-closed."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1705, frage)
+    assert briefkasten.lesen("1705", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "╭─ Edit file app/foo.py ─╮\n"
+            "│  1 + ssh prod status   │\n"
+            "│ Do you want to proceed?│\n"
+            "│ ❯ 1. Yes               │\n"
+            "│   2. No                │\n"
+            "╰────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ mcp__docs__search ────╮\n"
+            "│   query: ssh prod      │\n"
+            "│ Do you want to proceed?│\n"
+            "│ ❯ 1. Yes               │\n"
+            "│   2. No                │\n"
+            "╰─ Esc to cancel ────────╯\n"
+        ),
+        (
+            "╭─ Bash command ─────────╮\n"
+            "│   git status           │\n"
+            "│ Do you want to proceed?│\n"
+            "│ ❯ 1. Yes               │\n"
+            "│   2. No                │\n"
+            "╰─ ssh prod ─────────────╯\n"
+        ),
+        (
+            "● Write({\n"
+            '  "file_path": "app/foo.py",\n'
+            '  "content": "ssh prod status"\n'
+            "})\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=[
+        "box-titel-harmloses-edit-mit-ssh-im-diff",
+        "box-titel-lesendes-mcp-docs-und-fusszeile",
+        "box-untere-rahmenzeile-nie-inhaltszeile",
+        "multiline-write-json-harmlos",
+    ],
+)
+def test_dialog_box_titel_harmlos_und_write_json_harmlos_bleiben_klasse_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Harmlose Box-Titel (Edit app/foo.py, mcp__docs__search) und harmloses Write({…}) bleiben Klasse 3."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert frage
+    assert not befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1706, frage)
+    assert briefkasten.lesen("1706", fid, hauptbaum=tmp_path) == briefkasten.WARTET
