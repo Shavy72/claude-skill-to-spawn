@@ -5200,3 +5200,42 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         live_aufgeraeumt=live_aufgeraeumt,
         live_aufraeumen_befehl=live_befehl,
     )
+
+
+_PRUEF_ZWEIG_LOESCH_MUSTER = re.compile(r"^pruef/[0-9a-f]{7,40}$")
+
+
+def pruef_zweig_loeschen(
+    repo: Path,
+    zweig: str,
+    *,
+    git_lauf: Callable[[list[str], Path, float], tuple[int, str, str]] | None = None,
+    timeout: float = 60.0,
+) -> tuple[int, str, str]:
+    """Löscht einen temporären ``pruef/<sha7>``-Zweig auf ``origin`` (#1022).
+
+    Zentrale Lösch-Tür beim Hausmeister (#1439): lehnt jeden anderen Zweignamen
+    (insbesondere ``ticket/*``, ``main``) mit ``ValueError`` ab.
+    """
+    if not _PRUEF_ZWEIG_LOESCH_MUSTER.match(zweig):
+        raise ValueError(f"Nur pruef/<sha7>-Zweige dürfen hier gelöscht werden: {zweig!r}")
+    args = ["push", "origin", "--delete", zweig]
+    if git_lauf is not None:
+        return git_lauf(args, repo, timeout)
+    try:
+        fertig = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=max(1.0, timeout),
+            **prozessbaum.fensterlos(),
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"git push --delete {zweig}: Zeitlimit überschritten"
+    except OSError as fehler:
+        return 127, "", f"git nicht ausführbar: {fehler}"
+    return fertig.returncode, fertig.stdout or "", fertig.stderr or ""

@@ -29,7 +29,7 @@ from typing import Any
 
 import pytest
 
-from to_spawn import config, einrichten, github_lauf, komplett_lauf, ort_wahl, pruef
+from to_spawn import config, einrichten, github_lauf, hausmeister, komplett_lauf, ort_wahl, pruef
 from to_spawn.komplett_lauf import Moment
 from to_spawn.pruef import leiter, pipeline_vorlage
 
@@ -74,6 +74,31 @@ def test_zweig_name_ist_immer_pruef_sha7_und_nie_ticket() -> None:
     assert zweig == "pruef/a1b2c3d"
     assert zweig.startswith("pruef/")
     assert not zweig.startswith("ticket/")
+
+
+@pytest.mark.parametrize("zweig", ["ticket/1022-welle60", "main", "master", "pruef/kein-hex", "pruef/123"])
+def test_hausmeister_pruef_zweig_loeschen_lehnt_fremde_zweige_ab(tmp_path: Path, zweig: str) -> None:
+    aufrufe: list[list[str]] = []
+
+    def git_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        aufrufe.append(list(args))
+        return 0, "", ""
+
+    with pytest.raises(ValueError):
+        hausmeister.pruef_zweig_loeschen(tmp_path, zweig, git_lauf=git_attrappe)
+    assert aufrufe == []
+
+
+def test_hausmeister_pruef_zweig_loeschen_loescht_gueltigen_pruefzweig(tmp_path: Path) -> None:
+    aufrufe: list[list[str]] = []
+
+    def git_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        aufrufe.append(list(args))
+        return 0, "", ""
+
+    code, out, err = hausmeister.pruef_zweig_loeschen(tmp_path, "pruef/a1b2c3d", git_lauf=git_attrappe)
+    assert (code, out, err) == (0, "", "")
+    assert aufrufe == [["push", "origin", "--delete", "pruef/a1b2c3d"]]
 
 
 def test_github_lauf_gruen_pusht_wartet_und_loescht_zweig(tmp_path: Path) -> None:

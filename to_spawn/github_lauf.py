@@ -192,7 +192,14 @@ def _suche_lauf_id(
 
 
 def _loesche_zweig(repo: Path, zweig: str, *, git_lauf: BefehlLauf) -> None:
-    code, stdout, stderr = git_lauf(["push", "origin", "--delete", zweig], repo, _KURZ_TIMEOUT_S)
+    from to_spawn import hausmeister  # spät: hausmeister importiert aufpasser
+
+    code, stdout, stderr = hausmeister.pruef_zweig_loeschen(
+        repo,
+        zweig,
+        git_lauf=git_lauf,
+        timeout=_KURZ_TIMEOUT_S,
+    )
     if code != 0:
         log.warning(
             "github_lauf: Prüf-Zweig %s konnte nicht gelöscht werden (Exit %s): %s",
