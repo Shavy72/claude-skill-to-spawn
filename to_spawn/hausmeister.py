@@ -151,6 +151,7 @@ from typing import Any, Literal
 
 from to_spawn import (
     aufpasser,
+    auto_install,
     bash_wahl,
     config,
     docker_reste,
@@ -743,6 +744,7 @@ def _rundgang(
         )
         if docker and sperre:  # nur unter gehaltener Sperre: nie zwei Docker-Läufe
             docker_reste.freigeben(_log_pfad().parent, jetzt=jetzt)
+            auto_install.pruefen_und_installieren(log_datei=_log_pfad())
         return ergebnis
     finally:
         if sperre:
