@@ -228,7 +228,7 @@ def _pruefe_worktree_basis(ort: Ort) -> Befund:
         return LUECKE, "Konfig unlesbar"
     if roh is None:
         return FEHLT, "Konfig fehlt"
-    wert = str(roh.get("worktree_basis") or "").strip()
+    wert = config.worktree_basis_fuer(roh)
     if wert:
         return DA, wert
     vorschlag = config.worktree_basis_vorgabe(ort.wurzel)
@@ -367,7 +367,7 @@ def _lege_label_an(ort: Ort) -> None:
 def _maschinen_soll(ort: Ort) -> dict[str, str]:
     return {
         "slug": gh.github_slug_aus_origin(ort.wurzel),
-        "worktree_basis": str(config.lade(ort.wurzel).get("worktree_basis") or ""),
+        "worktree_basis": config.worktree_basis_fuer(config.lade(ort.wurzel)),
     }
 
 

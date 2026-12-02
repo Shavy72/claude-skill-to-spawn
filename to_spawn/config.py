@@ -420,17 +420,84 @@ def notiz_tresor() -> Path:
     return heim_ordner() / "obsidian"
 
 
+#: Schon gemeldete plattfremde ``worktree_basis``-Werte (eine Warnung beim Start, keine Dauerschleife, #1019).
+_PLATTFREMD_GEMELDET: set[tuple[str, str]] = set()
+
+
+def ist_plattfremder_pfad(pfad: str, plattform: str | None = None) -> bool:
+    """Gehört ``pfad`` erkennbar zu einer fremden Plattform? (#1019)
+
+    Unter POSIX (Linux/macOS): Windows-Laufwerksbuchstabe (``C:/…``, ``C:\\…``) oder
+    Windows-UNC-Pfad (``\\\\server\\…``). Unter Windows: absoluter POSIX-Pfad ohne
+    Laufwerksbuchstabe (``/home/…``, ``/tmp/…``; nicht ``//server/…``). ``~``-Pfade
+    (``~/wt/…``) gelten auf beiden Plattformen.
+    """
+    text = pfad.strip()
+    if not text:
+        return False
+    if plattform_von(plattform) == "win32":
+        return text.startswith("/") and not text.startswith("//")
+    return bool(re.match(r"^[A-Za-z]:", text)) or text.startswith("\\\\")
+
+
+def worktree_basis_fuer(konfig: Mapping[str, Any], plattform: str | None = None) -> str:
+    """Gültige ``worktree_basis`` für die laufende (oder angegebene) Plattform (#1019).
+
+    Reihenfolge:
+    1. Eigener Plattform-Schlüssel ``worktree_basis_<plattform>`` (``win32``/``windows``,
+       ``linux``, ``darwin``).
+    2. Plattform-Objekt in ``worktree_basis`` (wie ``terminal``, z. B.
+       ``{"win32": "C:/dev/X", "linux": "~/wt/X"}``).
+    3. Einfacher Text in ``worktree_basis``.
+
+    Ein plattfremder Pfad wird ignoriert (Rückgabe ``""`` → Plattform-Standard) und
+    genau einmal je ``(plattform, pfad)`` als Warnung geloggt (keine Dauerschleife).
+    """
+    system = plattform_von(plattform)
+    schluessel_namen = ("win32", "windows") if system == "win32" else (system,)
+    kandidat = ""
+    for name in schluessel_namen:
+        wert = konfig.get(f"worktree_basis_{name}")
+        if isinstance(wert, str) and wert.strip():
+            kandidat = wert.strip()
+            break
+    if not kandidat:
+        roh = konfig.get("worktree_basis")
+        if isinstance(roh, dict):
+            for name in schluessel_namen:
+                eintrag = roh.get(name)
+                if isinstance(eintrag, str) and eintrag.strip():
+                    kandidat = eintrag.strip()
+                    break
+        elif isinstance(roh, str):
+            kandidat = roh.strip()
+    if not kandidat:
+        return ""
+    if ist_plattfremder_pfad(kandidat, system):
+        merken = (system, kandidat)
+        if merken not in _PLATTFREMD_GEMELDET:
+            _PLATTFREMD_GEMELDET.add(merken)
+            log.warning(
+                "worktree_basis %r passt nicht zu %s — ignoriert, Plattform-Standard gilt (#1019)",
+                kandidat,
+                system,
+            )
+        return ""
+    return kandidat
+
+
 def worktree_pfad(ticket: str | int, repo: Path | None = None) -> str:
     """Wohin der Worktree eines Tickets gehört — unter ``$BAU_WT_DIR``, sonst Windows ``C:/dev``, Linux ``~/wt``.
 
-    Steht ``worktree_basis`` in der Repo-Konfig (#257), gilt sie auf jeder Plattform
-    (``~`` wird aufgelöst). Einzige Stelle dieser Regel: ``bau.py`` (Start + Bau-Log-Ziel),
-    ``sessions_stand.py`` (Token-Spalte) und ``capo`` lesen sie von hier (#204).
-    ``repo`` = Repo-Wurzel (sonst ``TO_SPAWN_REPO`` bzw. der aktuelle Ordner).
+    Steht ``worktree_basis`` in der Repo-Konfig (#257), gilt sie für die passende Plattform
+    (``~`` wird aufgelöst; plattfremde Pfade werden mit einmaliger Warnung ignoriert und
+    fallen auf den Plattform-Standard zurück, #1019). Einzige Stelle dieser Regel: ``bau.py``
+    (Start + Bau-Log-Ziel), ``sessions_stand.py`` (Token-Spalte) und ``capo`` lesen sie von
+    hier (#204). ``repo`` = Repo-Wurzel (sonst ``TO_SPAWN_REPO`` bzw. der aktuelle Ordner).
     """
     if repo is None and os.environ.get("TO_SPAWN_REPO"):
         repo = Path(os.environ["TO_SPAWN_REPO"]).expanduser()
-    basis = str(lade(repo).get("worktree_basis") or "").strip()
+    basis = worktree_basis_fuer(lade(repo))
     if basis:
         return f"{Path(basis).expanduser().as_posix().rstrip('/')}/wt-{ticket}"
     # Gesetztes BAU_WT_DIR gilt auf jeder Plattform (Tests/Leiter/Aufpasser auf dem PC
@@ -1386,7 +1453,7 @@ def maschine_eintragen(repo: Path | None = None, ticket_repo: str = "") -> dict[
         "slug": gh.github_slug_aus_origin(wurzel),
         "pfad": wurzel.as_posix(),
         "ticket_repo": ticket_repo,  # nur mit Beleg (Einrichter, #542); Standard bleibt leer
-        "worktree_basis": str(lade(wurzel).get("worktree_basis") or ""),
+        "worktree_basis": worktree_basis_fuer(lade(wurzel)),
     }
     if not neu["slug"]:
         log.warning(
