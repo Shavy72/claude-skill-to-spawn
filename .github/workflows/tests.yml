@@ -1,5 +1,5 @@
 # Volle Skill-Suite bei GitHub Actions (#537, #927): Linux blockiert, Windows nur Anzeige (#68).
-# Windows läuft in 4 parallelen Shards (shards.py, Gewichte windows_dauern.json); Job-Namen
+# Windows läuft in 4 parallelen Shards (shards.py, Gewichte windows_dauern.txt); Job-Namen
 # "pytest (windows-latest, <n>)" stabil halten — der Takt filtert darauf.
 # Takt-PRs (ticket/*-welle*) laufen voll gebündelt über den Merge-Zug (zug/*), nicht einzeln.
 # Jeder PR bekommt zusätzlich pr-pytest-linux (#988): gezielter Linux-Lauf per Import-Graph,
@@ -82,7 +82,7 @@ jobs:
           ziele=(tests)
           if [ -n "$SHARD" ]; then
             # Jede tests/test_*.py genau einem Shard; --deselect fremder Shards ist wirkungslos.
-            python .github/workflows/shards.py "$SHARD" "$WINDOWS_SHARDS" .github/workflows/windows_dauern.json "$RUNNER_TEMP/gesammelt.txt" > "$RUNNER_TEMP/shard.txt" || exit 1
+            python .github/workflows/shards.py "$SHARD" "$WINDOWS_SHARDS" .github/workflows/windows_dauern.txt "$RUNNER_TEMP/gesammelt.txt" > "$RUNNER_TEMP/shard.txt" || exit 1
             mapfile -t ziele < "$RUNNER_TEMP/shard.txt"
           fi
           start=$(date +%s)
