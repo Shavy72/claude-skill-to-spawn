@@ -46,10 +46,10 @@ log = logging.getLogger("to_spawn.verlauf_pruefung")
 RUECKFALL = "fenster"
 #: So weit liest der Rückfall zurück (tmux ``history-limit`` steht auf dem Bau-Server höher).
 VERLAUF_ZEILEN = 2000
-#: Grund, wenn weder Transkript noch Verlauf lesbar sind — trägt selbst ein Klasse-2-Wort.
-UNGEPRUEFT = "Verlauf nicht lesbar — Live-Bezug ungeprüft"
+#: Grund, wenn weder Transkript noch Verlauf lesbar sind — einzige Quelle in :mod:`to_spawn.befugnis` (#1031).
+UNGEPRUEFT = befugnis.VERLAUF_UNGEPRUEFT
 #: Grund für eine unlesbare Zeile mitten im Transkript (nicht: halbe letzte Zeile = Schreib-Verzug).
-KAPUTT = "Transkript-Zeile kaputt — Live-Bezug ungeprüft"
+KAPUTT = befugnis.TRANSKRIPT_KAPUTT
 #: So lange vor dem Start der Session darf eine Vorgängerin ohne Stelle zuletzt geschrieben haben.
 #: ponytail: festes Fenster statt Ticket-Start, Ticket-Start übergeben wenn Fehlalarm stört.
 VORGAENGER_FENSTER_S = 3600
@@ -142,16 +142,15 @@ def _session_grund(ordner: Path, sid: str, eintraege: list[dict[str, Any]], uuid
 def _grund(e: dict[str, Any]) -> str | None:
     """Erste nicht als harmlos bekannte Handlung eines Eintrags (Variante E, #389) oder ``None``.
 
-    Trägt der Grund selbst kein Klasse-2-Wort, steht :data:`befugnis.HANDLUNG_KOPF` davor, damit
-    Briefkasten und Leiter die Frage mit :func:`befugnis.ist_klasse_2` einheitlich als Klasse 2
-    erkennen.
+    Jede gefundene Handlung trägt :data:`befugnis.HANDLUNG_KOPF` als Sperrmarke, damit
+    Briefkasten und Leiter sie unabhängig von Wortlisten eindeutig als Klasse 2 erkennen (#1031).
     """
     if e is _KAPUTTE_ZEILE:
         return KAPUTT
     grund = erlaubt.unbekannt(e)
     if grund is None:
         return None
-    return grund if befugnis.ist_klasse_2(grund) else f"{befugnis.HANDLUNG_KOPF} {grund}"
+    return grund if befugnis.hat_sperrmarke(grund) else f"{befugnis.HANDLUNG_KOPF} {grund}"
 
 
 def _zeit(e: dict[str, Any]) -> datetime | None:
@@ -219,8 +218,14 @@ def _rueckfall(ziel: str, q: Quellen) -> Pruefung:
     text = q.tmux(["capture-pane", "-p", "-J", "-S", f"-{VERLAUF_ZEILEN}", "-t", ziel])
     if text is None:
         return Pruefung(UNGEPRUEFT, RUECKFALL)
-    return Pruefung(_erste_zeile(aufpasser.ohne_statuszeile(text)), RUECKFALL)
+    treffer = _erste_zeile(aufpasser.ohne_statuszeile(text))
+    if treffer is None:
+        return Pruefung(None, RUECKFALL)
+    grund = treffer if befugnis.hat_sperrmarke(treffer) else f"{befugnis.HANDLUNG_KOPF} {treffer}"
+    return Pruefung(grund, RUECKFALL)
 
 
 assert befugnis.ist_klasse_2(UNGEPRUEFT), "UNGEPRUEFT muss Klasse 2 tragen"
 assert befugnis.ist_klasse_2(KAPUTT), "KAPUTT muss Klasse 2 tragen"
+assert befugnis.hat_sperrmarke(UNGEPRUEFT), "UNGEPRUEFT muss Sperrmarke tragen"
+assert befugnis.hat_sperrmarke(KAPUTT), "KAPUTT muss Sperrmarke tragen"

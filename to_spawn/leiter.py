@@ -375,11 +375,11 @@ def frage_schluessel(frage: str) -> str:
 
 
 def _frage_schritt(frage: str, gemerkt: Gemerkt) -> Schritt:
-    """Frage im Fenster: einmal Entscheider-Auftrag bzw. Klasse 2 an den Menschen (#372)."""
+    """Frage im Fenster: einmal Entscheider-Auftrag bzw. Klasse 2 nur bei Handlungs-/Transkript-Sperrmarke (#372, #1031)."""
     kurz = aufseher_stand.frage_kurz(frage, 120)
     if gemerkt.frage == frage_schluessel(frage):
         return Schritt("nichts", f"Frage schon weitergegeben — {kurz}")
-    if befugnis.ist_klasse_2(frage):
+    if befugnis.hat_sperrmarke(frage):
         return Schritt("mensch", f"Klasse 2, nicht selbst entscheiden — {kurz}")
     return Schritt("entscheider", kurz)
 
@@ -472,7 +472,7 @@ def frage_einwerfen(hauptbaum: Path, spec: int, ticket: int, frage: str) -> str:
     und antwortet mit ``briefkasten antworten`` — derselbe Weg wie für Fragen der Session.
     """
     text = aufseher_stand.frage_kurz(frage)
-    k2 = befugnis.ist_klasse_2(frage)  # ungekürzt: das Live-Wort kann im abgeschnittenen Anfang stehen
+    k2 = befugnis.hat_sperrmarke(frage)  # ungekürzt: die Sperrmarke kann im abgeschnittenen Anfang stehen
     for offen in briefkasten.offene([ticket], hauptbaum=hauptbaum):
         # Gleicher Kurztext reicht nicht: eine Klasse-3-Frage verdeckt nie eine neue Klasse-2-Frage.
         if (

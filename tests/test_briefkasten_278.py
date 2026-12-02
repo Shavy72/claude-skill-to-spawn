@@ -308,15 +308,17 @@ def _id(ausgabe: str) -> str:
 @pytest.mark.parametrize(
     ("frage", "vorschlag", "ziel", "art"),
     [
-        ("Live schalten?", "ja", "", ""),
-        ("Gebühr für das Werkzeug zahlen?", "ja", "", ""),
+        ("Live schalten?", "ja", "live", "schalten"),
+        ("Gebühr für das Werkzeug zahlen?", "ja", "staging", "gebühr"),
         ("Ausrollen?", "ja", "", "deploy --live"),
         ("Ausrollen?", "ja", "staging;live", "deploy"),
+        (f"{'Live-/Kosten-/Konto-Handlung:'} bash scripts/deploy.sh", "ja", "", ""),
     ],
 )
 def test_einwurf_ordnet_klasse_2_selbst_ein(
     briefkasten: ModuleType, tmp_path: Path, frage: str, vorschlag: str, ziel: str, art: str
 ) -> None:
+    """#1031: Strukturierte gesperrte Handlung (ziel/art) oder Sperrmarke erzwingt Klasse 2 auch bei klasse=3."""
     fid = briefkasten.einwerfen("7", frage, vorschlag, 3, [], ziel=ziel, art=art, hauptbaum=tmp_path)
     assert briefkasten.lesen("7", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
     with pytest.raises(briefkasten.Verweigert):
@@ -331,7 +333,20 @@ def test_klasse_vorgabe_macht_nur_strenger(briefkasten: ModuleType, tmp_path: Pa
 
 
 def test_cli_frage_ohne_klasse_live_ist_nutzer(tmp_path: Path) -> None:
-    eingeworfen = _cli(tmp_path, "frage", "7", "--frage", "Live schalten?", "--vorschlag", "ja")
+    """#1031: Strukturierte Live-Handlung über --ziel/--art sperrt auch ohne --klasse 2."""
+    eingeworfen = _cli(
+        tmp_path,
+        "frage",
+        "7",
+        "--frage",
+        "Live schalten?",
+        "--vorschlag",
+        "ja",
+        "--ziel",
+        "live",
+        "--art",
+        "deploy",
+    )
     assert eingeworfen.returncode == 0, eingeworfen.stderr
     fid = _id(eingeworfen.stdout)
     assert _cli(tmp_path, "antworten", "7", "--id", fid, "--wahl", "ja", "--grund", "x").returncode == 2
@@ -448,7 +463,8 @@ def test_leere_wahl_verweigert(briefkasten: ModuleType, tmp_path: Path, wahl: st
 
 
 def test_liste_zeigt_klasse_2_nie_als_aufseher_antwort(briefkasten: ModuleType, tmp_path: Path) -> None:
-    fid = briefkasten.einwerfen("7", "Live schalten?", "ja", 3, [], hauptbaum=tmp_path)
+    """#1031: Von Hand auf Klasse 3 gesenkte strukturierte Live-Handlung gilt nie als Aufseher-Antwort."""
+    fid = briefkasten.einwerfen("7", "Live schalten?", "ja", 3, [], ziel="live", art="schalten", hauptbaum=tmp_path)
     datei = tmp_path / ".to-spawn" / "entscheidung-7.json"
     daten = json.loads(datei.read_text(encoding="utf-8"))
     daten["fragen"][-1]["klasse"] = 3  # von Hand zurückgestuft

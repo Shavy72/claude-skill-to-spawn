@@ -33,7 +33,7 @@ SPEC = 9399
 TICKET = 9372
 ZIEL = "=spec-9399:4"
 FRAGE = "Soll ich die alten Test-Dateien unter archive/ löschen?"
-FRAGE_LIVE = "Soll ich den Stand jetzt live deployen?"
+FRAGE_LIVE = f"{befugnis.HANDLUNG_KOPF} bash scripts/safe_deploy_vps.sh … Soll ich den Stand jetzt live deployen?"
 
 
 class FakeWerkzeug:
@@ -249,17 +249,21 @@ def test_frage_im_text_rueckfrage_dialog() -> None:
 BERICHT = "● " + " ".join(
     f"Zeile {i}: Tests laufen grün, Diff geprüft, Belege abgelegt und Worktree aufgeräumt." for i in range(7)
 )
-LANG_LIVE = f"{BERICHT} Soll ich das jetzt live deployen?"
+LANG_LIVE = f"{befugnis.HANDLUNG_KOPF} bash scripts/deploy.sh … {BERICHT} Soll ich das jetzt live deployen?"
 
 
 def test_langer_absatz_mit_live_frage_am_ende_ist_klasse_2() -> None:
+    """#1031: Langer Prosa-Absatz mit Frage bleibt ohne Sperrmarke Klasse 3; mit Sperrmarke Klasse 2."""
     zeilen = "\n".join(
         f"Zeile {i}: Tests laufen grün, Diff geprüft, Belege abgelegt und Worktree aufgeräumt." for i in range(7)
     )
     text = f"● Start.\n\n{zeilen}\nSoll ich das jetzt live deployen?\n\n{EINGABE}\n❯ \n{EINGABE}\n  Kontext 80k"
     frage = aufseher_stand.frage_im_text(text)
     assert frage.endswith("Soll ich das jetzt live deployen?")
-    schritt = leiter.entscheide(_lage(aufseher_stand.STILL, frage, 25), leiter.Gemerkt(0, None), time.time(), 250.0)
+    prosa = leiter.entscheide(_lage(aufseher_stand.STILL, frage, 25), leiter.Gemerkt(0, None), time.time(), 250.0)
+    assert prosa.aktion == "entscheider"
+    mit_marke = aufseher_stand.mit_grund(frage, f"{befugnis.HANDLUNG_KOPF} bash scripts/deploy.sh")
+    schritt = leiter.entscheide(_lage(aufseher_stand.STILL, mit_marke, 25), leiter.Gemerkt(0, None), time.time(), 250.0)
     assert schritt.aktion == "mensch"
 
 
@@ -274,7 +278,8 @@ def test_langer_absatz_live_geht_nicht_an_den_entscheider(baum: Path) -> None:
 
 
 def test_klasse_2_wort_vorn_bleibt_nach_kuerzen_klasse_2(baum: Path) -> None:
-    frage = "Ich würde den Stand live deployen. " + BERICHT + " Passt das so?"
+    """#1031: Handlungs-Sperrmarke ganz vorn überlebt das Kürzen von ``frage_kurz`` als Klasse 2."""
+    frage = f"{befugnis.HANDLUNG_KOPF} bash scripts/deploy.sh … " + BERICHT + " Passt das so?"
     assert len(frage) > aufseher_stand.FRAGE_MAX
     erg = _lauf(FakeUmwelt(baum, frage=frage))
     assert "braucht den Menschen" in erg.zeile
@@ -361,9 +366,10 @@ def test_still_frage_nur_ab_stufe_0_und_1(stufe: int, erwartet: bool) -> None:
 def test_doppel_schutz_verschluckt_live_wort_im_abgeschnittenen_anfang_nicht(
     baum: Path,
 ) -> None:
+    """#1031: Doppel-Schutz verdeckt eine neue Klasse-2-Sperrmarke im abgeschnittenen Anfang nicht."""
     ende = f"{BERICHT} {BERICHT} Passt das so?"
     harmlos = "Ich würde den Stand prüfen. " + ende
-    live = "Ich würde den Stand live deployen. " + ende
+    live = f"{befugnis.HANDLUNG_KOPF} bash scripts/deploy.sh … " + ende
     assert aufseher_stand.frage_kurz(harmlos) == aufseher_stand.frage_kurz(live)
     erst = leiter.frage_einwerfen(baum, SPEC, TICKET, harmlos)
     zweit = leiter.frage_einwerfen(baum, SPEC, TICKET, live)
@@ -466,7 +472,7 @@ FUSS = f"\n\n{EINGABE}\n❯ \n{EINGABE}\n  Kontext 80k"
 def _klasse_2(text: str) -> bool:
     frage = _rueckfall_frage(text)
     assert frage, "Frage erwartet"
-    return befugnis.ist_klasse_2(frage)
+    return befugnis.hat_sperrmarke(frage)
 
 
 def test_live_text_dann_werkzeug_dann_frage_ist_klasse_2() -> None:

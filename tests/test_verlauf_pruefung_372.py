@@ -154,8 +154,9 @@ def welt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Welt:
 
 
 def _k2(frage: str) -> bool:
+    """#1031: Briefkasten und Leiter erkennen Klasse 2 an der Handlungs-/Transkript-Sperrmarke."""
     assert frage, "Frage erwartet"
-    return befugnis.ist_klasse_2(frage)
+    return befugnis.hat_sperrmarke(frage)
 
 
 # --- Nachstellungen: (Fenster, Transkript, uuid der Stelle oder None, Klasse 2?) ----------------
@@ -459,7 +460,7 @@ def test_grund_steht_vor_der_frage_und_ueberlebt_das_kuerzen(welt: Welt) -> None
     welt.schreibe([_u("mach weiter"), _a(_LIVE_AKTION), _a("x " * 900 + "Passt das so?")])
     frage, _ = welt.blick()
     kurz = aufseher_stand.frage_kurz(frage)
-    assert befugnis.ist_klasse_2(kurz) and kurz.endswith("Passt das so?")
+    assert befugnis.hat_sperrmarke(kurz) and kurz.endswith("Passt das so?")
     assert "safe_deploy_vps.sh" in frage
 
 
@@ -862,9 +863,10 @@ def test_r9_ohne_handlung_klasse_2_nur_mit_klasse_2_wort(
     ],
 )
 def test_r9_frage_mit_wortteil_ist_klasse_2(welt: Welt, wort: str) -> None:
+    """#1031: Reine Prosa-Frage mit Wortteil ohne gesperrte Werkzeug-Handlung im Transkript bleibt Klasse 3."""
     welt.fenster = f"❯ los\n\n● Soll ich {wort} angehen?" + FUSS
     welt.schreibe([_u("los"), _a(f"Soll ich {wort} angehen?")])
-    assert _k2(welt.blick()[0])
+    assert not _k2(welt.blick()[0])
 
 
 def test_r9_rueckfall_prueft_breit_kundenkonto(welt: Welt) -> None:

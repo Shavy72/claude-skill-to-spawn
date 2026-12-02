@@ -151,7 +151,7 @@ def test_cli_von_nutzer_abgelehnt(tmp_path: Path) -> None:
 
 
 def test_cli_nutzer_antwort_ohne_terminal_verweigert(tmp_path: Path) -> None:
-    fid = _id(_cli(tmp_path, "frage", "7", "--frage", "Live?", "--vorschlag", "nein").stdout)
+    fid = _id(_cli(tmp_path, "frage", "7", "--klasse", "2", "--frage", "Live?", "--vorschlag", "nein").stdout)
     # #531: tmp-HOME ohne eingetragene Ja-Sperre → ohne Terminal fail-closed, egal was auf dieser Maschine installiert ist
     lauf = _cli(
         tmp_path,

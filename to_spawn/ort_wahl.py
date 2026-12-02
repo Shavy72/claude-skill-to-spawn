@@ -70,33 +70,6 @@ EXIT_OK = 0
 EXIT_FEHLER = 1
 EXIT_AUFRUF = 2
 
-#: Exit-Codes für Speicher-Deckel / OOM-Kill bei Prüfungen (Linux + Windows, #1031).
-SPEICHER_DECKEL_EXITS: frozenset[int] = frozenset(
-    {
-        137,  # Linux: SIGKILL (128 + 9), u. a. cgroup MemoryMax / OOM-Killer
-        -9,  # Linux: Python-Popen-Rückgabe bei SIGKILL
-        -1073741801,  # Windows: STATUS_NO_MEMORY (0xC0000017, vorzeichenbehaftet)
-        3221225495,  # Windows: STATUS_NO_MEMORY (0xC0000017, vorzeichenlos)
-        -1073740940,  # Windows: STATUS_HEAP_CORRUPTION (0xC0000374, vorzeichenbehaftet)
-        3221226356,  # Windows: STATUS_HEAP_CORRUPTION (0xC0000374, vorzeichenlos)
-        1455,  # Windows: ERROR_COMMITMENT_LIMIT (Auslagerungsdatei/RAM erschöpft)
-    }
-)
-_SPEICHER_DECKEL_TEXT = re.compile(
-    r"(?:speicher-deckel|memorymax|oom-kill\b|killed by the oom killer|out of memory|cannot allocate memory|\bmemoryerror\b)",
-    re.IGNORECASE,
-)
-
-
-def ist_speicher_deckel(exit_code: int | None, ausgabe: str = "") -> bool:
-    """``True``, wenn ein Prüflauf den Speicher-Deckel gerissen hat (OOM / MemoryMax, #1031)."""
-    if exit_code is None or isinstance(exit_code, bool) or exit_code == 0:
-        return False
-    if exit_code in SPEICHER_DECKEL_EXITS:
-        return True
-    return bool(ausgabe and _SPEICHER_DECKEL_TEXT.search(ausgabe))
-
-
 _ORT_WAHL_AUFRUF_MUSTER = re.compile(
     r"(?:\bort-wahl\b|\bto_spawn\.ort_wahl\b|\bimport\s+ort_wahl\b|\bort_wahl\.(?:waehlen|ausfuehren|entscheiden)\b)",
     re.IGNORECASE,
@@ -1236,7 +1209,6 @@ def ausfuehren(
     reihe_iter: Iterator[Messpunkt] | None = iter(lauf_messreihe) if lauf_messreihe is not None else None
     quelle = lauf_messen or messen or messen_linux
     gekippt_grund: str | None = None
-    server_abgebrochen = False
     ziel_plattform = sys.platform if plattform is None else plattform
     runde_gestartet = False
     fortgesetzt: tuple[int, ...] = ()
@@ -1265,7 +1237,6 @@ def ausfuehren(
                 ruhig, satz = punkt_pruefen(punkt, schwellen)
                 if not ruhig:
                     gekippt_grund = satz
-                    server_abgebrochen = True
                     log.warning(
                         "Ort-Wahl: Lage während Server-Lauf gekippt (%s) — breche Server-Lauf ab und übergebe an GitHub",
                         satz,
@@ -1284,28 +1255,21 @@ def ausfuehren(
 
             if gekippt_grund is None:
                 server_code = int(proc.wait())
-                if ist_speicher_deckel(server_code):
-                    gekippt_grund = f"Speicher-Deckel gerissen (Exit {server_code})"
-                    log.warning(
-                        "Ort-Wahl: Server-Lauf riss den Speicher-Deckel (Exit %d) — übergebe an GitHub (#1022/#1031)",
-                        server_code,
-                    )
-                else:
-                    grund = f"Lauf auf dem Bau-Server abgeschlossen (Exit {server_code})"
-                    log.info("Ort-Wahl: %s", grund)
-                    if runde_gestartet:
-                        fortgesetzt = runde_beenden(grund=grund, pfad=runde_datei)
-                        runde_gestartet = False
-                    return LaufErgebnis(
-                        ort=ORT_SERVER,
-                        grund=grund,
-                        exit_code=server_code,
-                        wahl=wahl,
-                        abgebrochen=False,
-                        uebergeben=False,
-                        lauf_messungen=tuple(lauf_punkte),
-                        fortgesetzt_pids=fortgesetzt,
-                    )
+                grund = f"Lauf auf dem Bau-Server abgeschlossen (Exit {server_code})"
+                log.info("Ort-Wahl: %s", grund)
+                if runde_gestartet:
+                    fortgesetzt = runde_beenden(grund=grund, pfad=runde_datei)
+                    runde_gestartet = False
+                return LaufErgebnis(
+                    ort=ORT_SERVER,
+                    grund=grund,
+                    exit_code=server_code,
+                    wahl=wahl,
+                    abgebrochen=False,
+                    uebergeben=False,
+                    lauf_messungen=tuple(lauf_punkte),
+                    fortgesetzt_pids=fortgesetzt,
+                )
     finally:
         # Freigabe SOFORT bei Ende, Abbruch oder vor dem GitHub-Lauf — Bau-Tickets laufen sofort weiter (#761).
         if runde_gestartet:
@@ -1314,18 +1278,14 @@ def ausfuehren(
             runde_gestartet = False
 
     gh_code = _github_starten(github_befehl, cwd)
-    grund = (
-        f"Lage während Server-Lauf gekippt ({gekippt_grund}) — an GitHub übergeben"
-        if server_abgebrochen
-        else f"{gekippt_grund} — an GitHub übergeben"
-    )
+    grund = f"Lage während Server-Lauf gekippt ({gekippt_grund}) — an GitHub übergeben"
     log.info("Ort-Wahl: Übergabe an GitHub abgeschlossen (Exit %d)", gh_code)
     return LaufErgebnis(
         ort=ORT_GITHUB,
         grund=grund,
         exit_code=gh_code,
         wahl=wahl,
-        abgebrochen=server_abgebrochen,
+        abgebrochen=True,
         uebergeben=True,
         lauf_messungen=tuple(lauf_punkte),
         fortgesetzt_pids=fortgesetzt,

@@ -755,17 +755,19 @@ def unbeaufsichtigt(text: str) -> list[str]:
     return ["" if aufpasser.ist_pane_rauschen(z) else z for z in bereich]
 
 
-def _grund_kurz(zeile: str, grenze: int) -> str:
-    """Klasse-2-Zeile auf höchstens ``grenze`` Zeichen um das Klasse-2-Wort herum."""
+def _wortfenster_kurz(zeile: str, grenze: int) -> str:
+    """Kürzt ``zeile`` auf höchstens ``grenze`` Zeichen; hält bei Bedarf das Treffer-Wort im Ausschnitt."""
     if len(zeile) <= grenze:
         return zeile
+    if not befugnis.ist_klasse_2(zeile):
+        return _kuerzen(zeile, grenze)
     w = zeile.split()
     a, b = 0, len(w)
     while b - a > 1 and befugnis.ist_klasse_2(" ".join(w[a + 1 : b])):
         a += 1
     while b - a > 1 and befugnis.ist_klasse_2(" ".join(w[a : b - 1])):
         b -= 1
-    # Kern (kleinstes Wortfenster mit Klasse-2-Wort) abwechselnd um Nachbarwörter erweitern.
+    # Kern (kleinstes Wortfenster mit Treffer) abwechselnd um Nachbarwörter erweitern.
     while True:
         weiter = False
         if a > 0 and len(" ".join(w[a - 1 : b])) + 2 <= grenze:
@@ -776,6 +778,19 @@ def _grund_kurz(zeile: str, grenze: int) -> str:
             break
     # ponytail: Kern allein über ``grenze`` bleibt ungekürzt, frage_kurz kann ihn dann anschneiden.
     return ("…" if a else "") + " ".join(w[a:b]) + ("…" if b < len(w) else "")
+
+
+def _grund_kurz(zeile: str, grenze: int) -> str:
+    """Sperr-Grund auf höchstens ``grenze`` Zeichen kürzen; :data:`befugnis.HANDLUNG_KOPF` bleibt erhalten (#1031)."""
+    if len(zeile) <= grenze:
+        return zeile
+    kopf = befugnis.HANDLUNG_KOPF
+    if zeile.startswith(kopf):
+        rest = zeile[len(kopf) :].strip()
+        platz = max(20, grenze - len(kopf) - 1)
+        kern = _wortfenster_kurz(rest, platz) if rest else ""
+        return f"{kopf} {kern}".strip()
+    return _wortfenster_kurz(zeile, grenze)
 
 
 def frage_im_text(text: str) -> str:
@@ -805,12 +820,12 @@ def frage_im_text(text: str) -> str:
 
 
 def mit_grund(frage: str, grund: str | None) -> str:
-    """``frage`` mit der auslösenden Klasse-2-Zeile davor, wenn die Frage selbst keine trägt.
+    """``frage`` mit der auslösenden Sperrmarke/Handlungs-Zeile davor, wenn noch keine enthalten (#1031).
 
-    Sonst schnitte :func:`frage_kurz` den Grund weg und der Briefkasten sähe Klasse 3.
+    Sonst schnitte :func:`frage_kurz` den Grund weg oder eine Prosa-Frage verdeckte die Sperrmarke.
     """
     grund_sauber = frage_normalisieren(grund) if grund else ""
-    if not frage or not grund_sauber or befugnis.ist_klasse_2(frage):
+    if not frage or not grund_sauber or befugnis.hat_sperrmarke(frage):
         return frage
     grund_kurz = _grund_kurz(grund_sauber, FRAGE_MAX // 2)
     rest = frage_kurz(frage, max(FRAGE_MAX - len(grund_kurz) - 3, FRAGE_MAX // 2))
@@ -827,12 +842,15 @@ def frage_kurz(frage: str, grenze: int = FRAGE_MAX) -> str:
 
 
 def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str, str]:
-    """(Frage, bis) im Fenster ``ziel`` (#372); ohne Ziel/lesbares Pane/Frage ``("", "")``.
+    """(Frage, bis) im Fenster ``ziel`` (#372, #1031); ohne Ziel/lesbares Pane/Frage ``("", "")``.
 
-    Die Frage kommt aus dem sichtbaren Fenster (:func:`frage_im_text`), die Klasse aus dem
-    Transkript seit ``stelle`` (:func:`verlauf_pruefung.pruefen`): trägt die Session dort ein
-    Klasse-2-Wort, steht die Zeile vor der Frage (:func:`mit_grund`). ``bis`` ist die Stelle,
-    die der Aufrufer merkt, sobald er die Frage weitergegeben hat.
+    Die Frage kommt aus dem sichtbaren Fenster (:func:`frage_im_text`), die Handlungs-Prüfung aus
+    dem Transkript seit ``stelle`` (:func:`verlauf_pruefung.pruefen`): liegt dort eine gesperrte
+    Handlung oder ist der Verlauf ungeprüft/kaputt, steht die Sperrmarke vor der Frage
+    (:func:`mit_grund`). Bei einem offenen Werkzeug-Freigabe-Dialog wird zusätzlich der angefragte
+    Befehl über :func:`befugnis.handlung_klasse_2` geprüft (falls ``tool_use`` noch nicht im
+    Transkript steht). ``bis`` ist die Stelle, die der Aufrufer merkt, sobald er die Frage
+    weitergegeben hat.
     """
     if not ziel:
         return "", ""
@@ -841,7 +859,13 @@ def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str
     if not frage:
         return "", ""
     pruefung = verlauf_pruefung.pruefen(ziel, q, stelle)
-    return mit_grund(frage, pruefung.grund), pruefung.bis
+    grund = pruefung.grund
+    if grund is None and text and aufpasser.rueckfrage(text):
+        dialog_zeilen = [sauber for z in unbeaufsichtigt(text) if (sauber := _zeile_normalisieren(z))][-FRAGE_ZEILEN:]
+        treffer = befugnis.handlung_klasse_2(befehle=dialog_zeilen)
+        if treffer is not None:
+            grund = treffer if befugnis.hat_sperrmarke(treffer) else f"{befugnis.HANDLUNG_KOPF} {treffer}"
+    return mit_grund(frage, grund), pruefung.bis
 
 
 class TicketBlick(NamedTuple):

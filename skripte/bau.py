@@ -545,6 +545,7 @@ def build_prompt(
     ``{BEFUGNIS}`` = Befugnis-Abschnitt aus ``befugnis.start_text`` (#278),
     ``{ENTSCHEIDUNGS_LINIE}`` = ``anleitung.entscheidungs_linie`` mit dem Hauptzweig (#376),
     ``{MASTER_ROT_REGEL}`` = ``anleitung.master_rot_regel`` mit Hauptzweig und Kennzeichen (#900),
+    ``{TYPISCHE_FAELLE}`` = ``anleitung.typische_faelle_text`` mit Hauptzweig und Kennzeichen (#1031),
     ``{ANNAHME_GRENZE}`` = ``capo.annahme_grenze`` (was die Checkpoint-Annahme deckt, #490),
     ``{REPO_ZUSATZ}`` = Inhalt von ``start_text.zusatz_datei`` (#274 P1) — zuletzt eingesetzt, darin
     nur :data:`ZUSATZ_PLATZHALTER` ersetzt; leer → Platzhalter samt Überschrift darüber entfällt.
@@ -575,6 +576,7 @@ def build_prompt(
         "{BEFUGNIS}": befugnis.start_text(ticket),
         "{ENTSCHEIDUNGS_LINIE}": anleitung.entscheidungs_linie(haupt),
         "{MASTER_ROT_REGEL}": anleitung.master_rot_regel(haupt, master_rot),
+        "{TYPISCHE_FAELLE}": anleitung.typische_faelle_text(haupt, master_rot),
         "{ANNAHME_GRENZE}": capo.annahme_grenze(ticket),
     }
     if "{ANNAHME_GRENZE}" not in template:

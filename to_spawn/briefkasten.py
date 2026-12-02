@@ -4,8 +4,10 @@ Einziges Modul, das Ort, Dateimuster, Format und Ablage der Fragen kennt (Hauptb
 ``.to-spawn/``). Aufrufer fragen nur:
 
 - :func:`einwerfen` — die Session wirft eine Frage mit eigenem Vorschlag ein und bekommt deren
-  ``id``. Die Klasse ordnet der Briefkasten selbst ein (:func:`befugnis.ist_klasse_2`); eine
-  genannte Klasse macht nur strenger. Nur das eigene Ticket (``TO_SPAWN_TICKET``).
+  ``id``. Klasse 2 entsteht nur noch bei explizitem ``klasse=2``, gesperrter Handlung über
+  ``ziel``/``art`` (:func:`befugnis.einordnen`) oder Handlungs-/Transkript-Sperrmarke
+  (:func:`befugnis.hat_sperrmarke`), nicht mehr über Wortlisten auf Prosa-Fragetexten (#1031).
+  Nur das eigene Ticket (``TO_SPAWN_TICKET``).
 - :func:`lesen` — :class:`Antwort` (nur zur passenden ``id``, auch die des Nutzers),
   :data:`WARTET`, :data:`NUTZER` oder :data:`UNBEKANNT` (``id`` nicht im Briefkasten → neu fragen).
 - :func:`antworten` — der Aufseher antwortet auf eine offene Frage über ihre ``id``; verweigert
@@ -190,9 +192,13 @@ def _jetzt() -> str:
 
 
 def _ist_klasse_2(f: Mapping[str, Any]) -> bool:
-    """Klasse 2, wenn gespeichert ODER der Text anschlägt — eine von Hand gesenkte Klasse zählt nicht."""
-    return f.get("klasse") != 3 or befugnis.ist_klasse_2(
-        f.get("frage"), f.get("vorschlag"), f.get("ziel"), f.get("art")
+    """Klasse 2 nur bei gespeicherter Klasse != 3 (fail-closed), gesperrter ziel/art-Handlung oder Sperrmarke (#1031)."""
+    ziel = f.get("ziel") if isinstance(f.get("ziel"), str) else ""
+    art = f.get("art") if isinstance(f.get("art"), str) else ""
+    return (
+        f.get("klasse") != 3
+        or befugnis.einordnen(ziel, art) == 2
+        or befugnis.hat_sperrmarke(f.get("frage"), f.get("vorschlag"))
     )
 
 
@@ -208,8 +214,7 @@ _NICHT_LIVE_WOERTER = (befugnis._KLASSE_2_WOERTER - {"live", "prod", "vps"}) | _
 def _enthaelt_nicht_live_klasse_2(f: Mapping[str, Any]) -> bool:
     """True, sobald Frage, Vorschlag, Ziel oder Art ein Nicht-Live-Klasse-2-Wort trägt (Kosten, Konto, Löschen…)."""
     for feld in (f.get("frage"), f.get("vorschlag"), f.get("ziel"), f.get("art")):
-        text = befugnis._ohne_pfade_und_testnamen(feld) if isinstance(feld, str) else feld
-        norm = befugnis._norm(text)
+        norm = befugnis._norm(feld)
         if not norm:
             continue
         teile = re.split(r"\W+", norm)
@@ -338,9 +343,11 @@ def einwerfen(
 ) -> str:
     """Frage der Session einwerfen; liefert ihre ``id`` (für :func:`lesen`).
 
-    ``klasse`` ``None``/3/2 macht nur strenger: Klasse 2, sobald sie genannt ist oder Frage,
-    Vorschlag, ``ziel`` oder ``art`` an :func:`befugnis.ist_klasse_2` anschlagen. ``Verweigert``
-    bei fremdem Ticket (≠ ``TO_SPAWN_TICKET``), ``ValueError`` bei Klasse außer 2/3.
+    ``klasse`` ``None``/3/2 macht nur strenger: Klasse 2 nur bei explizitem ``klasse=2``,
+    strukturierter gesperrter Handlung über ``ziel``/``art`` (:func:`befugnis.einordnen` == 2)
+    oder Handlungs-/Transkript-Sperrmarke (:func:`befugnis.hat_sperrmarke`), nie über bloße
+    Wörter im Prosa-Fragetext (#1031). ``Verweigert`` bei fremdem Ticket (≠ ``TO_SPAWN_TICKET``),
+    ``ValueError`` bei Klasse außer 2/3.
     """
     if klasse is not None and klasse not in _KLASSEN:
         raise ValueError(f"Klasse {klasse!r}: in den Briefkasten gehören nur Klasse 2 und 3.")
@@ -348,7 +355,7 @@ def einwerfen(
     eigen = _eigenes_ticket()
     if eigen is not None and eigen != nummer:
         raise Verweigert(f"Ticket {nummer}: diese Session gehört zu Ticket {eigen}.")
-    streng = klasse == 2 or befugnis.ist_klasse_2(frage, vorschlag, ziel, art)
+    streng = klasse == 2 or befugnis.einordnen(ziel, art) == 2 or befugnis.hat_sperrmarke(frage, vorschlag)
     frage_id = secrets.token_hex(4)
     datei = _datei(nummer, hauptbaum)
     with _gesperrt(datei):

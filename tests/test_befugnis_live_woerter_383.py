@@ -148,12 +148,16 @@ def test_einordnen_unveraendert() -> None:
 def test_briefkasten_und_leiter_reichen_deploy_merge_push_an_menschen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """#1031: Handlungs-Sperrmarken aus ``handlung_klasse_2`` gehen an den Menschen; bloße Prosa bleibt Klasse 3."""
     monkeypatch.delenv("TO_SPAWN_TICKET", raising=False)
-    for frage in (
-        "Soll ich scripts/deploy.sh ausführen?",
-        "Soll ich den PR mergen?",
-        "Soll ich git push origin main ausführen?",
+    for befehl in (
+        "bash scripts/deploy.sh",
+        "gh pr merge 374",
+        "git push origin main",
     ):
+        grund = befugnis.handlung_klasse_2(befehle=[befehl])
+        assert grund is not None, befehl
+        markiert = grund if befugnis.hat_sperrmarke(grund) else f"{befugnis.HANDLUNG_KOPF} {grund}"
         schritt = leiter.entscheide(
             leiter.Lage(
                 stufe="offen",
@@ -161,12 +165,12 @@ def test_briefkasten_und_leiter_reichen_deploy_merge_push_an_menschen(
                 still_min=5,
                 kontext_k=None,
                 prompt_datei=False,
-                frage=frage,
+                frage=markiert,
             ),
             leiter.Gemerkt(0, None),
             time.time(),
             250.0,
         )
-        assert schritt.aktion == "mensch", frage
-        fid = briefkasten.einwerfen("7", frage, "ja", 3, [], hauptbaum=tmp_path)
+        assert schritt.aktion == "mensch", befehl
+        fid = briefkasten.einwerfen("7", markiert, "ja", 3, [], hauptbaum=tmp_path)
         assert briefkasten.lesen("7", fid, hauptbaum=tmp_path) == briefkasten.NUTZER

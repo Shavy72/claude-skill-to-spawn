@@ -394,6 +394,7 @@ Du bist verantwortlich, dass Spec #{S} vollständig, sauber und autonom fertig g
 - Still am Prompt: Status `still` — die Session sitzt fertig oder wartend am Eingabe-Prompt, nichts ändert sich. Das ist der Hänger-Fall, auch wenn sie „nur fertig“ ist. Eingriff dann ausschließlich über die Eingriffs-Leiter je Ticket (Befehl C); sie entscheidet die Stufe selbst: still ≥ 20 min → Mindset-Stoß (Anstupser „{STOSS}“), weitere 15 min still oder Handoff-Grenze erreicht → Ablöse-SOP, Ticket zu → `/exit`. Keine eigenen Minuten-Regeln daneben.
 - Rückfrage: Status `Rückfrage` — die Session steht an einem Rückfragen-/Freigabe-Fenster → Abschnitt „Rückfragen-Fenster“.
 - Blockiert: Status `blockiert` — die Session meldet selbst einen Halt (Wortlaut im Stand/Beleg) → nicht als „arbeitet“ melden, Ursache beheben oder weitergeben.
+- Verheddert oder unnötig wartend: {AUFSEHER_KONTEXT_HILFE}
 - Tot: Ticket `aus` oder VERWAIST in Befehl A, nur noch die Shell im Fenster → Befehl B.
 - {BELEG_HINWEIS}
 
@@ -458,6 +459,7 @@ _PROMPT_ROH = (
     .replace("{STOSS}", anleitung.STOSS)
     .replace("{ABLOESE_SOP}", anleitung.ABLOESE_SOP)
     .replace("{AUFSEHER_URTEIL}", anleitung.AUFSEHER_URTEIL)
+    .replace("{AUFSEHER_KONTEXT_HILFE}", anleitung.AUFSEHER_KONTEXT_HILFE)
     .replace("{ABSCHLUSS}", anleitung.ABSCHLUSS_ANWEISUNG)
 )
 _PROMPT_ROH = _PROMPT_ROH.replace("{TAKT_ABNAHME}", str(TAKT_ABNAHME_S))

@@ -85,8 +85,6 @@ class Stufe:
     rote_tests: tuple[str, ...] = ()
     #: Entscheidung Auswahl/voll fürs Protokoll: {adapter, n, gesamt, sicher, grund}.
     auswahl: dict[str, Any] | None = None
-    #: Roher Prozess-Exit-Code (z. B. 137 bei Speicher-Deckel/OOM, #1031).
-    roh_exit: int | None = None
 
 
 def _unterstuetzt_rote(adapter: Adapter) -> bool:
@@ -252,7 +250,6 @@ def _gedeutet(repo: Path, adapter: Adapter, plan: Plan, erg: ausfuehren.Lauf, ro
         ergebnis=ergebnis,
         ausgabe=(erg.ausgabe or grund) if ergebnis != GRUEN else "",
         rote_tests=erst_rote,
-        roh_exit=erg.code,
     )
     zweit = wackler.nochmal(adapter, repo, plan.befehl, erg) if ergebnis == ROT else None
     if zweit is None:
@@ -342,7 +339,6 @@ def eigener_befehl(
         "bash",
         ergebnis,
         (erg.stdout or "") if ergebnis != GRUEN else "",
-        roh_exit=erg.returncode,
     )
 
 

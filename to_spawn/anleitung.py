@@ -37,42 +37,59 @@ def master_rot_regel(hauptzweig: str = "", kennzeichen: str = MASTER_ROT_KENNZEI
     )
 
 
-def aufseher_master_rot_regel(hauptzweig: str = "", kennzeichen: str = MASTER_ROT_KENNZEICHEN) -> str:
-    """Aufseher-Regel für roten Hauptzweig durch einen fremden Commit (#1031), einzige Quelle.
+def typische_faelle_text(hauptzweig: str = "", kennzeichen: str = MASTER_ROT_KENNZEICHEN) -> str:
+    """Typische Sonderfälle als Beispiele für Bau- und Aufseher-Prompt (#1031), einzige Quelle.
 
     Ohne geschweifte Klammern (Aufseher-Vorlagen laufen danach durch ``str.format``).
     """
     zweig = f"`origin/{hauptzweig}`" if hauptzweig else "der Hauptzweig (`origin/master`/`origin/main`)"
     return (
-        f"Hauptzweig rot durch fremden Commit ({zweig}): Klasse 3, nie den Nutzer fragen — "
-        "du startest selbst ein master-rot-Ticket (`to_spawn.py befund --spec <S> --ticket <N> "
+        "Typische Fälle (Klasse 3, nie den Nutzer fragen): "
+        f"(1) Hauptzweig rot durch fremden Commit ({zweig}) → der Aufseher startet selbst ein "
+        "Reparatur-Ticket (`master-rot`: `to_spawn.py befund --spec <S> --ticket <N> "
         f'--stufe gelb --text "master-rot: …"`, Spitzen-Commit trägt „{kennzeichen}“ laut '
-        "`master_rot_regel`) und fährst es per `to_spawn.py neustart <S> <neu>` an."
+        "`master_rot_regel`, Anlauf per `to_spawn.py neustart <S> <neu>`); eine Bau-Session meldet "
+        "den Befund als normale Klasse-3-Briefkasten-Frage (nicht `--klasse 2`), vermerkt ihn im Ticket "
+        "und arbeitet an ihren eigenen Teilen weiter. "
+        "(2) Speicher-Deckel bei Prüfungen gerissen (OOM / MemoryMax / Exit 137) → Ort-Wahl GitHub "
+        "(#1022: `ort_wahl.github_befehl` / `to_spawn.github_lauf`, GitHub-Standard nutzen; fehlt im "
+        "Repo noch `ort_wahl.github_befehl`, startet der Aufseher ein Ticket für den GitHub-Workflow "
+        "oder entscheidet als Klasse 3 selbst)."
     )
 
 
-#: Aufseher-Regel bei rotem Hauptzweig (#1031), einzige Quelle für alle Aufseher-Texte.
-AUFSEHER_MASTER_ROT = aufseher_master_rot_regel()
+#: Typische Sonderfälle für alle Aufseher-Texte (#1031), einzige Quelle.
+TYPISCHE_FAELLE = typische_faelle_text()
 
-#: Aufseher-Regel bei gerissenem Speicher-Deckel in Prüfungen (#1031, Ort-Wahl #1022), einzige Quelle.
-AUFSEHER_SPEICHER_DECKEL = (
-    "Speicher-Deckel bei Prüfungen (OOM / MemoryMax / Exit 137): Klasse 3, nie den Nutzer fragen — "
-    "die Ort-Wahl prüft über GitHub (`ort_wahl.github_befehl` / `to_spawn.github_lauf`, GitHub zuerst, #1022); "
-    "fehlt im Repo noch `ort_wahl.github_befehl`, richtet ein Ticket den GitHub-Workflow ein oder du "
-    "entscheidest als Klasse 3 selbst."
+#: Gezielte Kontext-Nachhilfe des Aufsehers für verhedderte oder wartende Sessions (#1031), einzige Quelle.
+#: Steht im Dauer-Aufseher-Prompt (``skripte/wache.py``) und in :func:`aufseher_befugnis`,
+#: bewusst NICHT im kopflosen Aufseher-Takt (``to_spawn/waechter_takt.py`` spricht keine Fenster an).
+AUFSEHER_KONTEXT_HILFE = (
+    "Zweite Instanz bei verhedderten oder wartenden Sessions (kein neues Wächter-Skript): "
+    "Bleibt eine Bau-Session verheddert oder wartend stehen — z. B. weil sie den Auftrag vergessen hat "
+    "(Lost in the Middle), eine harmlose Warnung fehlinterpretiert oder unnötig auf den Menschen wartet —, "
+    "erkennst du das aus dem Fenster (`aufseher-stand` / gezielter Blick ins Pane `bau <N>`) und dem "
+    "Ticketstand (`ticketstand` / Issue-Stand). Du schickst der Session gezielt den fehlenden Kontext "
+    "zurück: (1) ihren konkreten Auftrag, (2) den aktuellen Stand des Tickets und (3) den nächsten "
+    "konkreten Schritt — immer mit dem Hinweis: Bis Staging entscheidest du selbst, die Live-Tür ist "
+    "technisch gesperrt, also gibt es keinen Grund zu warten; bei Unsicherheit sicheren Weg wählen, "
+    "Begründung und Fundstelle ins Ticket/Bau-Log schreiben und weiterarbeiten. Danach Wirkung am "
+    "Fenster/Stand per Beleg-Zeile (`aufseher-stand --ticket <N>`) prüfen."
 )
 
 
-#: Mindset (E10, E41, E40, E42): steht wortgleich im Aufseher-Prompt, in jedem
+#: Mindset (E10, E41, E40, E42, #1031): steht wortgleich im Aufseher-Prompt, in jedem
 #: Anstupser und in der Bau-Prompt-Vorlage.
 MINDSET = (
-    "Mindset: Alles geht erst auf Staging — dort kann nichts live schaden. Entscheide "
-    "offene Punkte nach bestem Wissen selbst, statt zu fragen. Notiere jede Entscheidung "
-    "mit Optionen und Gründen (`to_spawn.py eintrag --typ entscheidung`) und gib sie in "
-    "Befund, Zusammenfassungsseite bzw. Mail an den Menschen mit („ist schon auf Staging, kannst "
-    "testen“), damit der Mensch direkt live schalten kann. Nichts wartet auf den Menschen außer der "
-    "fertigen Gesamtabnahme; Mail nur für Unverzichtbares (Spec fertig zur Abnahme, echter "
-    "roter Stopp)."
+    "Mindset: Alles geht erst auf Staging — bis Staging entscheidest du selbst. "
+    "Die Live-Tür ist technisch gesperrt (Live-Freigabe, Ja-Sperre), dort kann nichts live schaden "
+    "und es gibt keinen Grund zu warten. Bei Unsicherheit wählst du den sicheren Weg, schreibst "
+    "Begründung und Fundstelle ins Ticket und ins Bau-Log (`to_spawn.py eintrag --typ entscheidung`) "
+    "und arbeitest weiter. Die Frage an den Menschen (`--klasse 2`) bleibt nur für echte Handlungen "
+    "an Live, Kosten und Konten. Gib jede Entscheidung mit Optionen und Gründen in Befund, "
+    "Zusammenfassungsseite bzw. Mail an den Menschen mit („ist schon auf Staging, kannst testen“), "
+    "damit der Mensch direkt live schalten kann. Nichts wartet auf den Menschen außer der fertigen "
+    "Gesamtabnahme; Mail nur für Unverzichtbares (Spec fertig zur Abnahme, echter roter Stopp)."
 )
 
 #: Mindset-Stoß (E11 b): der feste Kern jedes Anstupsers.
@@ -99,9 +116,9 @@ def entscheidungs_linie(hauptzweig: str = "") -> str:
     return f"""{LINIE_KOPF} (gilt ohne Zusatz-Auftrag):
 1) Blocker erledigt = geschlossen ODER Label „{STAGING_FERTIG_LABEL}“ + Commit auf {zweig} (genau das prüft `to_spawn.py blocker`).
 2) Dann selbst claimen und den Skill `implement` starten.
-3) Keine Fragen an den Nutzer: eigenen Vorschlag nehmen, ins Bau-Log schreiben (`to_spawn.py eintrag --typ entscheidung`), weiterbauen; geht das nicht, entscheidet der Aufseher (Briefkasten-Frage mit Vorschlag).
+3) Keine Fragen an den Nutzer: Bis Staging entscheidest du selbst (die Live-Tür ist technisch gesperrt — kein Grund zu warten). Bei Unsicherheit den sicheren Weg wählen, Begründung und Fundstelle ins Ticket und ins Bau-Log schreiben (`to_spawn.py eintrag --typ entscheidung`) und weiterbauen; geht das nicht, entscheidet der Aufseher (Briefkasten-Frage mit Vorschlag).
 4) Staging- und Test-Daten sind frei, auch Löschen — vorher Sicherung, danach Beleg.
-5) Nie ohne den Nutzer: Live, Live-Daten, Live-Freigabe, Kosten, Konten echter Personen — diesen Schritt auslassen, Klasse-2-Frage in den Briefkasten (`to_spawn.py frage <N> --klasse 2 --frage … --vorschlag …`) + Issue-Kommentar „braucht den Nutzer“, den Rest weiterbauen. Kostenpflichtiges Extra, das niemand bestellt hat (z. B. Cloud-Review `/code-review ultra`), ist Nein: nicht starten, nicht vorschlagen, nicht fragen — höchstens eine Hinweiszeile im Bericht.
+5) Nie ohne den Nutzer: Live, Live-Daten, Live-Freigabe, Kosten, Konten echter Personen — diesen Schritt auslassen, Klasse-2-Frage in den Briefkasten (`to_spawn.py frage <N> --klasse 2 --frage … --vorschlag …`) + Issue-Kommentar „braucht den Nutzer“, den Rest weiterbauen (`--klasse 2` nur für diese echten Handlungen, nie für bloße Wörter in Fragen, Pfaden oder Testnamen). Kostenpflichtiges Extra, das niemand bestellt hat (z. B. Cloud-Review `/code-review ultra`), ist Nein: nicht starten, nicht vorschlagen, nicht fragen — höchstens eine Hinweiszeile im Bericht.
 6) Fertig = grüne Schlange + echter Klickweg auf Staging + Beleg. HTTP-Abrufe für Belege nicht über `curl` (kann per Schutz-Hook gesperrt sein), sondern direkt über Python (`urllib.request`) oder den echten Browser/Playwright.
 7) Vor jedem Push die Vor-Prüfungen lokal grün.
 8) Jede für den Nutzer getroffene Entscheidung als eine Zeile (was · warum · Quelle) in die Entscheidungs-Liste der Spec: `to_spawn.py eintrag --typ entscheidung --frage <was> --wahl <Wahl> --grund "<warum> · Quelle: <Fundstelle>"`."""
@@ -141,12 +158,12 @@ WEITER_AUFTRAG_AUFSEHER = (
 
 
 def aufseher_befugnis(skill: str) -> str:
-    """Befugnis + Mindset des Aufsehers für jeden Text, der ihn ohne vollen Auftrag weiterführt (#422).
+    """Befugnis + Mindset + Kontext-Hilfe des Aufsehers für jeden Text, der ihn ohne vollen Auftrag weiterführt (#422, #1031).
 
     ``skill`` = Skill-Ordner (``startklar.skill_pfad()``). Teile aus ihren Quellen
-    (``befugnis.KOPF``, ``befugnis.aufseher_text``, :data:`MINDSET`), keine Kopie.
+    (``befugnis.KOPF``, ``befugnis.aufseher_text``, :data:`MINDSET`, :data:`AUFSEHER_KONTEXT_HILFE`), keine Kopie.
     """
-    return f"{_BEFUGNIS_KOPF} {_aufseher_text(f'python {skill}/to_spawn.py')} {MINDSET}"
+    return f"{_BEFUGNIS_KOPF} {_aufseher_text(f'python {skill}/to_spawn.py')} {MINDSET} {AUFSEHER_KONTEXT_HILFE}"
 
 
 #: Schaltet Remote Control in der neuen Session ein (respawn Schritt d).

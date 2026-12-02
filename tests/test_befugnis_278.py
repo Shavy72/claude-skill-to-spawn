@@ -156,9 +156,11 @@ def test_nicht_string_eingaben_nie_klasse_1(befugnis: ModuleType, ziel: object, 
 
 
 def test_start_text_nennt_live_synonyme_aus_tabelle(befugnis: ModuleType) -> None:
+    """#1031: Start-Text nennt klare Handlungs-Kategorien statt langer Wortliste."""
     text = befugnis.start_text("7")
-    for wort in befugnis._KLASSE_2.ziele or ():
-        assert wort in text, wort
+    assert befugnis.klasse_2_erkennung() in text
+    for kategorie in ("Live schalten", "Kosten auslösen", "Konten", "--klasse 2"):
+        assert kategorie in text, kategorie
 
 
 # --- Prüfer-Runde 2 (#278 P1): eine Klasse-2-Wortmenge, Weg für Klasse 3, Push-Ziele ---
@@ -369,13 +371,16 @@ def test_runde_4_bewusst_nicht_klasse_2(befugnis: ModuleType, ziel: str, art: st
 
 
 def test_start_text_trennt_wortteil_und_ganzes_wort(befugnis: ModuleType) -> None:
+    """#1031: Start-Text verzichtet auf Wortlisten-Aufzählung; Schutz greift an der Handlung."""
     text = befugnis.start_text("7")
     klasse_2 = text[text.index("Klasse 2") : text.index("Klasse 3")]
-    teil, rest = klasse_2.split("auch als Wortteil;")
-    ganz = rest.split("nur als ganzes Wort")[0]
-    for wort in befugnis._KLASSE_2_WOERTER:
-        assert wort in teil, wort
-    assert sorted(w.strip() for w in ganz.split(",")) == sorted(befugnis._KLASSE_2_GANZWORT)
+    assert befugnis.klasse_2_erkennung() in klasse_2
+    assert "auch als Wortteil" not in klasse_2
+    assert "nur als ganzes Wort" not in klasse_2
+    # Einordnen prüft strukturierte Ziel-/Art-Mengen weiterhin zuverlässig.
+    assert befugnis.einordnen("live", "deploy") == 2
+    assert befugnis.einordnen("staging", "abo") == 2
+    assert befugnis.einordnen("labor", "ändern", True) != 2
 
 
 def test_start_text_zeigt_eigene_nummer(befugnis: ModuleType) -> None:

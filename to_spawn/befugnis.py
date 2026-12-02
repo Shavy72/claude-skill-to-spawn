@@ -300,116 +300,17 @@ def einordnen(ziel: str, art: str, gesichert: bool = False) -> int:
     return 3
 
 
-_TOKEN_RAND_LINKS = "`\"'„“‚‘([{<,:;!?"
-_TOKEN_RAND_RECHTS = "`\"'„“‚‘)]}>.,;:;!?"
-#: Echte ``.env``-Geheimnisdatei (nie maskieren); Beispiel-Vorlagen (.env.example etc.) sind harmlos.
-_ENV_ECHT = re.compile(r"(?<!\w)\.env(?!\.(?:example|sample|template|dist))(?!\w)", re.IGNORECASE)
-_ENV_VORLAGE = re.compile(r"(?:^|[\\/])\.env\.(?:example|sample|template|dist)$", re.IGNORECASE)
-#: Gefährliche Push-Refspecs wie ``ticket/12-x:main`` bleiben für :func:`_ist_aktion_klasse_2` sichtbar.
-_REFSPEC_GEFAHR = re.compile(r":(?:refs/heads/)?(?:main|master|hauptzweig)\b", re.IGNORECASE)
-#: Typische Code-, Skript-, Log-, Konfig- und Doku-Dateiendungen (Linux + Windows, #1031).
-_DATEI_ENDUNG = re.compile(
-    r"\.(?:py|pyi|sh|bash|zsh|ps1|bat|cmd|log|txt|md|rst|json|jsonl|ya?ml|toml|ini|cfg|conf"
-    r"|ts|tsx|js|jsx|mjs|cjs|css|scss|html|htm|xml|csv|sql|lock|bak|tmp|out|err|pid|sock"
-    r"|pyc|whl|tar|gz|zip|png|jpg|jpeg|svg|pdf)$",
-    re.IGNORECASE,
-)
-#: Temp-/Log-Dateinamen im ``mktemp``-Muster (z. B. ``safe-deploy-pytest.U2i042``): Bindestrich/Unterstrich
-#: im Stamm und kurze Endung mit mindestens einer Ziffer (TLDs wie ``.com``/``.de`` bleiben geschützt).
-_TEMP_DATEI = re.compile(
-    r"^[A-Za-z0-9_./\\~-]*[-_][A-Za-z0-9_.-]+\.(?=[A-Za-z0-9]{2,10}$)[A-Za-z0-9]*[0-9][A-Za-z0-9]*$"
-)
-#: Pfad-Anfänge (absolut, relativ, Windows-Laufwerk, typische Repo-Ordner; #1031).
-_PFAD_START = re.compile(
-    r"^(?:/|\\|\.{1,2}[\\/]|~[\\/]|[A-Za-z]:[\\/]"
-    r"|(?:tests?|src|app|scripts|skripte|to_spawn|docs|tmp|var|opt|logs?|config|lib|pkg|bin"
-    r"|frontend|backend|services|models|views|routes|migrations|fixtures)[\\/])",
-    re.IGNORECASE,
-)
-#: Testnamen und Testgruppen (``test_preis``, ``TestPreisRechner``, ``Depot/Serie/Preis-Tests``, #1031).
-_TEST_NAME_CI = re.compile(r"(?:^|[\\/])tests?_[A-Za-z0-9_]+$|[-_](?:tests?|testsuite|specs?)$", re.IGNORECASE)
-_TEST_KLASSE = re.compile(r"(?:^|[\\/])Test[A-Z][A-Za-z0-9_]*$")
-#: Echte Ausführung eines Deploy-/Live-/VPS-Skripts (keine bloße Nennung im Fehlerbericht, #1031).
-_DEPLOY_SKRIPT_ZIEL = (
-    r"[`'\"„“]?(?P<skript>[^\s;&|()`'\"„“]*(?:deploy|rollout|release|publish|live|prod|vps)"
-    r"[^\s;&|()`'\"„“]*\.(?:sh|bash|ps1|py|bat|cmd))[`'\"„“]?"
-)
-_SKRIPT_SHELL_AUFRUF = re.compile(
-    r"(?:(?<![\w.-])(?:bash|sh|zsh|source|python3?|node)\s+(?:-\S+\s+)*|\./)" + _DEPLOY_SKRIPT_ZIEL,
-    re.IGNORECASE,
-)
-_SKRIPT_VERB_DANACH = re.compile(
-    _DEPLOY_SKRIPT_ZIEL
-    + r"[^.!?;,()\n]{0,35}(?<!\w)(?:ausführ\w*|start\w*|deploy\w*|ausroll\w*|schalt\w*|laufen\s+lassen|run|execute)\b",
-    re.IGNORECASE,
-)
-_SKRIPT_VERB_DAVOR = re.compile(
-    r"(?<!\w)(?:starte|führe|fuehre|deploye|execute|run)\s+(?:\S+\s+){0,2}" + _DEPLOY_SKRIPT_ZIEL,
-    re.IGNORECASE,
-)
-
-
-def _ist_pfad_oder_testname(kern: str) -> bool:
-    """``True``, wenn ``kern`` ein Pfad, Dateiname oder Testname ohne geheime ``.env``/URL/Refspec ist (#1031)."""
-    if not kern or "://" in kern or "-/" in kern:
-        return False
-    if _ENV_ECHT.search(kern) or _REFSPEC_GEFAHR.search(kern):
-        return False
-    if "::" in kern or _ENV_VORLAGE.search(kern):
-        return True
-    if _DATEI_ENDUNG.search(kern) or _TEMP_DATEI.match(kern):
-        return True
-    if _PFAD_START.match(kern):
-        return True
-    return bool(_TEST_NAME_CI.search(kern) or _TEST_KLASSE.search(kern))
-
-
-def _ohne_pfade_und_testnamen(text: str) -> str:
-    """Maskiert Pfade, Dateinamen und Testnamen in freiem Text, damit sie keinen Klasse-2-Fehlalarm auslösen (#1031).
-
-    URLs (``https://…``), echte ``.env``-Pfade, ``Live-/Kosten-/Konto-Handlung:`` und gefährliche
-    Git-Refspecs bleiben bewusst unberührt.
-    """
-    norm = unicodedata.normalize("NFKC", text)
-
-    def _ersetze(m: re.Match[str]) -> str:
-        wort = m.group(0)
-        kern = wort.lstrip(_TOKEN_RAND_LINKS).rstrip(_TOKEN_RAND_RECHTS)
-        return " " if _ist_pfad_oder_testname(kern) else wort
-
-    return re.sub(r"\S+", _ersetze, norm)
-
-
-def _ist_skript_ausfuehrung(text: str) -> bool:
-    """``True``, wenn ``text`` ausdrücklich das Ausführen eines Live-/Deploy-/VPS-Skripts nennt (#1031)."""
-    norm = unicodedata.normalize("NFKC", text)
-    for muster in (_SKRIPT_SHELL_AUFRUF, _SKRIPT_VERB_DANACH, _SKRIPT_VERB_DAVOR):
-        for treffer in muster.finditer(norm):
-            skript = treffer.group("skript").lower().replace("\\", "/")
-            if any(a in skript for a in ("staging", "tests/", "test_", "pytest")):
-                continue
-            return True
-    return False
-
-
 def ist_klasse_2(*texte: object) -> bool:
     """``True``, sobald einer der Texte ein Klasse-2-Wort oder ein Klasse-2-Aktionswort trägt.
 
     Für freie Texte ohne Ziel/Art-Raster (z. B. Frage und Vorschlag im Briefkasten); Nicht-Strings
-    zählen nicht. Wörter, die nur in Pfaden, Dateinamen oder Testnamen stehen (``/``, ``.py``,
-    ``.sh``, ``tests/…``, ``Depot/Serie/Preis-Tests``, ``safe-deploy-pytest.U2i042``), lösen ohne
-    echte Handlung keine Klasse 2 aus (#1031). Prüft :data:`_KLASSE_2_WOERTER`/:data:`_KLASSE_2_GANZWORT`,
-    ausdrückliche Deploy-/Live-Skript-Ausführungen sowie die Ganzwort-Regel für ``deploy``
-    (ohne Staging), ``merge`` und ``push`` außerhalb eigener Zweige (#383).
+    zählen nicht. Prüft :data:`_KLASSE_2_WOERTER`/:data:`_KLASSE_2_GANZWORT` sowie die Ganzwort-Regel
+    für ``deploy`` (ohne Staging), ``merge`` und ``push`` außerhalb eigener Zweige (#383).
     """
     sauber = [t for t in texte if isinstance(t, str) and t.strip()]
     if not sauber:
         return False
-    gesamt = "\n".join(sauber)
-    if _ist_skript_ausfuehrung(gesamt):
-        return True
-    bereinigt = [_ohne_pfade_und_testnamen(t) for t in sauber]
-    return any(_ist_klasse_2(_norm(t)) for t in bereinigt) or _ist_aktion_klasse_2("\n".join(bereinigt), mit_push=True)
+    return any(_ist_klasse_2(_norm(t)) for t in sauber) or _ist_aktion_klasse_2("\n".join(sauber), mit_push=True)
 
 
 def ist_klasse_2_am_wortanfang(*texte: object) -> bool:
@@ -429,9 +330,24 @@ def ist_klasse_2_am_wortanfang(*texte: object) -> bool:
     )
 
 
-#: Steht vor jedem Handlungs-Grund ohne eigenes Klasse-2-Wort (``gh pr merge 374``): der Grund
-#: wandert vor die Frage, und Briefkasten/Leiter ordnen die Frage mit :func:`ist_klasse_2` ein.
+#: Steht vor jedem Handlungs-Grund aus :mod:`to_spawn.verlauf_pruefung` bzw. :func:`handlung_klasse_2` (#1031).
 HANDLUNG_KOPF = "Live-/Kosten-/Konto-Handlung:"
+#: Sperrmarke, wenn weder Transkript noch Verlauf lesbar sind (fail-closed, re-exportiert in ``verlauf_pruefung``).
+VERLAUF_UNGEPRUEFT = "Verlauf nicht lesbar — Live-Bezug ungeprüft"
+#: Sperrmarke für eine unlesbare Zeile mitten im Transkript (fail-closed, re-exportiert in ``verlauf_pruefung``).
+TRANSKRIPT_KAPUTT = "Transkript-Zeile kaputt — Live-Bezug ungeprüft"
+#: Alle Handlungs-/Transkript-Sperrmarken, an denen Briefkasten und Leiter Klasse 2 erkennen (#1031).
+_SPERRMARKEN: tuple[str, ...] = (HANDLUNG_KOPF, VERLAUF_UNGEPRUEFT, TRANSKRIPT_KAPUTT)
+
+
+def hat_sperrmarke(*texte: object) -> bool:
+    """``True``, wenn ein Text eine Handlungs- oder Transkript-Sperrmarke trägt (#1031)."""
+    for wert in texte:
+        if isinstance(wert, str) and wert.strip():
+            norm = unicodedata.normalize("NFKC", wert)
+            if any(marke in norm for marke in _SPERRMARKEN):
+                return True
+    return False
 
 
 def handlung_klasse_2(
@@ -721,13 +637,11 @@ def _ziel_text(ziel: str, n: str | int) -> str:
 
 
 def klasse_2_erkennung() -> str:
-    """Klasse 2 mit allen Erkennungs-Wörtern — die eine Fassung für jede Liste „was gehört dem Nutzer“."""
-    teilwort = ", ".join(sorted(_KLASSE_2_WOERTER))
-    ganzwort = ", ".join(sorted(_KLASSE_2_GANZWORT))
+    """Klasse 2 als klare Handlungs-Kategorien statt Wortliste — die eine Fassung für alle Prompts (#1031)."""
     return (
-        f"{_KLASSE_2.text} (erkannt an: {teilwort}, auch als Wortteil; "
-        f"{ganzwort} nur als ganzes Wort; sowie deploy ohne Staging, merge und push außerhalb eigener ticket-/wip-Zweige; "
-        "Wörter nur in Pfaden, Dateinamen oder Testnamen ohne echte Handlung zählen nicht)"
+        f"{_KLASSE_2.text} — nur echte gesperrte Handlungen: Live schalten/ausrollen (Produktion/VPS), "
+        "Kosten auslösen (Zahlung, Kauf, Abo, bezahlte Dienste) oder echte Konten/Zugänge/Geheimnisse ändern "
+        "(.env, Passwörter, API-Keys, echte Nutzerkonten); nicht bloße Wörter in Fragen, Pfaden oder Testnamen"
     )
 
 
@@ -745,12 +659,16 @@ def start_text(n: str | int) -> str:
     )
     return (
         f"{KOPF} "
+        "Bis Staging entscheidest du selbst — die Live-Tür ist technisch gesperrt, du kannst nichts live schaden "
+        "und hast keinen Grund zu warten. Bei Unsicherheit wählst du den sicheren Weg, schreibst Begründung und "
+        "Fundstelle ins Ticket und ins Bau-Log und arbeitest weiter. "
         f"Klasse 1 – selbst entscheiden, nicht fragen: {klasse_1}. Kurzname nur Kleinbuchstaben, Ziffern, `.`, `_`, `-` und endet auf Buchstabe/Ziffer. "
         "Jede solche Entscheidung festhalten "
         "(`to_spawn.py eintrag --typ entscheidung`: „Klasse 1“, Grund und bei Daten der Sicherungs-Beleg). "
         f"Klasse 2 – nie ohne den Nutzer: {klasse_2_erkennung()}. "
         f"Diesen Schritt anhalten, die Frage in den Briefkasten werfen (`to_spawn.py frage {n} --klasse 2 --frage … --vorschlag …`; "
-        "der Aufseher bringt sie zum Nutzer), Bau-Log-Eintrag und Issue-Kommentar „braucht den Nutzer“, den Rest weiterbauen; "
+        "der Aufseher bringt sie zum Nutzer — `--klasse 2` nur setzen, wenn eine dieser gesperrten Handlungen wirklich ausgeführt werden soll), "
+        "Bau-Log-Eintrag und Issue-Kommentar „braucht den Nutzer“, den Rest weiterbauen; "
         "auch eine Antwort des Aufsehers gibt das nicht frei, nur die des Nutzers im Briefkasten. "
         "Klasse 3 – alles andere, jeder Zweifel zwischen Klasse 1 und 2, jeder Push oder Merge auf "
         "fremde Zweige und jeder direkte Push oder Merge auf den Hauptzweig (dorthin nur über `to_spawn.py einreichen`): "
@@ -797,7 +715,7 @@ def aufseher_text(befehl: str) -> str:
         "gleiche Klassen; Klasse 3 per Issue-Kommentar (max. 2 Zeilen) + "
         f"`{b} eintrag --ticket <N> --typ entscheidung --frage … --wahl … --grund …`; "
         f"Klasse 2 {KLASSE_2_WEITERGABE}: Kommentar im Ticket „{KLASSE_2_KOMMENTAR}: <Frage>“. "
-        f"Maßstab für deine Antworten auf Fragen der Bau-Sessions: {_linie()} {_aufseher_betriebsregeln()}"
+        f"Maßstab für deine Antworten auf Fragen der Bau-Sessions: {_linie()} {_typische_faelle()}"
     )
 
 
@@ -829,8 +747,8 @@ def _linie() -> str:
     return entscheidungs_linie()
 
 
-def _aufseher_betriebsregeln() -> str:
-    """Aufseher-Regeln für roten Hauptzweig und Speicher-Deckel aus ``anleitung`` (#1031); spät importiert."""
-    from .anleitung import AUFSEHER_MASTER_ROT, AUFSEHER_SPEICHER_DECKEL
+def _typische_faelle() -> str:
+    """Typische Sonderfälle aus der einen Quelle ``anleitung`` (#1031); spät importiert."""
+    from .anleitung import TYPISCHE_FAELLE
 
-    return f"{AUFSEHER_MASTER_ROT} {AUFSEHER_SPEICHER_DECKEL}"
+    return TYPISCHE_FAELLE
