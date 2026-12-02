@@ -13,8 +13,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import attrappe, stub_pfad
 
+from conftest import attrappe, stub_pfad
 from to_spawn import anleitung, befugnis
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -44,7 +44,8 @@ elif args[:2] == ["pr", "merge"]:
         git("config", "user.name", "gh", cwd=tmp)
     git("fetch", "-q", "origin", cwd=tmp)
     git("checkout", "-q", "-B", stand["haupt"], "origin/" + stand["haupt"], cwd=tmp)
-    git("merge", "-q", "--no-ff", "-m", "Merge pull request #41", head, cwd=tmp)
+    betreff = args[args.index("--subject") + 1] if "--subject" in args else "Merge pull request #41"
+    git("merge", "-q", "--no-ff", "-m", betreff, head, cwd=tmp)
     git("push", "-q", "origin", stand["haupt"], cwd=tmp)
     log.with_suffix(".merged").write_text(head, encoding="utf-8")
     if os.environ.get("EINREICHEN_SPERRE_NACH_MERGE"):  # #476: paralleles Ticket hält origin/<haupt>
@@ -153,7 +154,7 @@ def test_befugnis_einreichen_ist_klasse_1_ohne_frage() -> None:
 
 def test_aufseher_und_abloese_sop_reichen_ein() -> None:
     sys.path.insert(0, str(SKILL / "skripte"))
-    import wache  # noqa: PLC0415
+    import wache
 
     assert "to_spawn.py einreichen" in anleitung.ABLOESE_SOP
     assert wache.PROMPT.count("einreichen {S}") >= 4
@@ -169,7 +170,7 @@ def test_direkter_push_oder_merge_auf_hauptzweig_bleibt_klasse_3(art: str) -> No
 
 
 def test_aufseher_takt_reicht_ein_statt_push() -> None:
-    from to_spawn import waechter_takt  # noqa: PLC0415
+    from to_spawn import waechter_takt
 
     assert waechter_takt.PROMPT.count("to_spawn.py einreichen {S}") >= 2
     assert "committen + pushen" not in waechter_takt.PROMPT
@@ -186,7 +187,16 @@ def test_ticket_kommt_ohne_frage_auf_hauptzweig(welt: dict[str, Path]) -> None:
     assert "EINGEREICHT" in erg.stdout
     assert _ist_vorfahr(welt["remote"], sha, _remote_main(welt))
     aufrufe = _gh_aufrufe(welt)
-    assert ["pr", "merge", "41", "--merge", "--match-head-commit", sha] in aufrufe
+    assert [
+        "pr",
+        "merge",
+        "41",
+        "--merge",
+        "--match-head-commit",
+        sha,
+        "--subject",
+        "Merge pull request #41: docs: plus erklärt (#7) [skip ci]",
+    ] in aufrufe
     assert not any("--admin" in a for a in aufrufe)
 
 
@@ -281,7 +291,7 @@ def test_werkzeug_bricht_ab_meldet_rot_statt_traceback(
     welt: dict[str, Path], monkeypatch: pytest.MonkeyPatch, stelle: str
 ) -> None:
     """OSError/Zeitüberschreitung an jeder Git-Stelle → ``Ergebnis`` mit Exit 1, kein Traceback."""
-    from to_spawn import einreichen  # noqa: PLC0415
+    from to_spawn import einreichen
 
     klon = welt["klon"]
     if stelle == "cat-file":  # erst ab Push erreicht: Doku-Übergabe des Aufsehers, ohne Prüf-Tür
@@ -414,7 +424,7 @@ def test_sperre_nach_merge_aber_pull_request_offen_bleibt_rot(
 
 
 def _git_mit_fehler(monkeypatch: pytest.MonkeyPatch, stderr: str) -> list[list[str]]:
-    from to_spawn import einreichen  # noqa: PLC0415
+    from to_spawn import einreichen
 
     aufrufe: list[list[str]] = []
 
@@ -430,7 +440,7 @@ def _git_mit_fehler(monkeypatch: pytest.MonkeyPatch, stderr: str) -> list[list[s
 def test_anhaltende_sperre_kommt_nach_allen_versuchen_unveraendert_durch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from to_spawn import einreichen  # noqa: PLC0415
+    from to_spawn import einreichen
 
     sperre = "error: cannot lock ref 'refs/remotes/origin/main': File exists."
     aufrufe = _git_mit_fehler(monkeypatch, sperre)
@@ -442,7 +452,7 @@ def test_anhaltende_sperre_kommt_nach_allen_versuchen_unveraendert_durch(
 
 
 def test_fehler_ohne_sperre_wird_nicht_wiederholt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from to_spawn import einreichen  # noqa: PLC0415
+    from to_spawn import einreichen
 
     aufrufe = _git_mit_fehler(monkeypatch, "fatal: couldn't find remote ref main")
     with pytest.raises(einreichen._Rot) as rot:

@@ -35,6 +35,7 @@ from typing import TextIO
 from . import (
     arbeitsstand,
     config,
+    einreichen,
     gh,
     github_lauf,
     konsole,
@@ -630,6 +631,14 @@ def _lege_github_pruef_an(ort: Ort) -> None:
         setup._schreibe_atomar(konfig_datei, roh)
 
 
+def _pruefe_push_deploy(ort: Ort) -> Befund:
+    """Prüft auf Push-Deploy-Workflows auf ``main``/``master`` und gibt einen Hinweis (#1027)."""
+    treffer = einreichen.push_deploy_workflows(ort.wurzel)
+    if treffer:
+        return DA, einreichen.push_deploy_hinweis(treffer)
+    return DA, "keine Push-Deploy-Workflows auf main/master"
+
+
 _BAUSTEINE: list[Baustein] = [
     Baustein("konfig", 1, _pruefe_konfig, _lege_konfig_an),
     Baustein("worktree_basis", 1, _pruefe_worktree_basis, _lege_worktree_basis_an),
@@ -644,6 +653,7 @@ _BAUSTEINE: list[Baustein] = [
     Baustein("venv", 1, _pruefe_venv),
     Baustein("skill_aktuell", 1, _pruefe_skill_aktuell),
     Baustein("aufpasser_aufgabe", 1, _pruefe_aufpasser_aufgabe, _lege_aufpasser_aufgabe_an),
+    Baustein("push_deploy", 1, _pruefe_push_deploy),
 ]
 
 
