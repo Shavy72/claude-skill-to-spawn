@@ -754,6 +754,24 @@ def exit_code(code: int) -> int:
     return 128 + abs(code) if code < 0 else code
 
 
+def fenster_exit_protokollieren(repo: Path, ticket: int, code: int) -> None:
+    """Schreibt bei Fehler-Exit ohne tmux-Vorspann (Windows) die Exit-Zeile in ``fenster_<N>.log`` (#1024).
+
+    Gleiches Zeilenformat wie ``capo.bau_startzeile`` unter Linux, damit der Aufseher
+    OOM-/Abbruch-Exits auf Linux und Windows über dieselbe Datei erkennt.
+    """
+    if code == 0:
+        return
+    pfad = capo.fenster_log(repo, ticket)
+    try:
+        pfad.parent.mkdir(parents=True, exist_ok=True)
+        stempel = datetime.now().astimezone().isoformat(timespec="seconds")
+        with pfad.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"{stempel} bau.py #{ticket} Exit {code}\n")
+    except OSError as fehler:
+        log.warning("Fenster-Exit-Log %s nicht schreibbar: %s", pfad, fehler)
+
+
 def auftrag_prompt(prompt: str, auftrag: str) -> str:
     """Auftrag dieser Runde (z. B. Aufseher-Kommentar) klar abgesetzt vor den Prompt (#285).
 
@@ -1496,7 +1514,10 @@ def main() -> int:
                             log.warning("agy-Handoff-Zeile #%s nicht geschrieben: %s", ticket, fehler)
                         uebergabe = {"handoff": str(h_pfad), "fingerabdruck": h_fp}
             if uebergabe is None:
-                return exit_code(code)
+                rc = exit_code(code)
+                if sys.platform == "win32" and rc != 0:
+                    fenster_exit_protokollieren(REPO, int(ticket), rc)
+                return rc
             handoff = staffel_ziel(uebergabe)
             if handoff is None:
                 log.warning(
