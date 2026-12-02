@@ -36,12 +36,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from . import config, gh, prozessbaum, pruef, pruefplan, uebergabe_sichern
 
@@ -59,7 +60,208 @@ SPERRE_MERKMALE = ("cannot lock ref", ".lock': File exists")
 SPERRE_VERSUCHE = 3
 SPERRE_PAUSE_S = 1.0
 
+#: Marker im Merge-Commit-Betreff, damit ein Einreich-Merge nie Push-Deploys auslöst (#1027).
+SKIP_CI = "[skip ci]"
+#: Hauptzweige, auf denen ein Push-Deploy-Workflow beim Einreichen-Merge zuschlagen würde (#1027).
+_HAUPTZWEIGE = frozenset({"main", "master"})
+#: Hinweise auf Deploy-Wirkung in Dateiname, Workflow-/Job-Namen oder Schritten (#1027).
+_DEPLOY_WORT = re.compile(
+    r"(?:\bdeploy(?:ment|s|ing)?\b|\bsafe_deploy\b|\blive\.sh\b|\bvercel\b|\bnetlify\b|"
+    r"\bflyctl\b|\bhelm\s+upgrade\b|\bkubectl\s+apply\b|\bdocker\s+push\b|\baws\s+s3\s+sync\b|"
+    r"\bgh-pages\b|\bssh-action\b)",
+    re.IGNORECASE,
+)
+_DEPLOY_DATEI = re.compile(r"(?:deploy|release|publish)", re.IGNORECASE)
+
 T = TypeVar("T")
+
+
+def merge_betreff(nr: str, titel: str) -> str:
+    """Merge-Commit-Betreff mit ``[skip ci]``, damit Einreichen-Merges nie Push-Deploys auslösen (#1027)."""
+    sauber = " ".join(titel.splitlines()).strip()
+    kern = f"Merge pull request #{nr}: {sauber}" if sauber else f"Merge pull request #{nr}"
+    if SKIP_CI.lower() in kern.lower():
+        return kern
+    return f"{kern} {SKIP_CI}"
+
+
+def _lade_yaml(text: str) -> dict[Any, Any] | None:
+    """Parst YAML optional über PyYAML; fehlt PyYAML oder scheitert es, greift der Text-Fallback."""
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    try:
+        daten = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    return daten if isinstance(daten, dict) else None
+
+
+def _zweig_trifft_haupt(wert: Any) -> bool:
+    if isinstance(wert, str):
+        z = wert.strip().strip("\"'")
+        return z in _HAUPTZWEIGE or z in ("*", "**")
+    if isinstance(wert, list):
+        return any(_zweig_trifft_haupt(e) for e in wert)
+    return False
+
+
+def _yaml_hat_push_auf_haupt(daten: dict[Any, Any]) -> bool:
+    """True, wenn ``on`` einen Push-Auslöser auf ``main`` oder ``master`` enthält."""
+    on_block = daten.get("on") if "on" in daten else daten.get(True)
+    if isinstance(on_block, str):
+        return on_block.strip() == "push"
+    if isinstance(on_block, list):
+        return any(isinstance(e, str) and e.strip() == "push" for e in on_block)
+    if not isinstance(on_block, dict) or "push" not in on_block:
+        return False
+    push = on_block["push"]
+    if push is None:
+        return True
+    if not isinstance(push, dict):
+        return False
+    if "branches" in push:
+        return _zweig_trifft_haupt(push["branches"])
+    if "branches-ignore" in push:
+        ignoriert = push["branches-ignore"]
+        if isinstance(ignoriert, list) and _HAUPTZWEIGE.issubset({str(z).strip() for z in ignoriert}):
+            return False
+    return "tags" not in push and "tags-ignore" not in push
+
+
+def _text_hat_push_auf_haupt(text: str) -> bool:
+    """Einfacher Fallback ohne PyYAML: erkennt ``on: push`` mit ``branches: [main/master]`` oder ohne Filter."""
+    zeilen = text.splitlines()
+    in_on = False
+    on_einrueck = -1
+    in_push = False
+    push_einrueck = -1
+    in_branches = False
+    branches_einrueck = -1
+    hat_push = False
+    hat_branches = False
+    hat_tags = False
+    trifft_haupt = False
+
+    for roh in zeilen:
+        zeile = roh.split("#", 1)[0].rstrip()
+        if not zeile.strip():
+            continue
+        einrueck = len(zeile) - len(zeile.lstrip(" "))
+        kern = zeile.strip()
+        if einrueck == 0:
+            if kern.startswith("on:"):
+                in_on = True
+                on_einrueck = 0
+                rest = kern[3:].strip()
+                if rest == "push" or (rest.startswith("[") and re.search(r"\bpush\b", rest)):
+                    return True
+                continue
+            in_on = in_push = in_branches = False
+            continue
+        if not in_on:
+            continue
+        if einrueck <= on_einrueck:
+            in_on = in_push = in_branches = False
+            continue
+        if in_push and einrueck <= push_einrueck:
+            in_push = in_branches = False
+        if in_branches and einrueck <= branches_einrueck:
+            in_branches = False
+        if not in_push and re.match(r"^push\s*:", kern):
+            hat_push = True
+            in_push = True
+            push_einrueck = einrueck
+            continue
+        if not in_push:
+            continue
+        if re.match(r"^branches\s*:", kern):
+            hat_branches = True
+            rest = kern.split(":", 1)[1].strip()
+            if rest:
+                if re.search(r"\b(main|master)\b", rest) or '"*"' in rest or "'*'" in rest:
+                    trifft_haupt = True
+            else:
+                in_branches = True
+                branches_einrueck = einrueck
+            continue
+        if re.match(r"^tags(?:-ignore)?\s*:", kern):
+            hat_tags = True
+            continue
+        if in_branches and kern.startswith("-"):
+            eintrag = kern[1:].strip().strip("\"'")
+            if eintrag in _HAUPTZWEIGE or eintrag in ("*", "**"):
+                trifft_haupt = True
+
+    if not hat_push:
+        return False
+    if hat_branches:
+        return trifft_haupt
+    return not hat_tags
+
+
+def _hat_deploy_wirkung(pfad: Path, text: str, daten: dict[Any, Any] | None) -> bool:
+    """True, wenn Workflow-Name, Dateiname, Deployment-Environment oder Jobs/Schritte nach Deploy aussehen."""
+    if _DEPLOY_DATEI.search(pfad.stem):
+        return True
+    if daten is not None:
+        if isinstance(daten.get("name"), str) and _DEPLOY_WORT.search(daten["name"]):
+            return True
+        jobs = daten.get("jobs")
+        if isinstance(jobs, dict):
+            for job_id, job in jobs.items():
+                if isinstance(job_id, str) and _DEPLOY_WORT.search(job_id):
+                    return True
+                if not isinstance(job, dict):
+                    continue
+                if "environment" in job:
+                    return True
+                if isinstance(job.get("name"), str) and _DEPLOY_WORT.search(job["name"]):
+                    return True
+                schritte = job.get("steps")
+                if isinstance(schritte, list):
+                    for schritt in schritte:
+                        if not isinstance(schritt, dict):
+                            continue
+                        for feld in ("name", "uses", "run"):
+                            wert = schritt.get(feld)
+                            if isinstance(wert, str) and _DEPLOY_WORT.search(wert):
+                                return True
+        return False
+    if re.search(r"(?m)^\s*environment\s*:", text):
+        return True
+    return bool(_DEPLOY_WORT.search(text))
+
+
+def push_deploy_workflows(wurzel: Path) -> list[str]:
+    """Findet Workflows unter ``.github/workflows/``, die bei Push auf ``main``/``master`` deployen (#1027)."""
+    ordner = wurzel / ".github" / "workflows"
+    if not ordner.is_dir():
+        return []
+    treffer: list[str] = []
+    for datei in sorted(ordner.iterdir()):
+        if not datei.is_file() or datei.suffix.lower() not in (".yml", ".yaml"):
+            continue
+        try:
+            text = datei.read_text(encoding="utf-8", errors="replace")
+        except OSError as fehler:
+            log.warning("Workflow %s unlesbar: %s", datei, fehler)
+            continue
+        daten = _lade_yaml(text)
+        hat_push = _yaml_hat_push_auf_haupt(daten) if daten is not None else _text_hat_push_auf_haupt(text)
+        if hat_push and _hat_deploy_wirkung(datei, text, daten):
+            treffer.append(datei.relative_to(wurzel).as_posix())
+    return treffer
+
+
+def push_deploy_hinweis(pfade: Sequence[str]) -> str:
+    """Einheitlicher Hinweis-Text für ``einrichten`` und ``startklar`` (#1027)."""
+    liste = ", ".join(pfade)
+    return (
+        f"Hinweis: Push-Deploy-Workflow auf main/master erkannt ({liste}) — "
+        f"Merge-Betreff muss {SKIP_CI} enthalten (setzt `to_spawn.py einreichen` automatisch)"
+    )
 
 
 @dataclass(frozen=True)
@@ -217,14 +419,14 @@ def _volle_sha(ordner: Path, sha: str) -> str:
     return voll
 
 
-def _pull_request(ordner: Path, zweig: str, haupt: str, sha: str) -> str:
+def _pull_request(ordner: Path, zweig: str, haupt: str, sha: str, *, titel: str | None = None) -> str:
     """Offenen Pull-Request für ``zweig`` finden oder anlegen; gibt die Nummer zurück."""
     vorhanden = _gh(ordner, "pr", "list", "--head", zweig, "--base", haupt, "--state", "open",
                     "--json", "number", "--jq", ".[0].number")  # fmt: skip
     if vorhanden.strip():
         return vorhanden.strip()
-    titel = _git(ordner, "log", "-1", "--format=%s", sha)
-    url = _gh(ordner, "pr", "create", "--base", haupt, "--head", zweig, "--title", titel,
+    pr_titel = titel if titel is not None else _git(ordner, "log", "-1", "--format=%s", sha)
+    url = _gh(ordner, "pr", "create", "--base", haupt, "--head", zweig, "--title", pr_titel,
               "--body", "Eingereicht mit `to_spawn.py einreichen` (geprüfter Stand, #411).")  # fmt: skip
     return url.rstrip("/").rsplit("/", 1)[-1]
 
@@ -311,8 +513,10 @@ def _einreichen(ordner: Path, nummer: str) -> Ergebnis:
     _git(ordner, "push", "--quiet", "origin", f"{sha}:refs/heads/{zweig}")
     if _projekt_weg(ordner, haupt):
         return Ergebnis(OK, f"{zweig} ({sha[:7]}) gepusht{hinweis} — der Einreich-Dienst des Projekts übernimmt")
-    nr = _pull_request(ordner, zweig, haupt, sha)
-    _gh(ordner, "pr", "merge", nr, "--merge", "--match-head-commit", _volle_sha(ordner, sha))
+    titel = _git(ordner, "log", "-1", "--format=%s", sha)
+    nr = _pull_request(ordner, zweig, haupt, sha, titel=titel)
+    betreff = merge_betreff(nr, titel)
+    _gh(ordner, "pr", "merge", nr, "--merge", "--match-head-commit", _volle_sha(ordner, sha), "--subject", betreff)
     try:
         _git(ordner, "fetch", "--quiet", "origin", haupt)
     except _Rot as rot:  # #476: Nachziehen scheitert (Sperre) — der Pull-Request-Stand entscheidet

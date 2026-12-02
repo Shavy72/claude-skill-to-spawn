@@ -36,7 +36,15 @@ import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
-from to_spawn import bash_wahl, konsole, prozessbaum, startklar_basis, startklar_schluessel, startklar_werkzeug
+from to_spawn import (
+    bash_wahl,
+    einreichen,
+    konsole,
+    prozessbaum,
+    startklar_basis,
+    startklar_schluessel,
+    startklar_werkzeug,
+)
 from to_spawn.startklar_basis import (
     BEFEHL_AUFRAEUMEN,
     BEFEHL_NEUSTART,
@@ -419,12 +427,16 @@ def pruefe(
     ``manifest_pflicht`` setzt das Gate (fehlendes Manifest = rot); die CLI nicht.
     """
     ordner = Path(ordner)
-    return [
+    befunde = [
         venv_sicherstellen(ordner, environ, spec),
         *konfig_pruefen(ordner),
         *schluessel_pruefen(ordner, spec, environ, issue_leser, manifest_pflicht=manifest_pflicht),
         *werkzeug_probe(ordner, spec, settings_dateien, laeufer, werkzeuge, environ=environ),
     ]
+    deploy_wf = einreichen.push_deploy_workflows(ordner)
+    if deploy_wf:
+        befunde.append(Befund("push_deploy", True, einreichen.push_deploy_hinweis(deploy_wf)))
+    return befunde
 
 
 def ausgabe(befunde: Sequence[Befund]) -> tuple[int, str]:
