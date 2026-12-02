@@ -801,12 +801,25 @@ _DIALOG_ERSTE_OPTION = re.compile(r"^[>❯]?\s*1\.\s", re.IGNORECASE)
 _DIALOG_KOPF_ZEILEN = 40
 #: Werkzeug-Aufruf in einer Dialog-Zeile: ``Bash(...)``, ``Write(.env)``, ``mcp__x__deploy(...)``.
 _DIALOG_TOOL = re.compile(r"^(mcp__[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_]*)\((.*)\)$")
+#: Öffnender Werkzeug-Aufruf am Zeilenanfang (auch mehrzeilig ohne schließendes ``)``).
+_DIALOG_TOOL_START = re.compile(r"^(mcp__[A-Za-z0-9_.-]+|[A-Z][A-Za-z0-9_]*)\((.*)$")
 #: MCP-Werkzeugname auch ohne Klammern (z. B. Box-Kopfzeile ``mcp__vps__deploy``).
 _DIALOG_MCP = re.compile(r"\bmcp__[A-Za-z0-9_.-]+")
+#: MCP-Kopfzeile am Dialog-Anfang (``mcp__shell__exec``, ``mcp__...(...)`` oder ``Tool: mcp__...``).
+_DIALOG_MCP_KOPF = re.compile(
+    r"^(?:(?:MCP\s+tool|Tool(?:\s+use)?)\s*:\s*)?(mcp__[A-Za-z0-9_.-]+)(?:\(|$|\s|:)",
+    re.IGNORECASE,
+)
 #: Datei-Werkzeuge im Rückfrage-Dialog (Basis: :data:`erlaubt.WERKZEUGE_MIT_PFAD`).
 _DIALOG_DATEI_WERKZEUGE: frozenset[str] = erlaubt.WERKZEUGE_MIT_PFAD | frozenset({"Create", "Update", "Delete"})
+#: Bekannte Nicht-Datei-Werkzeuge im Rückfrage-Dialog (Shell, Planung, Skills).
+_DIALOG_ANDERE_WERKZEUGE: frozenset[str] = (
+    erlaubt.WERKZEUGE_SHELL | erlaubt.WERKZEUGE_HARMLOS | frozenset({"Skill", "SlashCommand"})
+)
 #: Box-Kopfzeilen eines Datei-Dialogs ohne ``Tool(...)``-Klammern (z. B. ``Write file``, ``Edit file``).
 _DIALOG_DATEI_KOPF = re.compile(r"^(?:Write|Edit|Create|Update|Read|Delete)\s+file\b", re.IGNORECASE)
+#: Box-/Dialog-Kopfzeilen eines Shell-Dialogs ohne ``Tool(...)``-Klammern (z. B. ``Bash command``).
+_DIALOG_SHELL_KOPF = re.compile(r"^(?:Bash|Shell)\s+command\b", re.IGNORECASE)
 #: Datei-Rückfragezeile mit Zielpfad (z. B. ``Do you want to make this edit to .env?``).
 _DIALOG_DATEI_FRAGE = re.compile(
     r"^Do you want to\s+(?:make this edit to|create|write(?:\s+to)?|overwrite|delete|modify|edit|update|read)\s+(.+?)\??$",
@@ -814,15 +827,21 @@ _DIALOG_DATEI_FRAGE = re.compile(
 )
 #: Nicht-lesende MCP-Werkzeuge mit Dateibezug bzw. Befehlsausführung im Dialog (#1031).
 _DIALOG_MCP_DATEI = re.compile(r"(?:write|edit|read|file)", re.IGNORECASE)
-_DIALOG_MCP_PFAD_ARG = re.compile(r"\b(?:path|file|filename|filepath)\s*[:=]", re.IGNORECASE)
+_DIALOG_MCP_PFAD_ARG = re.compile(r"(?:^|[\s,{'\"_])(?:path|file|filename|filepath)\s*['\"]?\s*[:=]", re.IGNORECASE)
 _DIALOG_MCP_BEFEHL_TOOL = re.compile(r"(?:exec|shell|bash|run|cmd|terminal|script|eval)", re.IGNORECASE)
 _DIALOG_MCP_BEFEHL_ARG = re.compile(
     r"""(?:^|[,{\s])['"]?(?:command|cmd|script|shell|code|bash|sh|args|argv|exec|input)['"]?\s*[:=]\s*(?:'([^']*)'|"((?:\\.|[^"\\])*)")""",
     re.IGNORECASE,
 )
+_DIALOG_MCP_BEFEHL_WERT = re.compile(
+    r"""(?:^|[,{\s])['"]?(?:command|cmd|script|shell|code|bash|sh|args|argv|exec|input)['"]?\s*[:=]\s*([^\n'"{}\[\],][^\n]*)$""",
+    re.IGNORECASE,
+)
 _DIALOG_ZITAT = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 #: Führende Claude-Ausgabe-Einrückung ``⎿`` (samt optionalem Shell-Prompt ``$ ``) in Dialog-Zeilen.
 _DIALOG_AUSGABE_PRAEFIX = re.compile(r"^⎿\s*(?:\$\s+)?")
+#: Shell-Befehlszeile im L233-Rückfrage-Dialog (``⎿ $ <befehl>``).
+_DIALOG_SHELL_PROMPT = re.compile(r"^⎿\s+\$\s+")
 
 
 def _dialog_zeile_sauber(zeile: str) -> str:
@@ -847,22 +866,52 @@ def _mcp_befehl_werte(tool: str, arg: str) -> list[str]:
             werte.append(innen)
     muster = _DIALOG_ZITAT if _DIALOG_MCP_BEFEHL_TOOL.search(tool) else _DIALOG_MCP_BEFEHL_ARG
     for treffer in muster.finditer(arg):
-        wert = (treffer.group(1) if treffer.group(1) is not None else treffer.group(2)).strip()
+        roh = treffer.group(1) if treffer.group(1) is not None else treffer.group(2)
+        wert = roh.replace('\\"', '"').replace("\\'", "'").strip()
         if wert:
             werte.append(wert)
+    if (treffer := _DIALOG_MCP_BEFEHL_WERT.search(arg)) and (wert := treffer.group(1).strip()):
+        werte.append(wert)
     return werte
+
+
+def _dialog_kopf_art(zeile: str, hat_bullet: bool) -> str | None:
+    """Klassifiziert eine Dialog-Kopfzeile als ``'datei'``, ``'shell'``, ``'mcp'`` oder ``'tool'`` (sonst ``None``)."""
+    if _DIALOG_DATEI_KOPF.match(zeile):
+        return "datei"
+    if _DIALOG_SHELL_KOPF.match(zeile):
+        return "shell"
+    if _DIALOG_MCP_KOPF.match(zeile):
+        return "mcp"
+    if treffer := _DIALOG_TOOL_START.match(zeile):
+        tool = treffer.group(1)
+        if tool in _DIALOG_DATEI_WERKZEUGE:
+            return "datei"
+        if tool in erlaubt.WERKZEUGE_SHELL:
+            return "shell"
+        if tool in _DIALOG_ANDERE_WERKZEUGE or hat_bullet:
+            return "tool"
+    return None
 
 
 def _dialog_handlung(text: str) -> str | None:
     """Prüft nur Dialog-Zeilen VOR dem Rückfrage-Prompt/Menü gezielt über :func:`befugnis.handlung_klasse_2` (#1031)."""
     saubere: list[str] = []
+    hat_bullets: list[bool] = []
+    ist_shell_prompts: list[bool] = []
     box_anfaenge: list[int] = []
+    box_enden: list[int] = []
     for z in unbeaufsichtigt(text):
         roh = aufpasser.ohne_farben(z).strip()
         if roh.startswith("╭"):
             box_anfaenge.append(len(saubere))
+        elif roh.startswith("╰"):
+            box_enden.append(len(saubere))
         if (s := _dialog_zeile_sauber(z)) and not _DIALOG_RAHMEN.fullmatch(s):
+            ohne_rand = roh.strip("│┃").strip()
             saubere.append(s)
+            hat_bullets.append(bool(_STATUS_PRAEFIX.match(ohne_rand)))
+            ist_shell_prompts.append(bool(_DIALOG_SHELL_PROMPT.match(ohne_rand)))
     if not saubere:
         return None
     # Aktuellen (untersten) Prompt-/Menü-Block am Dialog-Ende finden und ausklammern.
@@ -885,71 +934,135 @@ def _dialog_handlung(text: str) -> str | None:
             vor_ende -= 1
         prompt_zeile = ""
 
-    # Größeres Dialog-Fenster bis Box-Anfang bzw. _DIALOG_KOPF_ZEILEN vor dem Menü (nicht über ein älteres Menü hinaus).
-    kopf_grenze = max(0, vor_ende - _DIALOG_KOPF_ZEILEN)
+    # Aktuellen Dialog strikt abgrenzen:
+    # - Geboxter Dialog: ab letzter_box (nicht abgeschlossen vor vor_ende, ohne älteres Menü dazwischen).
+    # - Ungeboxter Dialog: höchstens _DIALOG_KOPF_ZEILEN vor vor_ende (nie über älteres Menü/Box hinaus),
+    #   eingegrenzt ab dem letzten Werkzeug-/Datei-Kopf, damit vorherige harmlose Read/Edit nicht hineinwirken.
     letzter_box = max((b for b in box_anfaenge if b < vor_ende), default=None)
-    if letzter_box is not None and letzter_box < kopf_grenze:
-        kopf_grenze = letzter_box
-    kopf_start = vor_ende
-    while kopf_start > kopf_grenze and not _DIALOG_MENUE.match(saubere[kopf_start - 1]):
-        kopf_start -= 1
-    kopf_fenster = saubere[kopf_start:vor_ende]
-    vor_menue = kopf_fenster[-FRAGE_ZEILEN:]
+    box_abgeschlossen = letzter_box is not None and any(letzter_box < e < vor_ende for e in box_enden)
+    ist_geboxt = (
+        letzter_box is not None
+        and not box_abgeschlossen
+        and not any(_DIALOG_MENUE.match(z) for z in saubere[letzter_box:vor_ende])
+    )
+    if ist_geboxt:
+        assert letzter_box is not None
+        dialog_fenster = saubere[letzter_box:vor_ende]
+        dialog_bullets = hat_bullets[letzter_box:vor_ende]
+    else:
+        kopf_grenze = max(0, vor_ende - _DIALOG_KOPF_ZEILEN)
+        if letztes_ende := max((e for e in box_enden if e < vor_ende), default=0):
+            kopf_grenze = max(kopf_grenze, letztes_ende)
+        kopf_start = vor_ende
+        while kopf_start > kopf_grenze and not _DIALOG_MENUE.match(saubere[kopf_start - 1]):
+            kopf_start -= 1
+        kandidaten = saubere[kopf_start:vor_ende]
+        kandidaten_bullets = hat_bullets[kopf_start:vor_ende]
+        kandidaten_shell_prompts = ist_shell_prompts[kopf_start:vor_ende]
+        dialog_start = 0
+        klammer_tiefe = 0
+        for idx, zeile in enumerate(kandidaten):
+            if kandidaten_bullets[idx]:
+                klammer_tiefe = 0
+            if klammer_tiefe > 0:
+                klammer_tiefe = max(0, klammer_tiefe + zeile.count("(") - zeile.count(")"))
+                continue
+            if (
+                kandidaten_bullets[idx]
+                or kandidaten_shell_prompts[idx]
+                or _dialog_kopf_art(zeile, kandidaten_bullets[idx]) is not None
+            ):
+                dialog_start = idx
+                if _DIALOG_TOOL_START.match(zeile) and not _DIALOG_TOOL.match(zeile):
+                    klammer_tiefe = max(0, zeile.count("(") - zeile.count(")"))
+        dialog_fenster = kandidaten[dialog_start:]
+        dialog_bullets = kandidaten_bullets[dialog_start:]
 
     befehle: list[str] = []
+    rohe_befehle: list[str] = []
     werkzeuge: list[str] = []
     pfade: list[str] = []
-    ist_datei_dialog = False
 
-    # Datei-Kopfzeilen und Datei-Werkzeuge im gesamten Dialog-Kopf-Fenster (auch bei langen Diffs > 6 Zeilen) erfassen.
-    for idx, zeile in enumerate(kopf_fenster):
-        if _DIALOG_DATEI_KOPF.match(zeile):
-            ist_datei_dialog = True
-            rest = _DIALOG_DATEI_KOPF.sub("", zeile).lstrip(" :").strip()
-            if rest:
-                pfade.append(rest)
-            elif idx + 1 < len(kopf_fenster):
-                pfade.append(kopf_fenster[idx + 1])
-            continue
-        treffer = _DIALOG_TOOL.match(zeile)
-        if treffer and treffer.group(1) in _DIALOG_DATEI_WERKZEUGE:
-            ist_datei_dialog = True
-            if arg := treffer.group(2).strip():
-                pfade.append(arg)
-
-    if prompt_zeile and (datei_frage := _DIALOG_DATEI_FRAGE.match(prompt_zeile)):
+    datei_frage = _DIALOG_DATEI_FRAGE.match(prompt_zeile) if prompt_zeile else None
+    if datei_frage is not None:
         pfade.append(datei_frage.group(1).strip())
 
-    for zeile in vor_menue:
-        werkzeuge.extend(_DIALOG_MCP.findall(zeile))
-        treffer = _DIALOG_TOOL.match(zeile)
+    # Dialog-Typ nur am Kopf des abgegrenzten aktuellen Dialogs bestimmen (nie über frühere Aufrufe).
+    kopf_art = _dialog_kopf_art(dialog_fenster[0], dialog_bullets[0]) if dialog_fenster else None
+    ist_datei_dialog = kopf_art == "datei" or (kopf_art is None and datei_frage is not None)
+    if ist_datei_dialog and dialog_fenster:
+        erste = dialog_fenster[0]
+        if _DIALOG_DATEI_KOPF.match(erste):
+            rest = _DIALOG_DATEI_KOPF.sub("", erste).lstrip(" :").strip()
+            if rest:
+                pfade.append(rest)
+            elif len(dialog_fenster) > 1:
+                pfade.append(dialog_fenster[1])
+        elif (treffer := _DIALOG_TOOL.match(erste)) and treffer.group(1) in _DIALOG_DATEI_WERKZEUGE:
+            werkzeuge.append(treffer.group(1))
+            if arg := treffer.group(2).strip():
+                pfade.append(arg)
+        elif (treffer := _DIALOG_TOOL_START.match(erste)) and treffer.group(1) in _DIALOG_DATEI_WERKZEUGE:
+            werkzeuge.append(treffer.group(1))
+            if arg := treffer.group(2).strip():
+                pfade.append(arg)
+            else:
+                pfade.extend(z for z in dialog_fenster[1:] if _DIALOG_MCP_PFAD_ARG.search(z))
+        return befugnis.handlung_klasse_2(befehle=befehle, werkzeuge=werkzeuge, pfade=pfade)
+
+    aktives_mcp: str | None = None
+    for idx, zeile in enumerate(dialog_fenster):
+        if kopf_art != "shell":
+            werkzeuge.extend(_DIALOG_MCP.findall(zeile))
+        if _DIALOG_SHELL_KOPF.match(zeile):
+            rest = _DIALOG_SHELL_KOPF.sub("", zeile).lstrip(" :").strip()
+            if rest:
+                befehle.append(rest)
+                rohe_befehle.append(rest)
+            continue
+        treffer = _DIALOG_TOOL.match(zeile) if (kopf_art != "shell" or idx == 0) else None
         if treffer:
             tool, arg = treffer.group(1), treffer.group(2).strip()
             werkzeuge.append(tool)
             if tool == "Bash":
                 if arg:
                     befehle.append(arg)
+                    rohe_befehle.append(arg)
             elif tool in _DIALOG_DATEI_WERKZEUGE:
                 if arg:
                     pfade.append(arg)
             elif tool.lower().startswith("mcp__"):
+                aktives_mcp = tool
                 if arg and not _ist_lesendes_mcp(tool):
                     befehle.extend(_mcp_befehl_werte(tool, arg))
+                    rohe_befehle.append(arg)
                     if _DIALOG_MCP_DATEI.search(tool) or _DIALOG_MCP_PFAD_ARG.search(arg):
                         pfade.append(arg)
             elif arg:
                 befehle.append(arg)
+                rohe_befehle.append(arg)
             continue
-        if _DIALOG_DATEI_KOPF.match(zeile):
-            ist_datei_dialog = True
+        if kopf_art != "shell" and (mcp_kopf := _DIALOG_MCP_KOPF.match(zeile)) is not None:
+            aktives_mcp = mcp_kopf.group(1)
+            rest = zeile[mcp_kopf.end() :].strip()
+            if rest and not _ist_lesendes_mcp(aktives_mcp):
+                befehle.extend(_mcp_befehl_werte(aktives_mcp, rest))
+                rohe_befehle.append(rest)
+                if _DIALOG_MCP_DATEI.search(aktives_mcp) or _DIALOG_MCP_PFAD_ARG.search(rest):
+                    pfade.append(rest)
             continue
-        if not ist_datei_dialog:
-            befehle.append(zeile)
+        if aktives_mcp is not None:
+            if not _ist_lesendes_mcp(aktives_mcp):
+                befehle.extend(_mcp_befehl_werte(aktives_mcp, zeile))
+                rohe_befehle.append(zeile)
+                if _DIALOG_MCP_DATEI.search(aktives_mcp) or _DIALOG_MCP_PFAD_ARG.search(zeile):
+                    pfade.append(zeile)
+            continue
+        befehle.append(zeile)
+        rohe_befehle.append(zeile)
 
-    if befehle and any(_DIALOG_MCP_DATEI.search(w) and not _ist_lesendes_mcp(w) for w in werkzeuge):
-        pfade.extend(befehle)
-    if len(befehle) > 1:
-        block = "\n".join(befehle)
+    if len(rohe_befehle) > 1:
+        block = "\n".join(rohe_befehle)
         befehle.append(block)
         fortgesetzt = re.sub(r"\\[ \t]*\n\s*", " ", block)
         if fortgesetzt != block:

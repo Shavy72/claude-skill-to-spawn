@@ -848,3 +848,181 @@ def test_eingebettete_sperrmarke_und_ueberlanges_token_bleiben_begrenzt_und_mark
     assert befugnis.hat_sperrmarke(aufseher_stand.frage_kurz(kombiniert))
     fid = leiter.frage_einwerfen(tmp_path, 1, 1703, kombiniert)
     assert briefkasten.lesen("1703", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+# --- Fix-Runde 5 (#1031): Dialog-Abgrenzung nach Read/Edit, Box-MCP ohne (), lange Bash/MCP >8 Zeilen ---
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "● Read(to_spawn/anleitung.py)\n"
+            "  ⎿  12 lines read\n"
+            "╭──────────────────────────────────────────╮\n"
+            "│ Bash command                             │\n"
+            "│   bash scripts/deploy.sh                 │\n"
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Read(to_spawn/anleitung.py)\n"
+            "  ⎿  12 lines read\n"
+            "● Bash(python3 - <<'EOF'\n"
+            "  import subprocess\n"
+            "  subprocess.run(['ssh', 'prod', 'up'])\n"
+            "  EOF)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Read(to_spawn/anleitung.py)\n"
+            "  ⎿  12 lines read\n"
+            "╭──────────────────────────────────────────╮\n"
+            "│ Bash command                             │\n"
+            "│   git -C /repo \\                         │\n"
+            "│   push origin main                       │\n"
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭──────────────────────────────────────────╮\n"
+            "│ mcp__shell__exec                         │\n"
+            '│   command: "bash scripts/deploy.sh"      │\n'
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭──────────────────────────────────────────╮\n"
+            "│ mcp__filesystem__write_file              │\n"
+            "│   path: /app/.env                        │\n"
+            + "".join(f"│   KEY_{i:02d}=wert_{i:02d}                         │\n" for i in range(1, 12))
+            + "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭──────────────────────────────────────────╮\n"
+            "│ Bash command                             │\n"
+            "│   python3 - <<'EOF'                      │\n"
+            "│   import subprocess                      │\n"
+            "│   subprocess.run(['ssh', 'prod', 'up'])  │\n"
+            + "".join(f"│   print('schritt {i}')                     │\n" for i in range(1, 9))
+            + "│   EOF                                    │\n"
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Read(to_spawn/anleitung.py)\n"
+            "  ⎿  12 lines read\n\n"
+            "  Running deploy script\n"
+            "  ⎿ $ bash scripts/deploy.sh\n\n"
+            "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n"
+            " This command requires approval\n\n"
+            " Do you want to proceed?\n"
+            " ❯ 1. Yes\n"
+            "   2. No\n"
+            " Esc to cancel\n"
+        ),
+        (
+            "● Edit(to_spawn/anleitung.py)\n"
+            "  ⎿  Updated 1 line\n\n"
+            "● mcp__shell__exec\n"
+            '  command: "bash scripts/deploy.sh"\n\n'
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=[
+        "read-vor-box-bash-deploy",
+        "read-vor-heredoc-ssh",
+        "read-vor-box-backslash-git-push-main",
+        "box-mcp-shell-exec-ohne-klammern",
+        "box-mcp-write-env-ueber-8-zeilen",
+        "box-bash-heredoc-ueber-8-zeilen",
+        "read-vor-l233-shell-prompt-deploy",
+        "edit-vor-ungeboxtem-mcp-shell-exec",
+    ],
+)
+def test_dialog_nach_read_box_mcp_ohne_klammern_und_ueber_8_zeilen_bleiben_klasse_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Vorheriges Read/Edit darf nachfolgende Bash-/MCP-Dialoge nicht stummschalten;
+    Box-MCP ohne Klammern und mehrzeilige Bash-/MCP-Dialoge > 8 Zeilen sperren fail-closed."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1704, frage)
+    assert briefkasten.lesen("1704", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "● Read(to_spawn/anleitung.py)\n"
+            "  ⎿  12 lines read\n"
+            "╭──────────────────────────────────────────╮\n"
+            "│ Bash command                             │\n"
+            "│   git -C /repo \\                         │\n"
+            "│   push origin ticket/1031-welle62        │\n"
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭──────────────────────────────────────────╮\n"
+            "│ mcp__graphify__query                     │\n"
+            '│   command: "ssh prod"                    │\n'
+            "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭──────────────────────────────────────────╮\n"
+            "│ mcp__filesystem__write_file              │\n"
+            "│   path: to_spawn/anleitung.py            │\n"
+            + "".join(f"│   ZEILE_{i:02d} = 'ok'                         │\n" for i in range(1, 12))
+            + "│ Do you want to proceed?                  │\n"
+            "│ ❯ 1. Yes                                 │\n"
+            "│   2. No                                  │\n"
+            "╰──────────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=[
+        "read-vor-box-harmloser-ticket-push",
+        "box-mcp-lesend-graphify-ohne-klammern",
+        "box-mcp-write-harmlos-ueber-8-zeilen",
+    ],
+)
+def test_dialog_nach_read_und_box_mcp_harmlos_bleiben_klasse_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Harmlose Box-Dialoge nach Read sowie lesende/harmlose Box-MCPs > 8 Zeilen bleiben Klasse 3."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert frage
+    assert not befugnis.hat_sperrmarke(frage), frage
