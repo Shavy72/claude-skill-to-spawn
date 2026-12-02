@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from to_spawn import config, konsole, ort_wahl, pruefplan, temp_ordner
+from to_spawn import config, konsole, ort_wahl, parkhaus, pruefplan, temp_ordner
 from to_spawn.pruef import (
     adapter_node,
     adapter_py,
@@ -44,6 +44,17 @@ log = logging.getLogger("to_spawn.pruef")
 #: Prüf-Arten, die ``pruefen`` ausführt (``keine`` aus ``pruefplan.welche`` heißt: nicht aufrufen).
 _ARTEN = ("schnell", "komplett")
 _DAUER_NAME = {"schnell": "schnellen", "komplett": "Komplett-"}
+
+
+def _lokal_pruefen(repo: Path, eigen: str | None, basis_sha: str, art: pruefplan.Art | None) -> list[leiter.Stufe]:
+    """Lokaler Prüflauf im Parkhaus-Platz (#1035): komplett = ``voll``, sonst ``gate``.
+
+    Der GitHub-Lauf nimmt keinen Platz — er belastet diese Maschine nicht.
+    """
+    with parkhaus.platz("voll" if art == "komplett" else "gate"), temp_ordner.lauf(repo, von="pruef"):
+        if eigen:
+            return [leiter.eigener_befehl(repo, eigen, art)]
+        return leiter.stufen(repo, _ADAPTER, basis_sha, art)
 
 
 @dataclass(frozen=True)
@@ -294,19 +305,11 @@ def pruefen(
             log.warning("Hinweis: %s", hinweis)
             ort_genutzt = ort_wahl.ORT_LOKAL
             ort_grund = hinweis
-            with temp_ordner.lauf(repo, von="pruef"):
-                if eigen:
-                    liste = [leiter.eigener_befehl(repo, eigen, art)]
-                else:
-                    liste = leiter.stufen(repo, _ADAPTER, basis_sha, art)
+            liste = _lokal_pruefen(repo, eigen, basis_sha, art)
         else:
             liste = [gh_stufe]
     else:
-        with temp_ordner.lauf(repo, von="pruef"):
-            if eigen:
-                liste = [leiter.eigener_befehl(repo, eigen, art)]
-            else:
-                liste = leiter.stufen(repo, _ADAPTER, basis_sha, art)
+        liste = _lokal_pruefen(repo, eigen, basis_sha, art)
     if not liste:
         return _gate_fehler(
             repo,
