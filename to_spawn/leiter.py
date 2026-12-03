@@ -38,11 +38,13 @@ Frage im Fenster (#372, Lastenheft L9 A60): Zeigt das Fenster eine Rückfrage �
 still (ab Mindest-Ruhe, Stufe 0/1, Ticket offen) und endet mit einer Frage an den Menschen
 (:func:`aufseher_stand.frage_im_text`) —, entsteht genau ein Auftrag: die Frage geht in den
 Briefkasten (:func:`frage_einwerfen`) und die Zeile sagt dem Aufseher „Frage von Ticket N per
-Entscheider-Helfer beantworten“ (Aktion ``entscheider``). Klasse 2 (:func:`befugnis.ist_klasse_2`,
-dieselbe Stelle wie im Briefkasten) wird nie selbst entschieden: Aktion ``mensch``, die Zeile sagt
-„braucht den Menschen“. Klasse 2 ist die Frage auch, wenn die Session seit der zuletzt
-weitergegebenen Stelle ein Klasse-2-Wort geschrieben hat (:func:`aufseher_stand.fenster_blick`,
-Quelle Transkript, :mod:`verlauf_pruefung`); wer ins Fenster getippt hat, spielt keine Rolle.
+Entscheider-Helfer beantworten“ (Aktion ``entscheider``) — egal, welche Wörter die Frage trägt
+(#1031: das Bedeutungsurteil fällt die KI). Klasse 2 ist die Frage nur, wenn die Session seit der
+zuletzt weitergegebenen Stelle eine nicht als harmlos bekannte Handlung ausgeführt hat
+(Mechanik-Befund, :func:`aufseher_stand.fenster_blick`, Quelle Transkript, :mod:`verlauf_pruefung`;
+der Befund steht mit :data:`befugnis.HANDLUNG_KOPF` vor der Frage). Sie wird nie selbst
+entschieden: Aktion ``mensch``, die Zeile sagt „braucht den Menschen“; wer ins Fenster getippt hat,
+spielt keine Rolle.
 Gemerkt wird der Frage-Schlüssel (:func:`frage_schluessel`) je Ticket, nach geglückter Weitergabe
 auch die neue Stelle (Notiz ``leiter-grenze-<N>``); dieselbe Frage löst nie erneut aus, eine neue
 schon; arbeitet das Fenster wieder, wird die Frage vergessen, die Stelle bleibt.
@@ -375,13 +377,18 @@ def frage_schluessel(frage: str) -> str:
 
 
 def _frage_schritt(frage: str, gemerkt: Gemerkt) -> Schritt:
-    """Frage im Fenster: einmal Entscheider-Auftrag bzw. Klasse 2 an den Menschen (#372)."""
+    """Frage im Fenster: einmal Entscheider-Auftrag bzw. mit Mechanik-Befund an den Menschen (#372)."""
     kurz = aufseher_stand.frage_kurz(frage, 120)
     if gemerkt.frage == frage_schluessel(frage):
         return Schritt("nichts", f"Frage schon weitergegeben — {kurz}")
-    if befugnis.ist_klasse_2(frage):
+    if _mit_befund(frage):
         return Schritt("mensch", f"Klasse 2, nicht selbst entscheiden — {kurz}")
     return Schritt("entscheider", kurz)
+
+
+def _mit_befund(frage: str) -> bool:
+    """Trägt die Frage einen Mechanik-Befund (:func:`aufseher_stand.mit_grund`)? Nie ein Wort-Urteil."""
+    return frage.lstrip().startswith(befugnis.HANDLUNG_KOPF)
 
 
 def _neu_gestartet(lage: Lage, gemerkt: Gemerkt) -> bool:
@@ -464,15 +471,16 @@ def gemerkte_frage(ticket: int) -> str | None:
 def frage_einwerfen(hauptbaum: Path, spec: int, ticket: int, frage: str) -> str:
     """Ungekürzte Fenster-Frage über die Briefkasten-Tür einwerfen; ``id``.
 
-    Abgelegt wird :func:`aufseher_stand.frage_kurz` (Ende bleibt); Klasse 2 wird am ungekürzten
-    Text bestimmt und mitgegeben, damit der Briefkasten sie am gekürzten nie verliert. Liegt
+    Abgelegt wird :func:`aufseher_stand.frage_kurz` (Ende bleibt); Klasse 2 nur, wenn der
+    Aufrufer einen Mechanik-Befund vorn mitgibt (:func:`_mit_befund`, ungekürzt geprüft), dann
+    ``klasse=2`` ohne ``handlung`` (gilt nicht als Live-Frage, sichere Richtung). Liegt
     dieselbe Frage des Tickets noch offen, kommt deren ``id`` statt eines zweiten Einwurfs —
     auch wenn das Merken (:func:`_frage_weitergeben`) dauerhaft scheitert.
     Andockstelle für den Entscheider-Helfer (#365): er findet die Frage in ``briefkasten offene``
     und antwortet mit ``briefkasten antworten`` — derselbe Weg wie für Fragen der Session.
     """
     text = aufseher_stand.frage_kurz(frage)
-    k2 = befugnis.ist_klasse_2(frage)  # ungekürzt: das Live-Wort kann im abgeschnittenen Anfang stehen
+    k2 = _mit_befund(frage)  # ungekürzt: der Befund steht vorn, frage_kurz schneidet vorn ab
     for offen in briefkasten.offene([ticket], hauptbaum=hauptbaum):
         # Gleicher Kurztext reicht nicht: eine Klasse-3-Frage verdeckt nie eine neue Klasse-2-Frage.
         if (

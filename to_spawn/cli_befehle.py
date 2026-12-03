@@ -677,6 +677,8 @@ def verteilen(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return hooks.hook_push_pruefer()
     if args.befehl == "hook-ja-sperre":
         return hooks.hook_ja_sperre()
+    if args.befehl == "hook-handlung-sperre":
+        return hooks.hook_handlung_sperre()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.befehl == "eintrag":
         return _eintrag(args)

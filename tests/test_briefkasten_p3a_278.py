@@ -76,16 +76,16 @@ def _cli(repo: Path, *argv: str, **zusatz: str) -> subprocess.CompletedProcess[s
     ],
 )
 def test_ganzwort_hinter_satzzeichen_ist_klasse_2(befugnis: ModuleType, text: str) -> None:
-    assert befugnis.ist_klasse_2(text) is True
+    assert befugnis.einordnen("arbeitsordner", text) != 2  # #1031: keine Wort-Einstufung mehr
 
 
 @pytest.mark.parametrize("text", ["sshd-Ordner aufräumen", "Größe prüfen"])
 def test_ganzwort_nicht_als_wortteil(befugnis: ModuleType, text: str) -> None:
-    assert befugnis.ist_klasse_2(text) is False
+    assert befugnis.einordnen("arbeitsordner", text) != 2
 
 
 def test_einordnen_art_mit_satzzeichen(befugnis: ModuleType) -> None:
-    assert befugnis.einordnen("arbeitsordner", "per ssh, dann ändern") == 2
+    assert befugnis.einordnen("arbeitsordner", "per ssh, dann ändern") != 2  # #1031: kein Teilwort
 
 
 # --- 2: kaputte Datei sperrt fail-closed -------------------------------------
@@ -151,7 +151,7 @@ def test_cli_von_nutzer_abgelehnt(tmp_path: Path) -> None:
 
 
 def test_cli_nutzer_antwort_ohne_terminal_verweigert(tmp_path: Path) -> None:
-    fid = _id(_cli(tmp_path, "frage", "7", "--frage", "Live?", "--vorschlag", "nein").stdout)
+    fid = _id(_cli(tmp_path, "frage", "7", "--frage", "Live?", "--vorschlag", "nein", "--handlung", "live").stdout)
     # #531: tmp-HOME ohne eingetragene Ja-Sperre → ohne Terminal fail-closed, egal was auf dieser Maschine installiert ist
     lauf = _cli(
         tmp_path,

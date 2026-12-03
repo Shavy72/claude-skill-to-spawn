@@ -698,7 +698,7 @@ def test_ohne_nutzer_wort_geht_nichts_live(tmp_path: Path) -> None:
 
     # Bestehende Klasse-2-Grenze: Live bleibt beim Nutzer, Aufseher darf nicht selbst freigeben.
     assert befugnis.einordnen("live", "deploy") == 2
-    assert befugnis.ist_klasse_2(f"Spec {SPEC} nach Abnahme Runde 2 live schalten")
+    assert not hasattr(befugnis, "ist_klasse_2")  # #1031: Klasse 2 nur aus Mechanik (klasse=2 unten)
     fid = briefkasten.einwerfen("901", f"Spec {SPEC} nach Runde 2 live schalten?", "ja", 2, [], hauptbaum=repo)
     with pytest.raises(briefkasten.Verweigert):
         briefkasten.antworten("901", fid, "ja", ["Runde 2 grün"], "alles passt", hauptbaum=repo)

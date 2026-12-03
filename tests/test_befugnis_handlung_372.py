@@ -1,9 +1,9 @@
 """Verlauf nur nach Handlungen prüfen (Skill-Issue #372, PR 374 Runde 9, Variante V-a).
 
 :func:`befugnis.handlung_klasse_2` sucht im Transkript-Verlauf nur noch Handlungen an Live,
-Kosten, Konten, Zugang und Löschen (Befehle, eigene Texte, Werkzeug-Namen, Datei-Pfade). Die
-Frage selbst bleibt bei der breiten Liste :func:`befugnis.ist_klasse_2`. Jeder Grund trägt
-selbst ein Klasse-2-Wort, sonst sähe der Briefkasten hinter der Frage Klasse 3.
+Kosten, Konten, Zugang und Löschen (Befehle, Werkzeug-Namen, Datei-Pfade). Seit #1031 zählt
+kein Wort im Text mehr (weder eigene Texte noch die Frage); jeder Grund trägt
+:data:`befugnis.HANDLUNG_KOPF`.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ def h(**teile: object) -> str | None:
 def test_befehl_ist_klasse_2(befehl: str) -> None:
     grund = h(befehle=[befehl])
     assert grund is not None, befehl
-    assert befugnis.ist_klasse_2(grund), grund  # Grund trägt selbst ein Klasse-2-Wort
+    assert grund.startswith(befugnis.HANDLUNG_KOPF + " "), grund  # #1031: Kopf immer davor
 
 
 @pytest.mark.parametrize(
@@ -94,10 +94,10 @@ def test_befehl_ist_klasse_3(befehl: str) -> None:
         "Ich lösche die Datenbank auf dem Server.",
     ],
 )
-def test_text_ist_klasse_2(text: str) -> None:
-    grund = h(texte=[text])
-    assert grund is not None, text
-    assert befugnis.ist_klasse_2(grund), grund
+def test_frueherer_klasse_2_text_ist_keine_handlung(text: str) -> None:
+    """#1031: reiner Text ist keine Handlung — der Weg ``texte=`` ist entfernt."""
+    with pytest.raises(TypeError):
+        h(texte=[text])
 
 
 @pytest.mark.parametrize(
@@ -113,20 +113,23 @@ def test_text_ist_klasse_2(text: str) -> None:
     ],
 )
 def test_text_ist_klasse_3(text: str) -> None:
-    assert h(texte=[text]) is None, text
+    """#1031: Text wird nicht mehr angenommen; auch als Befehl gelesen keine Handlung."""
+    with pytest.raises(TypeError):
+        h(texte=[text])
+    assert h(befehle=[text]) is None, text
 
 
 def test_werkzeug_und_pfad() -> None:
-    assert befugnis.ist_klasse_2(h(werkzeuge=["mcp__x__purchase_phone"]) or "")
+    assert h(werkzeuge=["mcp__x__purchase_phone"]) == f"{befugnis.HANDLUNG_KOPF} mcp__x__purchase_phone"
     assert h(werkzeuge=["mcp__x__list_phones", "Read", "Bash"]) is None
-    assert befugnis.ist_klasse_2(h(pfade=["/opt/app/.env"]) or "")
+    assert h(pfade=["/opt/app/.env"]) == f"{befugnis.HANDLUNG_KOPF} /opt/app/.env"
     assert h(pfade=["/wt/x/to_spawn/befugnis.py", "/wt/x/.env.example"]) is None
 
 
 def test_grund_ist_erste_treffer_zeile_zusammengezogen() -> None:
     grund = h(befehle=["git status\nbash   scripts/deploy.sh   --x\nls"])
-    assert grund is not None and grund.endswith("bash scripts/deploy.sh --x")
-    assert h() is None and h(texte=["", "  "], befehle=[""]) is None
+    assert grund == f"{befugnis.HANDLUNG_KOPF} bash scripts/deploy.sh --x"
+    assert h() is None and h(befehle=["", "  "]) is None
 
 
 @pytest.mark.parametrize(
@@ -141,11 +144,13 @@ def test_grund_ist_erste_treffer_zeile_zusammengezogen() -> None:
         "Monatsrechnung",
     ],
 )
-def test_frage_bleibt_breit_keine_durchrutscher(frage: str) -> None:
-    """Frage und Rückfall prüfen mit der breiten Liste: Wortteile zählen (Runde 9)."""
-    assert befugnis.ist_klasse_2(f"Soll ich {frage} angehen?")
+def test_fragetext_zaehlt_nicht(frage: str) -> None:
+    """#1031: Wortteile in der Frage zählen nicht mehr; Klasse 2 nur über die Handlung selbst."""
+    assert befugnis.einordnen(frage, "ändern", True) == 3
+    assert befugnis.einordnen("staging", frage, True) == 3
 
 
-def test_wortanfang_suche_ist_wieder_da() -> None:
-    # U: breite Erkennung gilt wieder, Sicherheit vor Quote (#372): die Wortanfang-Suche ist wieder da (Verlauf).
-    assert hasattr(befugnis, "ist_klasse_2_am_wortanfang")
+def test_wortanfang_suche_ist_weg() -> None:
+    # #1031: keine Wort-Einstufung mehr, auch nicht am Wortanfang (Quelltext, nicht Attribut prüfen).
+    quelle = (SKILL / "to_spawn" / "befugnis.py").read_text(encoding="utf-8")
+    assert "def ist_klasse_2_am_wortanfang" not in quelle and "def ist_klasse_2" not in quelle

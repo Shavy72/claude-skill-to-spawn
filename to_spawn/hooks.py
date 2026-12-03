@@ -2059,5 +2059,43 @@ def hook_ja_sperre(strom: TextIO | None = None, fehler: TextIO | None = None) ->
     return 0
 
 
+#: Name des PreToolUse-Hooks (``to_spawn.py hook-handlung-sperre``), der Klasse-2-Handlungen sperrt (#1031).
+HANDLUNG_SPERRE_HOOK = "hook-handlung-sperre"
+
+
+def hook_handlung_sperre(strom: TextIO | None = None, fehler: TextIO | None = None) -> int:
+    """PreToolUse-Hook: in einer Bau-Session (``TO_SPAWN_TICKET``) gesperrte Handlungen ablehnen (#1031).
+
+    Die Sperre sitzt an der Handlung (Befehl bzw. Werkzeug-Name, :func:`befugnis.gesperrte_handlung`),
+    nie an Wörtern einer Frage. Exit 2 + Hinweis auf ``frage --handlung`` bei Treffer, sonst 0.
+    Fail-open: ohne Bau-Session oder bei unlesbarer Eingabe läuft der Aufruf durch (geloggt) —
+    die Live-Tür selbst bleibt durch Ja-Sperre und Menschen-Nachweis zu.
+    """
+    from . import befugnis
+
+    n = os.environ.get("TO_SPAWN_TICKET", "").strip()
+    if not n:
+        return 0
+    try:
+        daten = json.loads((strom or sys.stdin).read())
+        roh = daten.get("tool_input") if isinstance(daten, dict) else None
+        befehl = roh.get("command") if isinstance(roh, dict) else None
+        werkzeug = daten.get("tool_name") if isinstance(daten, dict) else None
+        zeile = befugnis.gesperrte_handlung(
+            befehl if isinstance(befehl, str) else "", werkzeug if isinstance(werkzeug, str) else ""
+        )
+    except Exception:
+        log.exception("Handlungs-Sperre: Eingabe nicht lesbar — Aufruf läuft durch.")
+        return 0
+    if zeile is None:
+        return 0
+    (fehler or sys.stderr).write(
+        f"Gesperrte Handlung (Live/Kosten/Konto/Löschen): {zeile}. Nicht selbst ausführen. "
+        f"Wenn wirklich nötig: `to_spawn.py frage {n} --handlung <{'|'.join(befugnis.HANDLUNGEN)}> "
+        "--frage … --vorschlag …`, dann den Rest weiterbauen.\n"
+    )
+    return 2
+
+
 #: Pfad der Skill-CLI für den Hinweis (dort liegt sie in jeder Installation).
 SKILL_CLI = (Path(__file__).resolve().parent.parent / "to_spawn.py").as_posix()

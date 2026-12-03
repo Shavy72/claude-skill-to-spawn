@@ -95,8 +95,11 @@ def test_linie_punkt_5_passt_zum_befugnis_text() -> None:
 
     punkt_5 = next(z for z in anleitung.entscheidungs_linie().splitlines() if z.startswith("5)"))
     klasse_2 = befugnis.start_text(7).split("Klasse 2")[1].split("Klasse 3")[0]
-    assert "to_spawn.py frage <N> --klasse 2 --frage … --vorschlag …" in punkt_5
-    assert "to_spawn.py frage 7 --klasse 2 --frage … --vorschlag …" in klasse_2
+    # #1031: Klasse 2 = erklärte Handlung (``--handlung``), nur wenn sie wirklich ausgeführt werden soll.
+    assert "to_spawn.py frage <N> --handlung <live|kosten|konto|löschen> --frage … --vorschlag …" in punkt_5
+    assert "to_spawn.py frage 7 --handlung <live|kosten|konto|löschen> --frage … --vorschlag …" in klasse_2
+    assert "nur wenn du die Handlung wirklich ausführen willst" in punkt_5
+    assert "hält nur diesen Schritt an" in klasse_2
     assert "Diesen Schritt anhalten" in klasse_2
     for text in (punkt_5, klasse_2):
         assert "braucht den Nutzer" in text and "den Rest weiterbauen" in text

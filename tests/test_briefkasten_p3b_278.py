@@ -70,7 +70,24 @@ def test_start_text_zeigt_auf_briefkasten_befehle(befugnis: ModuleType) -> None:
     assert "to_spawn.py antwort 7 --id <id>" in klasse_3
     assert "neu stellen" in klasse_3  # Exit 4: unbekannte id
     klasse_2 = text[text.index("Klasse 2") : text.index("Klasse 3")]
-    assert "--klasse 2" in klasse_2
+    assert "--handlung <live|kosten|konto|löschen>" in klasse_2  # #1031: erklärte Handlung statt Wortliste
+
+
+def test_start_text_entscheidet_bis_staging_selbst(befugnis: ModuleType) -> None:
+    """#1031: Bau-Session wartet nicht auf die Live-Tür, entscheidet bis Staging selbst."""
+    text = befugnis.start_text("7")
+    assert "Bis Staging entscheidest du selbst." in text
+    assert "Die Live-Tür kannst du gar nicht öffnen, also kein Grund zu warten." in text
+    assert "eintrag --typ entscheidung" in text and "weiterarbeiten" in text
+    assert "Reparatur-Ticket" in text and "Ort-Wahl GitHub (#1022)" in text
+
+
+def test_aufseher_text_zweite_instanz_von_aussen(befugnis: ModuleType) -> None:
+    """#1031: Aufseher erkennt verhedderte Sessions und schickt fehlenden Kontext."""
+    text = befugnis.aufseher_text("python X/to_spawn.py")
+    assert "Zweite Instanz von außen" in text
+    assert "Auftrag, Stand, nächster Schritt" in text
+    assert "Reparatur-Ticket" in text and "Ort-Wahl GitHub (#1022)" in text
 
 
 # --- 4 + 5: Aufseher-Texte aus einer Quelle ----------------------------------------
@@ -207,7 +224,7 @@ def test_wache_traegt_aufseher_text_wortgleich(befugnis: ModuleType) -> None:
     "literal",
     [
         "nie selbst freigeben, geht an den Nutzer",
-        "Live, Kosten, Konten echter Personen",
+        "Live schalten, Kosten auslösen, Konten echter Personen ändern",
         "VERBOTEN: die Sperre",
         "script -qc",
     ],

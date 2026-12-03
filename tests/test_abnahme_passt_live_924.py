@@ -361,6 +361,7 @@ def test_ohne_capo_leitstand_passt_beantwortet_live_frage_und_startet_live(
         [],
         ziel="live",
         art="deploy",
+        handlung="live",
         hauptbaum=welt["repo"],
     )
 
@@ -404,6 +405,7 @@ def test_capo_takt_passt_beantwortet_offene_live_frage_im_briefkasten(
         [],
         ziel="live",
         art="deploy",
+        handlung="live",
         hauptbaum=welt["repo"],
     )
     _kommentar(welt, "903", "passt — abgenommen.")
@@ -434,6 +436,7 @@ def test_nicht_live_klasse_2_frage_bleibt_trotz_passt_offen(
         [],
         ziel="konto",
         art="kosten",
+        handlung="kosten",
         hauptbaum=welt["repo"],
     )
     fid_loeschen = briefkasten.einwerfen(
@@ -444,6 +447,7 @@ def test_nicht_live_klasse_2_frage_bleibt_trotz_passt_offen(
         [],
         ziel="live",
         art="loeschen",
+        handlung="löschen",
         hauptbaum=welt["repo"],
     )
     _kommentar(welt, "903", "passt — abgenommen.")
@@ -468,6 +472,7 @@ def test_ohne_capo_teilabnahme_und_kritik_beantworten_live_frage_nicht(
         [],
         ziel="live",
         art="deploy",
+        handlung="live",
         hauptbaum=welt["repo"],
     )
     _kommentar(welt, "903", "passt")

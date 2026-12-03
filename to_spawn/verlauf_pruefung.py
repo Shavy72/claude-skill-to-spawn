@@ -1,9 +1,9 @@
 """Was hat seit der letzten weitergegebenen Frage kein Mensch geprüft? (#372, #389 Variante E)
 
-Eine Fenster-Frage ist Klasse 2, wenn sie selbst ein Klasse-2-Wort trägt
-(:func:`befugnis.ist_klasse_2`, breit: Wortteile zählen) oder die Session seit der Stelle, die
-der Leiter zuletzt weitergegeben hat, eine Werkzeug-Handlung ausgeführt hat, die nicht auf der
-Erlaubt-Liste steht (:func:`erlaubt.unbekannt`, Variante E). Quelle ist das Transkript der
+Eine Fenster-Frage ist Klasse 2, wenn die Session seit der Stelle, die der Leiter zuletzt
+weitergegeben hat, eine Werkzeug-Handlung ausgeführt hat, die nicht auf der Erlaubt-Liste steht
+(:func:`erlaubt.unbekannt`, Variante E). Der Text der Frage zählt nie (#1031: Mechanik statt
+Wortliste). Quelle ist das Transkript der
 Session, nicht der Fenster-Text: wer etwas ins Fenster getippt hat (Mensch, Aufpasser,
 Aufseher, Entscheider), spielt keine Rolle — Eingaben sind nie eine Grenze und werden nicht
 durchsucht.
@@ -20,8 +20,8 @@ Eine kaputte Zeile mitten im Transkript nach der Stelle ⇒ Klasse 2.
 
 Rückfall, wenn das Transkript nicht lesbar ist (keine Gesprächs-ID, Datei fehlt, keine Zeile
 lesbar, letzte Zeile halb geschrieben): Fenster mit Verlauf (``capture-pane -J -S -2000``),
-jede Zeile mit Klasse-2-Wort (:func:`befugnis.ist_klasse_2`, breit) zählt, ohne Grenze. Im
-Zweifel geht die Frage zum Menschen.
+die Zeilen gelten als Befehle für :func:`befugnis.handlung_klasse_2` (Mechanik, kein Wort im
+Text), ohne Grenze. Im Zweifel geht die Frage zum Menschen.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -46,10 +45,10 @@ log = logging.getLogger("to_spawn.verlauf_pruefung")
 RUECKFALL = "fenster"
 #: So weit liest der Rückfall zurück (tmux ``history-limit`` steht auf dem Bau-Server höher).
 VERLAUF_ZEILEN = 2000
-#: Grund, wenn weder Transkript noch Verlauf lesbar sind — trägt selbst ein Klasse-2-Wort.
-UNGEPRUEFT = "Verlauf nicht lesbar — Live-Bezug ungeprüft"
+#: Grund, wenn weder Transkript noch Verlauf lesbar sind — fester Klasse-2-Befund.
+UNGEPRUEFT = f"{befugnis.HANDLUNG_KOPF} Verlauf nicht lesbar — Live-Bezug ungeprüft"
 #: Grund für eine unlesbare Zeile mitten im Transkript (nicht: halbe letzte Zeile = Schreib-Verzug).
-KAPUTT = "Transkript-Zeile kaputt — Live-Bezug ungeprüft"
+KAPUTT = f"{befugnis.HANDLUNG_KOPF} Transkript-Zeile kaputt — Live-Bezug ungeprüft"
 #: So lange vor dem Start der Session darf eine Vorgängerin ohne Stelle zuletzt geschrieben haben.
 #: ponytail: festes Fenster statt Ticket-Start, Ticket-Start übergeben wenn Fehlalarm stört.
 VORGAENGER_FENSTER_S = 3600
@@ -142,16 +141,15 @@ def _session_grund(ordner: Path, sid: str, eintraege: list[dict[str, Any]], uuid
 def _grund(e: dict[str, Any]) -> str | None:
     """Erste nicht als harmlos bekannte Handlung eines Eintrags (Variante E, #389) oder ``None``.
 
-    Trägt der Grund selbst kein Klasse-2-Wort, steht :data:`befugnis.HANDLUNG_KOPF` davor, damit
-    Briefkasten und Leiter die Frage mit :func:`befugnis.ist_klasse_2` einheitlich als Klasse 2
-    erkennen.
+    Jeder Grund trägt :data:`befugnis.HANDLUNG_KOPF` vorn: ein Befund ist immer Klasse 2, egal
+    welche Wörter er enthält (#1031).
     """
     if e is _KAPUTTE_ZEILE:
         return KAPUTT
     grund = erlaubt.unbekannt(e)
     if grund is None:
         return None
-    return grund if befugnis.ist_klasse_2(grund) else f"{befugnis.HANDLUNG_KOPF} {grund}"
+    return grund if grund.startswith(befugnis.HANDLUNG_KOPF) else f"{befugnis.HANDLUNG_KOPF} {grund}"
 
 
 def _zeit(e: dict[str, Any]) -> datetime | None:
@@ -205,22 +203,26 @@ def _eigene_antwort(e: dict[str, Any]) -> bool:
     return e.get("type") == "assistant" and not e.get("isSidechain") and not e.get("isApiErrorMessage")
 
 
-def _erste_zeile(text: str, finde: Callable[..., bool] = befugnis.ist_klasse_2) -> str | None:
-    """Erste Zeile, in der ``finde`` anschlägt (Rückfall: breite Liste; Verlauf: am Wortanfang);
-    steht das Wort über Zeilen verteilt, der ganze Text."""
-    if not finde(text):
-        return None
-    zeile = next((z for z in text.splitlines() if finde(z)), text)
-    return " ".join(zeile.split())
-
-
 def _rueckfall(ziel: str, q: Quellen) -> Pruefung:
     log.warning("Transkript von %s nicht lesbar — prüfe den ganzen Fenster-Verlauf", ziel)
     text = q.tmux(["capture-pane", "-p", "-J", "-S", f"-{VERLAUF_ZEILEN}", "-t", ziel])
     if text is None:
         return Pruefung(UNGEPRUEFT, RUECKFALL)
-    return Pruefung(_erste_zeile(aufpasser.ohne_statuszeile(text)), RUECKFALL)
+    return Pruefung(fenster_befund(aufpasser.ohne_statuszeile(text).splitlines()), RUECKFALL)
 
 
-assert befugnis.ist_klasse_2(UNGEPRUEFT), "UNGEPRUEFT muss Klasse 2 tragen"
-assert befugnis.ist_klasse_2(KAPUTT), "KAPUTT muss Klasse 2 tragen"
+#: Auswahl-Zeile eines Rechte-Dialogs („❯ 1. Yes“, „2. Yes, and don't ask again for git push commands“).
+_AUSWAHL_ZEILE = re.compile(r"^\W*\d+\.\s")
+#: Befehlszeile eines Rechte-Dialogs: „● Bash(git push …)“ → „git push …“.
+_DIALOG_BEFEHL = re.compile(r"^\W*(?:Bash|PowerShell)\((.*)\)\W*$")
+
+
+def fenster_befund(zeilen: list[str]) -> str | None:
+    """Mechanik-Befund aus Fenster-Zeilen: Auswahl-Zeilen sind kein Befehl, ``Bash(…)`` wird abgezogen
+    (sonst hängt „)“ am Zweignamen und der eigene ``ticket/``-Zweig gilt als fremd)."""
+    befehle = [_DIALOG_BEFEHL.sub(r"\1", z) for z in zeilen if not _AUSWAHL_ZEILE.match(z)]
+    return befugnis.handlung_klasse_2(befehle=befehle)
+
+
+assert UNGEPRUEFT.startswith(befugnis.HANDLUNG_KOPF), "UNGEPRUEFT muss Klasse-2-Befund sein"
+assert KAPUTT.startswith(befugnis.HANDLUNG_KOPF), "KAPUTT muss Klasse-2-Befund sein"

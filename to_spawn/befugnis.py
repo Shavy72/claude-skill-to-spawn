@@ -5,13 +5,14 @@ Einzige Stelle der Klassen-Tabelle. Aufrufer fragen nur:
 - :func:`start_text` — Abschnitt für den Platzhalter ``{BEFUGNIS}`` im Bau-Prompt
   (gefüllt in ``skripte/bau.py``); die Ablöse-SOP lässt ihn wörtlich in den Startprompt
   der Folgesession übernehmen (Kopf :data:`KOPF`).
+- :data:`HANDLUNGEN` — die gesperrten Handlungen (Klasse 2); eine Frage ist Klasse 2 nur, wenn
+  die Session eine davon selbst erklärt (``frage --handlung …``), nie nach Wörtern im Text (#1031).
 - :func:`einordnen` — festes Raster ``(ziel, art, gesichert) -> 1|2|3``.
-- :func:`ist_klasse_2` — schlägt ein freier Text (Frage, Vorschlag, Ziel, Art) an Klasse 2 an?
-- :func:`handlung_klasse_2` — steht in einem Verlauf (Texte, Befehle, Werkzeuge, Pfade) eine
-  Klasse-2-Handlung? (Muster-Katalog nur hier, PR 374 Runde 9)
+- :func:`handlung_klasse_2` — steht in einem Verlauf (Befehle, Werkzeuge, Pfade) eine
+  Klasse-2-Handlung? (Befehls-Katalog nur hier, PR 374 Runde 9)
 - :func:`aufseher_text` — Befugnis-Abschnitt beider Aufseher-Texte (Takt + Dauer-Aufseher):
   Klasse-2-Pflicht, Briefkasten-Weg, Umgehungs-Verbot.
-- :func:`klasse_2_erkennung` — Klasse 2 samt Erkennungs-Wörtern als ein Text (für jede Liste
+- :func:`klasse_2_erkennung` — Klasse 2 samt ihren Handlungen als ein Text (für jede Liste
   „was ist Live/Kosten/Konto“ außerhalb dieses Moduls).
   Ort, Format und Lesen/Schreiben des Briefkastens gehören allein in ``to_spawn/briefkasten.py``.
 
@@ -48,83 +49,22 @@ class _Regel:
     braucht_sicherung: bool = False
 
 
-#: EINE Wortmenge für Klasse 2 (Grenze L8 A49): trifft als Teilwort in Ziel ODER Art nach
-#: :func:`_norm`. ``prod`` deckt produktion/production, ``vps`` deckt vps-live. Fehl-Treffer
-#: (z. B. „deliver“, „europa“) fallen in die sichere Richtung 2. Bewusst NICHT drin: ``deploy`` (Deploy auf
-#: Staging ist normaler Bau-Weg; Live fängt das Ziel-Wort „live“) und das nackte ``token`` (meint
-#: im Bau-Alltag Kontext-Token und würde jede zweite Handlung stoppen; ``api-token`` u. a. stehen drin).
-_KLASSE_2_WOERTER = frozenset(
-    {
-        # Live
-        "live",
-        "prod",
-        "vps",
-        # Kosten/Geld
-        "kosten",
-        "geld",
-        "bezahl",
-        "kauf",
-        "gebühr",
-        "gebuehr",
-        "euro",
-        "preis",
-        "tarif",
-        "lizenz",
-        "bestellung",
-        "vertrag",
-        # Konten echter Personen
-        "konto",
-        "konten",
-        "account",
-        "zahlung",
-        "zahlen",
-        "abbuch",
-        "rechnung",
-        "kredit",
-        "payment",
-        "billing",
-        "passwort",
-        "password",
-        "login",
-        # Zugang
-        "zugang",
-        "secret",
-        "credential",
-        "api-key",
-        "apikey",
-        "api-token",
-        "access-token",
-        "bitwarden",
-        ".env",
-        "oauth",
-        "2fa",
-        "dns",
-        # Abos/Zahlungen
-        "abonnement",
-        "abos",
-        "subscription",
-        "überweis",
-        "ueberweis",
-        "invoice",
-        "paypal",
-        "stripe",
-        "purchase",
-        "kündig",
-        "kuendig",
-        "zahlt",
-    }
-)
+#: Die gesperrten Handlungen (Klasse 2, nie ohne den Nutzer): Live schalten, Kosten auslösen,
+#: Konten echter Personen ändern, echte Daten löschen. Eine Frage ist nur Klasse 2, wenn die Session
+#: eine davon selbst erklärt (``frage --handlung …``) — nie nach Wörtern im Fragetext (#1031).
+HANDLUNGEN = ("live", "kosten", "konto", "löschen")
 
-#: Kurze Wörter nur als ganzes Wort (zwischen „-“ „/“ „.“): „abo“ ≠ „labor“, „zahl“ ≠ „anzahl“.
-#: Zahlungs-Wörter mit Endung stehen oben als Teilwort (z. B. „auszahlung“).
-_KLASSE_2_GANZWORT = frozenset({"abo", "zahl", "pay", "buy", "cost", "charge", "ssh"})
+#: Ziel-Namen, die exakt (nach :func:`_norm`) Live meinen — keine Teilwort-Suche.
+_LIVE_ALIAS = frozenset({"live", "prod", "produktion", "production", "vps"})
 
 _KLASSE_2 = _Regel(
     2,
-    "Live, Kosten, Konten echter Personen",
-    _KLASSE_2_WOERTER,
-    _KLASSE_2_WOERTER,
+    "Live schalten, Kosten auslösen, Konten echter Personen ändern, echte Daten löschen",
+    frozenset(HANDLUNGEN) | _LIVE_ALIAS,
+    frozenset(HANDLUNGEN),
 )
+_KLASSE_2_ZIELE: frozenset[str] = _KLASSE_2.ziele or frozenset()
+_KLASSE_2_ARTEN: frozenset[str] = _KLASSE_2.arten or frozenset()
 
 #: Interne Marke für „eigener Ticket-Zweig“; als Eingabe nie gültig: ``_norm`` macht aus „…“ per
 #: NFKC „...“, die Marke entsteht also nur in :func:`_zweig_ziel`.
@@ -213,76 +153,19 @@ def _zweig_ziel(roh: object, ziel: str) -> str:
     return _EIGENER_WIP_ZWEIG if treffer.group(1) == "wip" else _EIGENER_TICKET_ZWEIG
 
 
-def _ist_klasse_2(wert: str) -> bool:
-    # Ganzwörter an jedem Nicht-Wortzeichen trennen (Satzzeichen, Klammern, Anführungszeichen);
-    # ``\W`` ist Unicode-bewusst, Umlaute bleiben Wortzeichen.
-    teile = re.split(r"\W+", wert)
-    return any(w in wert for w in _KLASSE_2_WOERTER) or any(w in teile for w in _KLASSE_2_GANZWORT)
-
-
-#: Dieselben Wörter, aber nur an einer Wortgrenze vorn (Stämme wie „bezahl“ dürfen weitergehen,
-#: Ganzwörter auch hinten begrenzt). Nach :func:`_norm` trennen „-“ „_“ „/“ „.“ Leerraum: „Live-Deploy“,
-#: „deploy_vps“ treffen, „deliver“, „reproduziert“ nicht; ``\w`` ist Unicode-bewusst (Umlaute).
-_KLASSE_2_AM_WORTANFANG = re.compile(
-    r"(?<!\w)(?:"
-    + "|".join(map(re.escape, sorted(_KLASSE_2_WOERTER, key=len, reverse=True)))
-    + r")|(?<!\w)(?:"
-    + "|".join(map(re.escape, sorted(_KLASSE_2_GANZWORT)))
-    + r")(?!\w)"
-)
-
-#: Aktions-Wörter ``deploy``, ``merge`` und ``push`` mit Ganzwort- und Kontext-Grenzen (#383):
-#: geprüft auf NFKC-Text ohne ``_``-Ersetzung, damit ``DEPLOY_WORKERS``, ``deploy_staging.sh`` und
-#: ``test_deploy_x.py`` nicht als Ganzwort treffen. ``staging`` nimmt Staging-Deploys aus,
-#: ``merge-base`` den Lese-Befehl, eigene ``ticket/``- oder ``wip/``-Zweige ohne Gefahr-Marke den
-#: alltäglichen Zweig-Push. :func:`einordnen` behält seine eigene Ziel/Art-Tabelle unverändert.
-_AKTION_DEPLOY_FRAGE = re.compile(r"(?<!\w)deploy(?:en|e|t|st)?(?!\w)", re.I)
-_AKTION_DEPLOY_GANZWORT = re.compile(r"(?<!\w)deploy(?!\w)", re.I)
-_AKTION_MERGE_FRAGE = re.compile(r"(?<!\w)merg(?:e|en|t|st)(?!\w)(?!-base)", re.I)
-_AKTION_MERGE_GANZWORT = re.compile(r"(?<!\w)merge(?!\w)(?!-base)", re.I)
-_AKTION_PUSH_FRAGE = re.compile(r"(?<!\w)push(?:en|e|t)?(?!\w)", re.I)
-_STAGING_GANZWORT = re.compile(r"(?<!\w)staging(?!\w)", re.I)
-_EIGENER_ZWEIG_TEXT = re.compile(r"(?:(?<=[\s:/(„\"'])|^)(?:refs/heads/)?(?:ticket|wip)/[a-z0-9][a-z0-9._-]*", re.I)
-_PUSH_LOESCH_ODER_PLUS = re.compile(r"(?:^|\s)[:+][^\s;]+", re.I)
-_PUSH_GEFAHR_TEXT = re.compile(
-    r"(?:--(?:all|mirror|tags|delete)\b|(?<!\S)-[a-z]*d[a-z]*\b|--force(?!-with-lease)\b"
-    r"|(?<!\S)-[a-z]*f[a-z]*\b|\b(?:main|master|hauptzweig)\b|:(?!//)[^\s;]+)",
-    re.I,
-)
-
-
-def _ist_aktion_klasse_2(text: str, *, mit_push: bool) -> bool:
-    """Ganzwort-Prüfung für ``deploy`` (ohne Staging), ``merge`` (ohne ``merge-base``) und
-    (bei freien Fragen) ``push`` außerhalb eigener ``ticket/``- bzw. ``wip/``-Zweige (#383)."""
-    t = unicodedata.normalize("NFKC", text)
-    deploy = _AKTION_DEPLOY_FRAGE if mit_push else _AKTION_DEPLOY_GANZWORT
-    if deploy.search(t) and not _STAGING_GANZWORT.search(t):
-        return True
-    merge = _AKTION_MERGE_FRAGE if mit_push else _AKTION_MERGE_GANZWORT
-    if merge.search(t):
-        return True
-    if mit_push and _AKTION_PUSH_FRAGE.search(t):
-        if _PUSH_LOESCH_ODER_PLUS.search(t) or not _EIGENER_ZWEIG_TEXT.search(t):
-            return True
-        ohne_eigene = _EIGENER_ZWEIG_TEXT.sub(" ", t)
-        if _PUSH_GEFAHR_TEXT.search(ohne_eigene):
-            return True
-    return False
-
-
 def einordnen(ziel: str, art: str, gesichert: bool = False) -> int:
     """Klasse 1, 2 oder 3 für eine geplante Handlung; Unbekanntes und Zweifel ergeben 3.
 
     ``ziel`` z. B. ``live``/``staging``/``testdaten``/``arbeitsordner``/``zweig``/
     ``wip/<N>-…``, ``ticket/<N>-…`` (nur eigene Nummer)/``engpass``/``ticket``, ``art`` z. B.
-    ``ändern``/``pushen``/``warten``/``implement``/``kosten``/``konto``; ``gesichert`` = Sicherung
+    ``ändern``/``pushen``/``warten``/``implement`` oder eine der :data:`HANDLUNGEN`; ``gesichert`` = Sicherung
     liegt vorher vor (Beleg ins Bau-Log). Klasse 2 schlägt immer 1 und 3.
     """
     roh = ziel
     ziel, art = _norm(ziel), _norm(art)
     ziel_neu = _zweig_ziel(roh, ziel)
-    # Ziel = eigener gültiger Zweig: Wörter im Kurznamen zählen nicht; die Art bleibt geprüft.
-    if (ziel_neu == ziel and _ist_klasse_2(ziel)) or _ist_klasse_2(art):
+    # Klasse 2 nur bei exaktem Treffer (#1031): Ziel oder Art ist eine Handlung bzw. Live-Alias.
+    if ziel in _KLASSE_2_ZIELE or art in _KLASSE_2_ARTEN:
         return 2
     ziel = ziel_neu
     for regel in _KLASSE_1:
@@ -298,44 +181,12 @@ def einordnen(ziel: str, art: str, gesichert: bool = False) -> int:
     return 3
 
 
-def ist_klasse_2(*texte: object) -> bool:
-    """``True``, sobald einer der Texte ein Klasse-2-Wort oder ein Klasse-2-Aktionswort trägt.
-
-    Für freie Texte ohne Ziel/Art-Raster (z. B. Frage und Vorschlag im Briefkasten); Nicht-Strings
-    zählen nicht. Prüft :data:`_KLASSE_2_WOERTER`/:data:`_KLASSE_2_GANZWORT` sowie die Ganzwort-Regel
-    für ``deploy`` (ohne Staging), ``merge`` und ``push`` außerhalb eigener Zweige (#383).
-    """
-    sauber = [t for t in texte if isinstance(t, str) and t.strip()]
-    if not sauber:
-        return False
-    return any(_ist_klasse_2(_norm(t)) for t in sauber) or _ist_aktion_klasse_2("\n".join(sauber), mit_push=True)
-
-
-def ist_klasse_2_am_wortanfang(*texte: object) -> bool:
-    """Wie :func:`ist_klasse_2`, aber ein Wort zählt nur am Wortanfang (nicht als Wortteil).
-
-    Breite Verlauf-Erkennung (Stand ``cb5e5f5``, :mod:`to_spawn.verlauf_pruefung`): dort machen
-    Wortteile („deliver“ → live, „reproduziert“ → prod) aus fast jedem Abschnitt einen Treffer.
-    Zusammensetzungen ohne Trenner („Kundenkonto“) treffen hier nicht; freie Fragen und Vorschläge
-    bleiben darum bei der strengeren :func:`ist_klasse_2`. Ganzwörter ``deploy`` (ohne Staging) und
-    ``merge`` (ohne ``merge-base``) zählen mit (#383); ``git push`` prüft :func:`handlung_klasse_2`.
-    """
-    sauber = [t for t in texte if isinstance(t, str) and t.strip()]
-    if not sauber:
-        return False
-    return any(_KLASSE_2_AM_WORTANFANG.search(_norm(t)) for t in sauber) or _ist_aktion_klasse_2(
-        "\n".join(sauber), mit_push=False
-    )
-
-
-#: Steht vor jedem Handlungs-Grund ohne eigenes Klasse-2-Wort (``gh pr merge 374``): der Grund
-#: wandert vor die Frage, und Briefkasten/Leiter ordnen die Frage mit :func:`ist_klasse_2` ein.
+#: Steht vor jedem Handlungs-Grund (``gh pr merge 374``): Kopf der Zeile, die :func:`handlung_klasse_2` liefert.
 HANDLUNG_KOPF = "Live-/Kosten-/Konto-Handlung:"
 
 
 def handlung_klasse_2(
     *,
-    texte: Iterable[str] = (),
     befehle: Iterable[str] = (),
     werkzeuge: Iterable[str] = (),
     pfade: Iterable[str] = (),
@@ -343,28 +194,28 @@ def handlung_klasse_2(
     """Erste Zeile mit einer Klasse-2-HANDLUNG (Live, Kosten, Konto, Zugang, Löschen) oder ``None``.
 
     Für lange Verläufe (Transkript einer Session, :mod:`to_spawn.verlauf_pruefung`, PR 374
-    Runde 9): dort stehen Projekt-Wörter (live, vps, Kosten …) fast überall, gezählt wird darum nur
-    eine Handlung. ``texte`` = eigene Texte und Unter-Agent-Aufträge (Verb + Ziel in einem Satz),
+    Runde 9): gezählt wird nur eine Handlung (Mechanik), nie ein Wort im Text (#1031).
     ``befehle`` = Shell-Befehle (ohne Inhalte von Anführungszeichen und Heredocs, außer hinter
     ``bash -c``/``eval``/``ssh <host>`` …), ``werkzeuge`` = Werkzeug-Namen, ``pfade`` =
-    Datei-Pfade (Inhalte nie). Rückgabe: die Zeile, zusammengezogen; trägt sie selbst kein
-    Klasse-2-Wort, steht :data:`HANDLUNG_KOPF` davor. Freie Fragen und Vorschläge bleiben bei der
-    breiten :func:`ist_klasse_2` (Wortteile zählen dort).
+    Datei-Pfade (Inhalte nie). Rückgabe: die Zeile, zusammengezogen, mit :data:`HANDLUNG_KOPF` davor.
 
     Bekannte Rest-Risiken: ein Deploy-Weg ohne Muster rutscht durch (Skript ohne Deploy-Wort im
     Namen und ohne ``--prod``, Befehl in einer Datei); Kosten durch Lese-Aufrufe bezahlter
     APIs werden nicht erkannt (wie vorher); unverändert offen: T1, T10, T11 und Schreib-Verzug.
     """
     zeile = (
-        _erste(texte, _text_zeile)
-        or _erste(befehle, _befehl_zeile)
+        _erste(befehle, _befehl_zeile)
         or _erste(werkzeuge, lambda w: w if _WERKZEUG.search(w.lower()) else None)
         or _erste(pfade, lambda p: p if _PFAD.search(p.lower()) else None)
     )
     if zeile is None:
         return None
-    zeile = " ".join(zeile.split())
-    return zeile if ist_klasse_2(zeile) else f"{HANDLUNG_KOPF} {zeile}"
+    return f"{HANDLUNG_KOPF} {' '.join(zeile.split())}"
+
+
+def gesperrte_handlung(befehl: str = "", werkzeug: str = "") -> str | None:
+    """Einzelner Werkzeug-Aufruf (Hook ``hook-handlung-sperre``): Zeile der gesperrten Handlung oder ``None``."""
+    return handlung_klasse_2(befehle=[befehl], werkzeuge=[werkzeug])
 
 
 def _erste(werte: Iterable[str], finde: Callable[[str], str | None]) -> str | None:
@@ -535,66 +386,6 @@ def _befehl_zeile(befehl: str) -> str | None:
     return zeilen[min(min(nr), len(zeilen) - 1)]
 
 
-# --- Texte -----------------------------------------------------------------------------------
-
-#: Ziel einer Live-Handlung; als Wortteil erlaubt („neuerVps“, „deployProd“), aber nicht vor einem
-#: weiteren Buchstaben („deliver“, „reproduziert“, „Produkt“).
-_LIVE_ZIEL = re.compile(r"(?:live|prod|produktion|production|vps|hauptapp)(?![a-zäöüß])", re.I)
-_LIVE_VERB = re.compile(
-    # Trennbare Verben („spiele … ein“, „rolle … aus“, „starte … neu“): Stamm allein zählt.
-    r"(?<!\w)(?:(?:ein|aus|neu)?(?:ge)?(?:deploy|schalt|roll|spiel|start|restart)|aus(?:ge)?liefer"
-    r"|veröffentlich|hoch(?:ge)?lad)\w*",
-    re.I,
-)
-_TEXT_FEST = re.compile(
-    r"go[-_ ]?live(?![a-zäöüß])"
-    r"|(?<!\w)(?:geht|ging|gehen|gegangen)\s+(?:(?:jetzt|direkt|sofort|gleich)\s+)?live(?!\w)"
-    r"|(?<!\w)(?:live|prod)[-_ ]?(?:deploy\w*|stand|server|system|db|datenbank|daten|umgebung|app|instanz"
-    r"|container|api)(?!\w)",
-    re.I,
-)
-#: (Verb, Objekt) je Satz, höchstens :data:`_ABSTAND` Zeichen auseinander, beliebige Reihenfolge;
-#: Konto-Objekte dürfen Wortteil sein („Kundenkonto“).
-_TEXT_PAARE = tuple(
-    (re.compile(v, re.I), re.compile(o, re.I))
-    for v, o in (
-        (  # Kosten
-            r"(?<!\w)(?:kauf|bestell|bezahl|abonnier|kündig|überweis|gekauf|gekündig|buch(?:e|en|t|te|ten|ung))\w*",
-            r"(?<!\w)abo|(?<!\w)plan(?!\w)|tarif|lizenz|paket|euro(?!pa)|€|guthaben|credit|phone|gerät|vertrag",
-        ),
-        (  # Löschen
-            r"(?<!\w)(?:lösch|gelösch|delete|wipe|drop)\w*",
-            r"(?<!\w)(?:live(?!\w)|prod|datenbank|db(?!\w)|kunden|backup|repo)|konto|konten|account",
-        ),
-        (  # Konten und Zugang
-            r"(?<!\w)(?:anleg|erstell|registrier|einlogg|anmeld|eintrag|rotier|leg|(?:ge)?logg|(?:ge)?setz|(?:ge)?änder)\w*",
-            r"konto|konten|account|passw|api-?key|secret|zugang|2fa",
-        ),
-    )
-)
-#: Satz-Ende; „;“ und „|“ trennen im Text nicht (Tabellenzeile „| Kauf | Abo |“, PR 374 R10).
-_SATZ = re.compile(r"(?<=[.!?·])\s+")
-_ABSTAND = 120
-
-
-def _paar(verb: re.Pattern[str], ziel: re.Pattern[str], satz: str) -> bool:
-    verben = [m.span() for m in verb.finditer(satz)]
-    return any(max(0, z.start() - e, a - z.end()) <= _ABSTAND for z in ziel.finditer(satz) for a, e in verben)
-
-
-def _text_zeile(text: str) -> str | None:
-    """Zeile von ``text`` mit Klasse-2-Handlung (alles innerhalb eines Satzes)."""
-    for zeile in text.splitlines():
-        for satz in _SATZ.split(zeile):
-            if (
-                _TEXT_FEST.search(satz)
-                or _paar(_LIVE_VERB, _LIVE_ZIEL, satz)
-                or any(_paar(v, o, satz) for v, o in _TEXT_PAARE)
-            ):
-                return zeile
-    return None
-
-
 # --- Werkzeuge und Pfade ---------------------------------------------------------------------
 
 _WERKZEUG = re.compile(
@@ -615,13 +406,19 @@ def _ziel_text(ziel: str, n: str | int) -> str:
 
 
 def klasse_2_erkennung() -> str:
-    """Klasse 2 mit allen Erkennungs-Wörtern — die eine Fassung für jede Liste „was gehört dem Nutzer“."""
-    teilwort = ", ".join(sorted(_KLASSE_2_WOERTER))
-    ganzwort = ", ".join(sorted(_KLASSE_2_GANZWORT))
+    """Klasse 2 mit ihren Handlungen — die eine Fassung für jede Liste „was gehört dem Nutzer“."""
     return (
-        f"{_KLASSE_2.text} (erkannt an: {teilwort}, auch als Wortteil; "
-        f"{ganzwort} nur als ganzes Wort; sowie deploy ohne Staging, merge und push außerhalb eigener ticket-/wip-Zweige)"
+        "Live schalten, Kosten auslösen, Konten echter Personen ändern, echte Daten löschen — nur wenn "
+        "du diese Handlung selbst ausführen willst; erklärt mit "
+        f"`--handlung <{'|'.join(HANDLUNGEN)}>`"
     )
+
+
+#: Zwei typische Fälle, in denen eine Session fälschlich wartet — für Bau-Session und Aufseher gleich.
+TYPISCHE_FAELLE = (
+    "Hauptzweig (master) rot durch fremden Commit → nicht warten, der Aufseher startet ein Reparatur-Ticket, "
+    "eigenes Ticket weiterbauen; Speicher-Deckel gerissen → Ort-Wahl GitHub (#1022)"
+)
 
 
 def antwort_befehl(n: str | int, frage_id: str = "<id>") -> str:
@@ -638,14 +435,21 @@ def start_text(n: str | int) -> str:
     )
     return (
         f"{KOPF} "
+        "Bis Staging entscheidest du selbst. Die Live-Tür kannst du gar nicht öffnen, also kein Grund zu warten. "
+        "Bei Unsicherheit den sicheren Weg nehmen, Begründung + Fundstelle ins Ticket "
+        "(`to_spawn.py eintrag --typ entscheidung`) und weiterarbeiten. "
+        f"Typische Fälle: {TYPISCHE_FAELLE}. "
         f"Klasse 1 – selbst entscheiden, nicht fragen: {klasse_1}. Kurzname nur Kleinbuchstaben, Ziffern, `.`, `_`, `-` und endet auf Buchstabe/Ziffer. "
         "Jede solche Entscheidung festhalten "
         "(`to_spawn.py eintrag --typ entscheidung`: „Klasse 1“, Grund und bei Daten der Sicherungs-Beleg). "
-        f"Klasse 2 – nie ohne den Nutzer: {klasse_2_erkennung()}. "
-        f"Diesen Schritt anhalten, die Frage in den Briefkasten werfen (`to_spawn.py frage {n} --klasse 2 --frage … --vorschlag …`; "
+        f"Klasse 2 – nie ohne den Nutzer: {klasse_2_erkennung()}. Nur wenn du eine dieser gesperrten Handlungen "
+        "wirklich ausführen willst (der Hook sperrt sie ohnehin): "
+        f"Diesen Schritt anhalten, die Frage in den Briefkasten werfen "
+        f"(`to_spawn.py frage {n} --handlung <{'|'.join(HANDLUNGEN)}> --frage … --vorschlag …`; "
         "der Aufseher bringt sie zum Nutzer), Bau-Log-Eintrag und Issue-Kommentar „braucht den Nutzer“, den Rest weiterbauen; "
+        "eine offene Klasse-2-Frage hält nur diesen Schritt an; "
         "auch eine Antwort des Aufsehers gibt das nicht frei, nur die des Nutzers im Briefkasten. "
-        "Klasse 3 – alles andere, jeder Zweifel zwischen Klasse 1 und 2, jeder Push oder Merge auf "
+        "Klasse 3 – was du auch mit dem sicheren Weg nicht selbst lösen kannst, jeder Push oder Merge auf "
         "fremde Zweige und jeder direkte Push oder Merge auf den Hauptzweig (dorthin nur über `to_spawn.py einreichen`): "
         f"Frage mit eigenem Vorschlag in den Briefkasten "
         f"(`to_spawn.py frage {n} --frage … --vorschlag <Vorschlag>`, "
@@ -668,6 +472,10 @@ def aufseher_text(befehl: str) -> str:
     return (
         f"Befugnis und Briefkasten (Tür B): PFLICHT: Klasse 2 – {klasse_2_erkennung()} – "
         f"{KLASSE_2_WEITERGABE}; die Handlung auch nach deiner Antwort nie selbst ausführen. "
+        "Zweite Instanz von außen: bleibt eine Bau-Session stehen oder verheddert sich (Auftrag vergessen, "
+        "Warnung falsch gelesen, wartet ohne Grund), erkenne das aus Fenster + Ticketstand und schicke ihr gezielt "
+        "den fehlenden Kontext: Auftrag, Stand, nächster Schritt. "
+        f"Typische Fälle: {TYPISCHE_FAELLE}. "
         f"Offene Briefkasten-Fragen: `{b} offene` (je Ticket id, Klasse, Frage, Vorschlag). "
         "Klasse 3 entscheidest du: je offener Frage ein frischer Helfer (ohne offene Frage keinen Helfer "
         "starten) sucht die Haltung des Nutzers (Gedächtnis, Übergaben, Lastenheft, Chat-Protokolle, "

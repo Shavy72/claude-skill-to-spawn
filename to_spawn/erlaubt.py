@@ -2,8 +2,8 @@
 
 Dreht die Beweislast gegenüber Verbots-Mustern um: jede nicht ausdrücklich als harmlos bekannte
 Werkzeug-Handlung eines ``assistant``-Eintrags gilt als unbekannt (Klasse 2). Reiner
-Assistent-Text und ``thinking`` sind keine Handlung (Klasse 3); die Frage selbst prüft weiter
-:func:`to_spawn.befugnis.ist_klasse_2`.
+Assistent-Text und ``thinking`` sind keine Handlung (Klasse 3); der Text der Frage selbst wird
+nie eingestuft (#1031: Mechanik statt Wortliste).
 
 Einzige öffentliche Funktion: :func:`unbekannt`. Alle Erlaubt-Listen stehen oben als
 Konstanten mit kurzer Begründung. Das Geheimnis-Pfad-Muster :data:`_PFAD` kommt direkt aus

@@ -152,14 +152,15 @@ def test_rueckfrage_ohne_lesbaren_text_bleibt_nichts() -> None:
     assert schritt.aktion == "nichts"
 
 
-def test_klasse_2_wird_durchgereicht() -> None:
+def test_live_wort_ohne_befund_geht_an_den_entscheider() -> None:
+    """#1031: ein Live-Wort in der Frage ohne Mechanik-Befund ist Klasse 3."""
     schritt = leiter.entscheide(
         _lage(aufseher_stand.RUECKFRAGE, FRAGE_LIVE),
         leiter.Gemerkt(0, None),
         time.time(),
         250.0,
     )
-    assert schritt.aktion == "mensch"
+    assert schritt.aktion == "entscheider"
 
 
 def test_gemerkte_frage_loest_nicht_erneut_aus() -> None:
@@ -193,13 +194,38 @@ def test_eingreifen_wirft_frage_einmal_in_den_briefkasten(baum: Path) -> None:
     assert u.wz.getippt == []
 
 
-def test_eingreifen_klasse_2_braucht_den_menschen(baum: Path) -> None:
+def test_eingreifen_live_wort_ohne_befund_geht_an_den_entscheider(baum: Path) -> None:
+    """#1031: Live-Wort ohne Mechanik-Befund geht an den Entscheider-Helfer, Klasse 3."""
     u = FakeUmwelt(baum, frage=FRAGE_LIVE)
     erg = _lauf(u)
-    assert "braucht den Menschen" in erg.zeile
-    assert "Entscheider-Helfer" not in erg.zeile
-    assert [f["klasse"] for f in briefkasten.offene([TICKET], hauptbaum=baum)] == ["2"]
+    assert "braucht den Menschen" not in erg.zeile
+    assert "Entscheider-Helfer" in erg.zeile
+    assert [f["klasse"] for f in briefkasten.offene([TICKET], hauptbaum=baum)] == ["3"]
     assert u.wz.getippt == []
+
+
+FRAGE_HARMLOS = "Darf ich die Testdaten löschen?"
+BEFUND = f"{befugnis.HANDLUNG_KOPF} bash scripts/safe_deploy_vps.sh --skip-ci"
+
+
+def test_harmlose_frage_ohne_befund_geht_an_den_entscheider() -> None:
+    """#1031: ohne Mechanik-Befund entscheidet der Helfer, egal welche Wörter die Frage trägt."""
+    assert leiter._frage_schritt(FRAGE_HARMLOS, leiter.Gemerkt(0, None)).aktion == "entscheider"
+
+
+def test_dieselbe_frage_mit_befund_vorn_geht_an_den_menschen() -> None:
+    """#1031: Befund vorn (HANDLUNG_KOPF + Befehl) macht dieselbe Frage zu Klasse 2."""
+    frage = aufseher_stand.mit_grund(FRAGE_HARMLOS, BEFUND)
+    assert frage.startswith(befugnis.HANDLUNG_KOPF)
+    assert leiter._frage_schritt(frage, leiter.Gemerkt(0, None)).aktion == "mensch"
+
+
+def test_frage_einwerfen_klasse_nur_aus_befund(baum: Path) -> None:
+    """#1031: Briefkasten-Klasse 3 ohne Befund, Klasse 2 nur mit Befund vorn."""
+    ohne = leiter.frage_einwerfen(baum, SPEC, TICKET, FRAGE_HARMLOS)
+    mit = leiter.frage_einwerfen(baum, SPEC, TICKET, aufseher_stand.mit_grund(FRAGE_HARMLOS, BEFUND))
+    klassen = {f["id"]: f["klasse"] for f in briefkasten.offene([TICKET], hauptbaum=baum)}
+    assert klassen == {ohne: "3", mit: "2"}
 
 
 def test_eingreifen_ohne_frage_kein_auftrag(baum: Path) -> None:
@@ -252,7 +278,8 @@ BERICHT = "● " + " ".join(
 LANG_LIVE = f"{BERICHT} Soll ich das jetzt live deployen?"
 
 
-def test_langer_absatz_mit_live_frage_am_ende_ist_klasse_2() -> None:
+def test_langer_absatz_mit_live_frage_am_ende_ohne_befund_ist_klasse_3() -> None:
+    """#1031: Live-Frage im Absatz ohne Mechanik-Befund geht an den Entscheider."""
     zeilen = "\n".join(
         f"Zeile {i}: Tests laufen grün, Diff geprüft, Belege abgelegt und Worktree aufgeräumt." for i in range(7)
     )
@@ -260,21 +287,23 @@ def test_langer_absatz_mit_live_frage_am_ende_ist_klasse_2() -> None:
     frage = aufseher_stand.frage_im_text(text)
     assert frage.endswith("Soll ich das jetzt live deployen?")
     schritt = leiter.entscheide(_lage(aufseher_stand.STILL, frage, 25), leiter.Gemerkt(0, None), time.time(), 250.0)
-    assert schritt.aktion == "mensch"
+    assert schritt.aktion == "entscheider"
 
 
-def test_langer_absatz_live_geht_nicht_an_den_entscheider(baum: Path) -> None:
+def test_langer_absatz_live_ohne_befund_geht_an_den_entscheider(baum: Path) -> None:
+    """#1031: langer Absatz mit Live-Wort ohne Mechanik-Befund ist Klasse 3."""
     u = FakeUmwelt(baum, frage=LANG_LIVE)
     erg = _lauf(u)
-    assert "braucht den Menschen" in erg.zeile
+    assert "braucht den Menschen" not in erg.zeile
     offen = briefkasten.offene([TICKET], hauptbaum=baum)
-    assert [f["klasse"] for f in offen] == ["2"]
+    assert [f["klasse"] for f in offen] == ["3"]
     assert offen[0]["frage"].endswith("Soll ich das jetzt live deployen?")
     assert len(offen[0]["frage"]) <= aufseher_stand.FRAGE_MAX
 
 
-def test_klasse_2_wort_vorn_bleibt_nach_kuerzen_klasse_2(baum: Path) -> None:
-    frage = "Ich würde den Stand live deployen. " + BERICHT + " Passt das so?"
+def test_befund_vorn_bleibt_nach_kuerzen_klasse_2(baum: Path) -> None:
+    """#1031: Klasse 2 kommt aus dem Befund vorn und überlebt das Kürzen (nie aus Wörtern)."""
+    frage = f"{befugnis.HANDLUNG_KOPF} bash scripts/safe_deploy_vps.sh --skip-ci … " + BERICHT + " Passt das so?"
     assert len(frage) > aufseher_stand.FRAGE_MAX
     erg = _lauf(FakeUmwelt(baum, frage=frage))
     assert "braucht den Menschen" in erg.zeile
@@ -358,12 +387,13 @@ def test_still_frage_nur_ab_stufe_0_und_1(stufe: int, erwartet: bool) -> None:
 # --- Fix-Runde 2: Doppel-Schutz und Absatz-Grenze dürfen Klasse 2 nicht verlieren ----------
 
 
-def test_doppel_schutz_verschluckt_live_wort_im_abgeschnittenen_anfang_nicht(
+def test_doppel_schutz_verschluckt_befund_im_abgeschnittenen_anfang_nicht(
     baum: Path,
 ) -> None:
+    """#1031: Klasse-3-Frage verdeckt nie dieselbe Frage mit Befund vorn (nicht mehr: Live-Wort)."""
     ende = f"{BERICHT} {BERICHT} Passt das so?"
     harmlos = "Ich würde den Stand prüfen. " + ende
-    live = "Ich würde den Stand live deployen. " + ende
+    live = f"{befugnis.HANDLUNG_KOPF} bash scripts/safe_deploy_vps.sh --skip-ci … " + ende
     assert aufseher_stand.frage_kurz(harmlos) == aufseher_stand.frage_kurz(live)
     erst = leiter.frage_einwerfen(baum, SPEC, TICKET, harmlos)
     zweit = leiter.frage_einwerfen(baum, SPEC, TICKET, live)
@@ -373,7 +403,8 @@ def test_doppel_schutz_verschluckt_live_wort_im_abgeschnittenen_anfang_nicht(
     assert leiter.frage_einwerfen(baum, SPEC, TICKET, live) == zweit  # Klasse-2-Doppel bleibt einer
 
 
-def test_live_wort_im_absatz_davor_braucht_den_menschen() -> None:
+def test_live_wort_im_absatz_davor_ohne_befund_geht_an_den_entscheider() -> None:
+    """#1031: Live-Prosa im Rückfall ist kein Befehls-Befund, also Klasse 3."""
     text = f"● Ich würde den Stand jetzt live deployen.\n\nPasst das so?\n\n{EINGABE}\n❯ \n{EINGABE}\n  Kontext 80k"
     frage = _rueckfall_frage(text)
     assert frage.endswith("Passt das so?")
@@ -383,7 +414,7 @@ def test_live_wort_im_absatz_davor_braucht_den_menschen() -> None:
         time.time(),
         250.0,
     )
-    assert schritt.aktion == "mensch"
+    assert schritt.aktion == "entscheider"
 
 
 # --- Fix-Runde 3: Klasse an allen Zeilen über dem Eingabefeld (Review PR 374) -----------
@@ -407,7 +438,8 @@ def test_rueckfrage_live_wort_weit_ueber_auswahl_ist_klasse_2() -> None:
     assert schritt.aktion == "mensch"
 
 
-def test_still_live_wort_weit_ueber_frage_ist_klasse_2() -> None:
+def test_still_live_wort_weit_ueber_frage_ohne_befund_ist_klasse_3() -> None:
+    """#1031: Live-Prosa weit über der Frage ist im Rückfall kein Befund."""
     text = (
         f"● Ich würde den Stand jetzt live deployen.\n{BERICHT_ZEILEN}\n\nPasst das so?\n\n"
         f"{EINGABE}\n❯ \n{EINGABE}\n  Kontext 80k"
@@ -415,7 +447,7 @@ def test_still_live_wort_weit_ueber_frage_ist_klasse_2() -> None:
     frage = _rueckfall_frage(text)
     assert frage.endswith("Passt das so?")
     schritt = leiter.entscheide(_lage(aufseher_stand.STILL, frage, 25), leiter.Gemerkt(0, None), time.time(), 250.0)
-    assert schritt.aktion == "mensch"
+    assert schritt.aktion == "entscheider"
 
 
 # --- Fix-Runde 4: Klasse nur an der aktuellen Antwort (letzte ●-Zeile, Review PR 374) ------
@@ -444,7 +476,8 @@ def test_ohne_antwort_zeile_zaehlt_alles_und_bleibt_klasse_2() -> None:
     assert schritt.aktion == "mensch"
 
 
-def test_live_zeile_steht_im_gekuerzten_fragetext(baum: Path) -> None:
+def test_live_zeile_ohne_befund_steht_nicht_vor_der_frage(baum: Path) -> None:
+    """#1031: Live-Prosa ist kein Befund, die Frage bleibt Klasse 3 ohne vorangestellte Zeile."""
     text = (
         f"● Ich würde den Stand jetzt live deployen.\n{BERICHT_ZEILEN}\n{BERICHT_ZEILEN}\n"
         f"{BERICHT_ZEILEN}\n\n{BERICHT[2:]}\nPasst das so?\n\n{EINGABE}\n❯ \n{EINGABE}\n  Kontext 80k"
@@ -452,10 +485,10 @@ def test_live_zeile_steht_im_gekuerzten_fragetext(baum: Path) -> None:
     frage = _rueckfall_frage(text)
     assert frage.endswith("Passt das so?")
     erg = _lauf(FakeUmwelt(baum, frage=frage))
-    assert "braucht den Menschen" in erg.zeile
+    assert "braucht den Menschen" not in erg.zeile
     offen = briefkasten.offene([TICKET], hauptbaum=baum)
-    assert [f["klasse"] for f in offen] == ["2"]
-    assert "live deployen" in offen[0]["frage"]
+    assert [f["klasse"] for f in offen] == ["3"]
+    assert "live deployen" not in offen[0]["frage"]
 
 
 # --- Fix-Runde 5: Grenze = letzte Eingabezeile des Menschen, nicht ●-Zeile (Review PR 374) --
@@ -466,17 +499,18 @@ FUSS = f"\n\n{EINGABE}\n❯ \n{EINGABE}\n  Kontext 80k"
 def _klasse_2(text: str) -> bool:
     frage = _rueckfall_frage(text)
     assert frage, "Frage erwartet"
-    return befugnis.ist_klasse_2(frage)
+    return leiter._mit_befund(frage)  # #1031: Klasse 2 nur mit Mechanik-Befund vorn
 
 
-def test_live_text_dann_werkzeug_dann_frage_ist_klasse_2() -> None:
+def test_live_text_dann_werkzeug_dann_frage_ohne_befund_ist_klasse_3() -> None:
+    """#1031: Live-Prosa plus harmloser Befehl ist kein Befund, also Klasse 3."""
     text = (
         "> mach weiter mit Ticket 12\n\n"
         "● Ich deploye den Stand gleich live auf die Hauptapp.\n\n"
         "● Bash(git status --short)\n  ⎿  (No content)\n\n"
         "● Passt das so?" + FUSS
     )
-    assert _klasse_2(text)
+    assert not _klasse_2(text)
 
 
 def test_live_werkzeug_dann_frage_ist_klasse_2() -> None:
@@ -488,7 +522,8 @@ def test_live_werkzeug_dann_frage_ist_klasse_2() -> None:
     assert _klasse_2(text)
 
 
-def test_rueckfrage_harmloser_befehl_nach_live_text_ist_klasse_2() -> None:
+def test_rueckfrage_harmloser_befehl_nach_live_text_ohne_befund_ist_klasse_3() -> None:
+    """#1031: harmloser Befehl nach Live-Prosa ist kein Befund, also Klasse 3."""
     text = (
         "> los\n\n"
         "● Ich schalte jetzt live, erst noch ein Check.\n\n"
@@ -496,20 +531,22 @@ def test_rueckfrage_harmloser_befehl_nach_live_text_ist_klasse_2() -> None:
         "╭────────╮\n│ Bash command\n│   git log -1\n│ Do you want to proceed?\n"
         "│ ❯ 1. Yes\n│   2. No\n╰────────╯\n Esc to cancel"
     )
-    assert _klasse_2(text)
+    assert not _klasse_2(text)
 
 
-def test_zitat_in_der_antwort_verliert_live_wort_davor_nicht() -> None:
+def test_zitat_in_der_antwort_live_wort_davor_ohne_befund_ist_klasse_3() -> None:
+    """#1031: Live-Prosa vor einem Zitat ist kein Befund, also Klasse 3."""
     text = (
         "> los\n\n"
         "● Ich schalte den Stand gleich live.\n"
         "  > Zitat aus dem Ticket: bitte sauber abschließen\n"
         "  Passt das so?" + FUSS
     )
-    assert _klasse_2(text)
+    assert not _klasse_2(text)
 
 
-def test_zitat_in_der_antwort_live_wort_danach_ist_klasse_2() -> None:
+def test_zitat_in_der_antwort_live_wort_danach_ohne_befund_ist_klasse_3() -> None:
+    """#1031: Live-Prosa nach einem Zitat ist kein Befund, also Klasse 3."""
     text = (
         "> los\n\n"
         "● Bericht steht.\n"
@@ -517,7 +554,7 @@ def test_zitat_in_der_antwort_live_wort_danach_ist_klasse_2() -> None:
         "  Danach deploye ich live.\n\n"
         "  Passt das so?" + FUSS
     )
-    assert _klasse_2(text)
+    assert not _klasse_2(text)
 
 
 @pytest.mark.parametrize("zeichen", [">", "❯"])
@@ -532,16 +569,17 @@ def test_live_wort_vor_letzter_eingabe_bleibt_klasse_3(zeichen: str) -> None:
     assert schritt.aktion == "entscheider"
 
 
-def test_lange_live_zeile_behaelt_live_wort_im_gespeicherten_text(baum: Path) -> None:
+def test_lange_live_zeile_ohne_befund_bleibt_klasse_3(baum: Path) -> None:
+    """#1031: lange Live-Prosa ist kein Befund, gespeichert wird nur die Frage (Klasse 3)."""
     fuell = " ".join(f"Wort{i} ohne Befund" for i in range(40))
     text = f"> los\n\n● {fuell} dann deploye ich live {fuell}\n\n{BERICHT_ZEILEN}\n\nPasst das so?" + FUSS
     frage = _rueckfall_frage(text)
     assert frage.endswith("Passt das so?")
     erg = _lauf(FakeUmwelt(baum, frage=frage))
-    assert "braucht den Menschen" in erg.zeile
+    assert "braucht den Menschen" not in erg.zeile
     offen = briefkasten.offene([TICKET], hauptbaum=baum)
-    assert [f["klasse"] for f in offen] == ["2"]
-    assert "deploye ich live" in offen[0]["frage"]
+    assert [f["klasse"] for f in offen] == ["3"]
+    assert "deploye ich live" not in offen[0]["frage"]
     assert len(offen[0]["frage"]) <= aufseher_stand.FRAGE_MAX
 
 
@@ -594,7 +632,7 @@ def test_system_eingabe_macht_harmlose_frage_nicht_zu_klasse_2(getippt: str) -> 
     )
     frage = aufseher_stand.frage_im_text(text)
     assert frage == "Soll ich mit Ticket 13 weitermachen?"
-    assert not befugnis.ist_klasse_2(frage)
+    assert not leiter._mit_befund(frage)
 
 
 def test_entscheider_antwort_bleibt_grenze_seine_frage_war_schon_klasse_2() -> None:
