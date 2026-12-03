@@ -764,7 +764,7 @@ def test_r8_ganzwort_suche_ist_eigene_funktion_andere_nutzer_bleiben_streng() ->
     assert hasattr(befugnis, "handlung_klasse_2") and hasattr(befugnis, "gesperrte_handlung")
     assert befugnis.handlung_klasse_2(befehle=["bash scripts/deploy.sh"]) is not None
     assert befugnis.gesperrte_handlung("stripe charges create") is not None
-    assert befugnis.gesperrte_handlung("", "mcp__x__delete_account") is not None
+    assert befugnis.gesperrte_handlung("userdel bob") is not None
 
 
 def test_r8_wort_einstufung_gibt_es_nicht_mehr() -> None:

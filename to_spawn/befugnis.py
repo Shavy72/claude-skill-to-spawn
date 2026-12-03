@@ -199,19 +199,13 @@ def handlung_klasse_2(
     """Erste Zeile mit einer Klasse-2-HANDLUNG (Live, Kosten, Konto, Zugang, Löschen) oder ``None``.
 
     Für lange Verläufe (Transkript einer Session, :mod:`to_spawn.verlauf_pruefung`, PR 374
-    Runde 9): gezählt wird nur eine Handlung (Mechanik), nie ein Wort im Text (#1031).
-    ``befehle`` = Shell-Befehle (ohne Inhalte von Anführungszeichen und Heredocs, außer hinter
-    ``bash -c``/``eval``/``ssh <host>`` …), ``werkzeuge`` = Werkzeug-Namen, ``pfade`` =
-    Datei-Pfade (Inhalte nie). Rückgabe: die Zeile, zusammengezogen, mit :data:`HANDLUNG_KOPF` davor.
-
-    Bekannte Rest-Risiken: ein Deploy-Weg ohne Muster rutscht durch (Skript ohne Deploy-Wort im
-    Namen und ohne ``--prod``, Befehl in einer Datei); Kosten durch Lese-Aufrufe bezahlter
-    APIs werden nicht erkannt (wie vorher); unverändert offen: T1, T10, T11 und Schreib-Verzug.
+    Runde 9): gezählt wird nur eine Handlung (Programm + Unterbefehl/Schalter oder echter
+    ``.env``-Zielpfad), nie ein Wort im Text oder Werkzeugnamen (#1031).
     """
-    zeile = (
-        _erste(befehle, _befehl_zeile)
-        or _erste(werkzeuge, lambda w: w if _WERKZEUG.search(w.lower()) else None)
-        or _erste(pfade, lambda p: p if _PFAD.search(p.lower()) else None)
+    _ = werkzeuge
+    kontext = _HookKontext(cwd=None, ticket=None, zweig=None, lokal=True, ssh_tiefe=0, powershell=False, verlauf=True)
+    zeile = _erste(befehle, lambda b: _befehl_zeile(b, kontext=kontext)) or _erste(
+        pfade, lambda p: p if _ist_env_datei(p) else None
     )
     if zeile is None:
         return None
@@ -228,6 +222,7 @@ class _HookKontext:
     lokal: bool = True
     ssh_tiefe: int = 0
     powershell: bool = False
+    verlauf: bool = False
 
 
 def gesperrte_handlung(
@@ -244,10 +239,8 @@ def gesperrte_handlung(
     eigen = ticket.strip() if isinstance(ticket, str) else os.environ.get("TO_SPAWN_TICKET", "").strip()
     ist_ps = isinstance(werkzeug, str) and werkzeug.strip().lower() == "powershell"
     kontext = _HookKontext(cwd=basis, ticket=eigen or None, zweig=zweig, lokal=True, ssh_tiefe=0, powershell=ist_ps)
-    zeile = (
-        _erste([befehl], lambda b: _befehl_zeile(b, kontext=kontext))
-        or _erste([werkzeug], lambda w: w if _WERKZEUG.search(w.lower()) else None)
-        or _erste(pfade, lambda p: p if _PFAD.search(p.lower()) else None)
+    zeile = _erste([befehl], lambda b: _befehl_zeile(b, kontext=kontext)) or _erste(
+        pfade, lambda p: p if _ist_env_datei(p) else None
     )
     if zeile is None:
         return None
@@ -262,209 +255,67 @@ def _erste(werte: Iterable[str], finde: Callable[[str], str | None]) -> str | No
     return None
 
 
-# --- Befehle ---------------------------------------------------------------------------------
+# --- Befehle (Programm + Unterbefehl/Schalter + echte Zielpfade) -----------------------------
 
-#: Heredoc-Inhalt bleibt immer im Befehl: jeder Interpreter (bash, python, psql, node …) führt ihn
-#: aus. ponytail: ``cat > datei <<EOF`` mit Live-Wörtern wird Fehlalarm, sichere Richtung (PR 374 R10).
-_ZITAT = re.compile(r"\$'(?:\\.|[^'\\])*'|'[^']*'|\"(?:\\.|[^\"\\])*\"")
-#: Inhalt in Anführungszeichen direkt dahinter wird ausgeführt, bleibt also drin.
-_DURCHREICHEN = re.compile(
-    r"(?:\b(?:bash|sh|zsh|su)\s+(?:-\S+\s+)*-\w*c"
-    r"|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\S+\s+)*-(?:c|command)"
-    r"|\bcmd(?:\.exe)?\s+(?:-\S+\s+|/\S+\s+)*/c"
-    r"|\beval|\bssh\b[^;&|\n]*|\bxargs(?:\s+-\S+)*"
-    r"|\btimeout\s+(?:-\S+\s+)*\S+|\bwatch(?:\s+-\S+)*)\s*$"
-)
-_ENV = r"(?:(?<=^)|(?<=[\\/\s='\">]))\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w-])"
-#: Anfang eines Befehlsteils samt Vorsätzen, die den Befehl nur weiterreichen.
-_START = (
-    r"(?:^|[;&|(`\n]|\$\()\s*(?:(?:sudo|exec|nohup|env|time|command)\s+(?:-\S+\s+)*)*(?:\w+=\S*\s+)*"
-    r"(?:(?:timeout\s+(?:-\S+\s+)*\S+|xargs(?:\s+-\S+)*|watch(?:\s+-\S+)*)\s+)?"
-)
-_DEPLOY_AUFRUF = re.compile(
-    _START + r"(?:(?:bash|sh|zsh|source|\.|python3?|uv\s+run(?:\s+python3?)?|make|node|npx)\s+(?:-\S+\s+)*)?"
-    r"(?P<skript>[^\s;&|()`]*(?:deploy|rollout|release|publish|live|ship)[^\s;&|()`]*)"
-)
-#: Dynamischer Skript-Aufruf mit Deploy-Muster in ``$(…)`` (z. B. ``bash $(ls scripts/*deploy*)``).
-_DEPLOY_DYNAMISCH = re.compile(
-    _START + r"(?:bash|sh|zsh|source|\.|python3?|uv\s+run(?:\s+python3?)?|make|node|npx|pwsh|powershell)\s+(?:-\S+\s+)*"
-    r"(?P<skript>\$\([^)\n]*(?:deploy|rollout|release|publish|live|ship)[^)\n]*\))"
-)
-#: Deploy-Skript-Name irgendwo im Befehl, auch in Anführungszeichen, Variable oder Schleife.
-#: Nur als Wert (``S=…``, ``for s in …``, ``['…']``), nicht als bloßes Argument (``git add …``).
-_DEPLOY_SKRIPT = re.compile(
-    r"(?:=|\bin\s+|['\"(\[,]\s*)[\w./\\~-]*(?:deploy|rollout|release|publish)[\w.-]*\.(?:sh|ps1|py|js|ts|bat|cmd)(?![\w.])"
-)
-#: Heredoc-Inhalt; dort zählt auch Zitiertes (``subprocess.run(['ssh', …])``).
-_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)(?=\n[ \t]*\2[ \t]*(?:\n|$)|\Z)", re.S)
-#: ``git`` samt beliebigen Global-Optionen (``-C <pfad>``, ``-C "…"``, ``-P``, ``--no-pager``, ``-c k=v``).
-_GIT = (
-    r"\bgit(?:\s+(?:-[a-z](?:\s+(?!push\b)[^-\s;&|\n][^\s;&|\n]*)?"
-    r"|--[\w-]+(?:=\S+|\s+(?!push\b)[^-\s;&|\n][^\s;&|\n]*)?))*"
-)
-_BEFEHL_TEILE: tuple[str, ...] = (
-    # Fernzugriff (Dateikopie bleibt immer gesperrt; ``ssh`` prüft im Hook den Fern-Befehl)
-    r"(?<![\w.-])(?:scp|sftp)(?![\w-])",
-    r"\brsync\b[^;&|\n]*\s[\w.@-]+:",
-    # weitere Deploy-Befehle
-    r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:deploy|release|publish)\b",
-    r"\b(?:vercel|netlify|fly|flyctl)\s+deploy\b|\s--prod(?:uction)?(?![\w-])",
-    r"\b(?:twine\s+upload|(?:poetry|uv|cargo)\s+publish|wrangler\s+(?:deploy|publish))\b",
-    r"\bhelm\s+(?:upgrade|install|uninstall)\b|\bansible-playbook\b",
-    r"\bkubectl\s+(?:apply|delete|rollout)\b|\bterraform\s+(?:apply|destroy)\b",
-    r"\bgh\s+workflow\s+run\b|\bdocker\s+push\b|\bgh\s+release\s+(?:create|publish|edit|upload)\b",
-    r"\bsystemctl\s+(?:restart|stop|disable)\b|\bcrontab\s+-r\b",
-    # Merge (``git push`` prüft gesammelt :func:`_push_treffer`)
-    r"\bgh\s+pr\s+merge\b|\bgh\s+api\b[^;&|\n]*/merge\b",
-    # HTTP mit Schreib-Methode (auch schreibendes ``gh api``)
-    r"\bcurl\b[^;&|\n]*?(?:\s-[a-z]*x\s*(?:post|put|delete|patch)\b|--request[\s=]+(?:post|put|delete|patch)\b"
-    r"|\s-d(?![\w-])|\s--data[\w-]*|\s--form\b)",
-    r"\bwget\b[^;&|\n]*--post",
-    r"\bgh\s+api\b[^;&|\n]*?(?:\s-[a-z]*x\s*(?:post|put|delete|patch)\b|--method[\s=]+(?:post|put|delete|patch)\b"
-    r"|\s-f(?![\w-])|\s--(?:raw-)?field\b|\s--input\b)",
-    # Zugang & Konten
-    r"(?<![\w.-])bw\s+[a-z]",
-    r"\bgh\s+(?:auth|secret)\b|\bgh\s+variable\s+(?:set|delete)\b|\bgh\s+(?:ssh|gpg)-key\s+(?:add|delete)\b",
-    r"\bop\s+(?:read|item|signin|inject|account|user|vault|document)\b",
-    r"\b(?:useradd|usermod|userdel|passwd|chpasswd|adduser|deluser)\b",
-    r"\baws\s+(?:iam|secretsmanager|sts|organizations)\b|\bgcloud\s+(?:auth|iam)\b|\baz\s+(?:ad|keyvault)\b",
-    r"\bvault\s+(?:kv|write|delete|auth)\b",
-    r"\b(?:cat|source|less|more|head|tail|bat|tee|cp|mv|sed|chmod|chown|install|set-content|add-content|out-file)\b[^;&|\n]*"
-    + _ENV,
-    r"(?:^|[;&|(\s])\.\s+\S*" + _ENV + r"|>>?\s*\S*" + _ENV,
-    # Löschen
-    r"\bgh\s+(?:repo|release)\s+delete\b",
-    r"\bdocker\s+volume\s+(?:rm|prune)\b|\bdocker\s+system\s+prune\b",
-    r"\bdocker[\s-]compose\b[^;&|\n]*\sdown\b[^;&|\n]*\s-v\b",
-    # Geld
-    r"(?<![\w.-])(?:stripe|paypal)(?![\w-])",
-)
-_BEFEHL = re.compile("|".join((r"(?<![\w.-])ssh(?![\w-])", *_BEFEHL_TEILE)))
-_BEFEHL_HOOK = re.compile("|".join(_BEFEHL_TEILE))
-#: Auch in Anführungszeichen gesucht (dort stehen Pfade und SQL meist).
+_ENV_AUSNAHMEN = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist"})
 _SQL = re.compile(r"\b(?:drop\s+(?:table|database|schema)|delete\s+from|truncate\s+table)\b")
-_RM = re.compile(r"(?:^|[;&|(`\s])rm\s+([^;&|\n`)]*)", re.IGNORECASE)
 _RM_ERLAUBT = re.compile(r"(?:/tmp/|/var/tmp/|(?:~|\$\{?home\}?|/home/[^/\s]+|/root)/(?:wt|tmp-bau)/)")
-_PUSH = re.compile(_GIT + r"\s+push\b([^;&|\n]*)")
 _EIGENER_ZIEL = re.compile(r"(?:refs/heads/)?(?:wip|ticket)/[a-z0-9][a-z0-9._-]*$")
-_SSH_WORT = re.compile(r"(?<![\w.-])ssh(?:\.exe)?(?![\w-])", re.IGNORECASE)
 _MAX_SSH_TIEFE = 5
 _SSH_OPT_OHNE = frozenset("46qTtvnCaxk")
 _SSH_OPT_MIT = frozenset("plio")
 _SSH_VERBOTENE_O = (
-    "proxycommand",
-    "localcommand",
-    "remotecommand",
-    "permitlocalcommand",
-    "proxyjump",
-    "knownhostscommand",
-    "include",
-    "match",
+    "proxycommand localcommand remotecommand permitlocalcommand proxyjump knownhostscommand include match".split()
 )
-_SHELL_SCHLUESSEL = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "fi", "done"})
-_BEFEHL_PRAEFIXE = frozenset({"sudo", "exec", "nohup", "env", "time", "command", "nice", "stdbuf", "setsid"})
-_PRAEFIX_MIT_WERT = frozenset(
-    {"-u", "-g", "-C", "-n", "-i", "-o", "-e", "-k", "-s", "-S", "--signal", "--kill-after", "--chdir"}
-)
-_INTERAKTIV_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"})
-_POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+_SHELL_SCHLUESSEL = frozenset("if then else elif do while until ! { } fi done".split())
+_BEFEHL_PRAEFIXE = frozenset("sudo exec nohup env time command nice stdbuf setsid".split())
+_PRAEFIX_MIT_WERT = frozenset("-u -g -C -n -i -o -e -k -s -S --signal --kill-after --chdir".split())
+_INTERAKTIV_SHELLS = frozenset("sh bash zsh dash ksh fish pwsh powershell cmd".split())
 _ZUWEISUNG = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
-_GIT_GLOBAL_MIT_WERT = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
-)
-_GIT_PUSH_MIT_WERT = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec", "--upload-pack"})
+_GIT_GLOBAL_MIT_WERT = frozenset("-C -c --git-dir --work-tree --namespace --super-prefix --config-env".split())
+_GIT_PUSH_MIT_WERT = frozenset("-o --push-option --repo --receive-pack --exec --upload-pack".split())
 _GIT_PUSH_VERBOTENE_LANG = (
-    "all",
-    "mirror",
-    "tags",
-    "delete",
-    "force",
-    "force-with-lease",
-    "force-if-includes",
-    "prune",
-    "repo",
-    "receive-pack",
-    "exec",
-    "upload-pack",
+    "all mirror tags delete force force-with-lease force-if-includes prune repo receive-pack exec upload-pack".split()
 )
+_GIT_PUSH_VERLAUF_VERBOTEN = ("all", "mirror", "tags", "delete")
 _GIT_CONFIG_EXEC_KEYS = frozenset(
-    {"core.sshcommand", "core.pager", "core.fsmonitor", "core.editor", "credential.helper", "diff.external"}
+    "core.sshcommand core.pager core.fsmonitor core.editor credential.helper diff.external".split()
 )
 _PS_OPT_WERT_WRAPPER = frozenset(
-    {
-        "-executionpolicy",
-        "-ep",
-        "-windowstyle",
-        "-w",
-        "-inputformat",
-        "-if",
-        "-outputformat",
-        "-of",
-        "-configurationname",
-        "-settingsfile",
-        "-custompipename",
-    }
+    "-executionpolicy -ep -windowstyle -w -inputformat -if -outputformat -of -configurationname -settingsfile -custompipename".split()
 )
-_LOKALE_URL = re.compile(
-    r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#].*)?$",
-    re.IGNORECASE,
-)
+_LOKALE_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#].*)?$", re.IGNORECASE)
 _PS_IO_AUFRUF = re.compile(
     r"^\[(?:system\.)?io\.(?:file|directory)\]::(write\w*|append\w*|create\w*|openwrite|copy|move|replace|delete)\b",
     re.IGNORECASE,
 )
 _PYTHON_CMD = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$")
 _DEPLOY_PROD_BEFEHLE = frozenset(
-    {
-        "npm",
-        "pnpm",
-        "yarn",
-        "npx",
-        "vercel",
-        "netlify",
-        "fly",
-        "flyctl",
-        "wrangler",
-        "firebase",
-        "serverless",
-        "sls",
-        "cdk",
-        "sam",
-        "make",
-        "just",
-        "docker",
-        "helm",
-    }
+    "npm pnpm yarn npx vercel netlify fly flyctl wrangler firebase serverless sls cdk sam make just docker helm".split()
 )
-_DB_CLIENTS = frozenset({"psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "cockroach", "duckdb"})
+_DB_CLIENTS = frozenset("psql mysql mariadb sqlite3 sqlcmd cockroach duckdb".split())
 _VAR_MUSTER = re.compile(
-    r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}"
-    r"|\$env:([A-Za-z_][A-Za-z0-9_]*)"
-    r"|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}"
-    r"|\$([A-Za-z_][A-Za-z0-9_]*)"
-    r"|%([A-Za-z_][A-Za-z0-9_]*)%",
+    r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}|\$env:([A-Za-z_][A-Za-z0-9_]*)"
+    r"|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%",
     re.IGNORECASE,
 )
 _SYSTEM_WURZELN = frozenset(
     {
-        "/etc",
-        "/opt",
-        "/usr",
-        "/var",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/root",
-        "/boot",
-        "/dev",
-        "/proc",
-        "/sys",
-        "c:/windows",
+        *"/etc /opt /usr /var /bin /sbin /lib /lib64 /root /boot /dev /proc /sys c:/windows".split(),
         "c:/program files",
         "c:/program files (x86)",
     }
 )
+
+
+def _cmd_name(wert: str) -> str:
+    return _basisname(wert.lstrip("\\")).lower().removesuffix(".exe")
+
+
+def _ist_env_datei(pfad: str) -> bool:
+    """True nur für echte ``.env``- oder ``.env.*``-Dateinamen (ohne Beispiel-Vorlagen)."""
+    name = _basisname(pfad.strip().strip("'\"")).lower()
+    return (name == ".env" or name.startswith(".env.")) and name not in _ENV_AUSNAHMEN
 
 
 class _ShellUnlesbar(Exception):
@@ -476,6 +327,7 @@ class _ShellToken:
     wert: str
     dynamisch: bool = False
     einzelzitat: bool = False
+    unvollstaendig: bool = False
 
 
 @dataclass
@@ -515,8 +367,11 @@ def _lese_heredoc_koerper(text: str, pos: int, delim: str, strip_tabs: bool) -> 
     return "\n".join(zeilen), n
 
 
-def _lese_klammer(text: str, pos: int, *, powershell: bool = False) -> tuple[str, int]:
-    """Liest Inhalt ab direkt hinter ``$(`` bis zur passenden ``)``."""
+_HEREDOC_DELIM = re.compile(r"'([^'\n]+)'|\"([^\"\n]+)\"|\\?([^\s;&|<>()'\"]+)")
+
+
+def _lese_klammer(text: str, pos: int, *, powershell: bool = False, tolerant: bool = False) -> tuple[str, int]:
+    """Liest Inhalt ab direkt hinter ``$(`` bzw. ``<(`` bis zur passenden ``)``."""
     i, n, tiefe = pos, len(text), 1
     pending_hd: list[tuple[str, bool]] = []
     while i < n:
@@ -535,12 +390,16 @@ def _lese_klammer(text: str, pos: int, *, powershell: bool = False) -> tuple[str
                     continue
                 i += 1
             if i >= n:
+                if tolerant:
+                    return text[pos:n], n
                 raise _ShellUnlesbar("offenes $'-Zitat in $(…)")
             i += 1
             continue
         if ch == "'":
             ende = text.find("'", i + 1)
             if ende == -1:
+                if tolerant:
+                    return text[pos:n], n
                 raise _ShellUnlesbar("offenes Einzelzitat in $(…)")
             i = ende + 1
             continue
@@ -555,6 +414,8 @@ def _lese_klammer(text: str, pos: int, *, powershell: bool = False) -> tuple[str
                     continue
                 i += 1
             if i >= n:
+                if tolerant:
+                    return text[pos:n], n
                 raise _ShellUnlesbar("offenes Doppelzitat in $(…)")
             i += 1
             continue
@@ -565,18 +426,23 @@ def _lese_klammer(text: str, pos: int, *, powershell: bool = False) -> tuple[str
                 j += 1
             while j < n and text[j] in " \t":
                 j += 1
-            m_delim = re.match(r"(['\"]?)(\w+)\1", text[j:])
+            m_delim = _HEREDOC_DELIM.match(text[j:])
             if m_delim:
-                pending_hd.append((m_delim.group(2), strip_tabs))
+                delim = m_delim.group(1) or m_delim.group(2) or m_delim.group(3)
+                pending_hd.append((delim, strip_tabs))
                 i = j + m_delim.end()
                 continue
         if powershell and ch == "`":
             if i + 1 >= n:
+                if tolerant:
+                    return text[pos:n], n
                 raise _ShellUnlesbar("offener Backtick in $(…)")
             i += 2
             continue
         if not powershell and ch == "\\":
             if i + 1 >= n:
+                if tolerant:
+                    return text[pos:n], n
                 raise _ShellUnlesbar("offener Backslash in $(…)")
             i += 2
             continue
@@ -587,19 +453,20 @@ def _lese_klammer(text: str, pos: int, *, powershell: bool = False) -> tuple[str
             if tiefe == 0:
                 return text[pos:i], i + 1
         i += 1
+    if tolerant:
+        return text[pos:n], n
     raise _ShellUnlesbar("offene Klammer $(…)")
 
 
-def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellGlied], list[str]]:
-    """Zerlegt einen Shell-Befehl in Glieder mit Text-Positionen, Heredocs und ``$(…)``/Backticks."""
+def _zerlege_shell(
+    text: str, *, powershell: bool = False, tolerant: bool = False
+) -> tuple[list[_ShellGlied], list[str]]:
+    """Zerlegt einen Shell-Befehl in Glieder mit Text-Positionen, Heredocs, ``<(…)`` und ``$(…)``/Backticks."""
     glieder: list[_ShellGlied] = []
     eingebettet: list[str] = []
     aktuell = _ShellGlied()
     buf: list[str] = []
-    hat_tok = False
-    tok_dyn = False
-    tok_einzel = False
-    tok_gemischt = False
+    hat_tok = tok_dyn = tok_einzel = tok_gemischt = tok_unvoll = False
     erwarte_umleitung = False
     umleitung_op = ""
     heredoc_strip = False
@@ -608,7 +475,7 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
     n, i = len(text), 0
 
     def _tok_zu() -> None:
-        nonlocal hat_tok, tok_dyn, tok_einzel, tok_gemischt, erwarte_umleitung, umleitung_op, heredoc_strip
+        nonlocal hat_tok, tok_dyn, tok_einzel, tok_gemischt, tok_unvoll, erwarte_umleitung, umleitung_op, heredoc_strip
         if not hat_tok:
             return
         wert = "".join(buf)
@@ -621,14 +488,16 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
             umleitung_op = ""
             heredoc_strip = False
         else:
-            aktuell.tokens.append(_ShellToken(wert, tok_dyn, tok_einzel and not tok_gemischt))
-        hat_tok = tok_dyn = tok_einzel = tok_gemischt = False
+            aktuell.tokens.append(_ShellToken(wert, tok_dyn, tok_einzel and not tok_gemischt, tok_unvoll))
+        hat_tok = tok_dyn = tok_einzel = tok_gemischt = tok_unvoll = False
 
     def _glied_zu(pos: int, *, folge_pipe: bool = False) -> None:
         nonlocal aktuell, nach_pipe, erwarte_umleitung, umleitung_op, heredoc_strip
         _tok_zu()
         if erwarte_umleitung:
-            raise _ShellUnlesbar("Umleitungsziel fehlt")
+            if not tolerant:
+                raise _ShellUnlesbar("Umleitungsziel fehlt")
+            erwarte_umleitung = False
         if aktuell.tokens or aktuell.umleitungen or aktuell.hat_stdin:
             aktuell.ende = pos
             glieder.append(aktuell)
@@ -681,8 +550,17 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
             i += 2
             aktuell.start = i
             continue
+        if not powershell and text[i : i + 2] in ("<(", ">("):
+            if not aktuell.tokens and not hat_tok:
+                aktuell.start = i
+            pfx = text[i : i + 2]
+            innen, i = _lese_klammer(text, i + 2, powershell=False, tolerant=tolerant)
+            eingebettet.append(innen)
+            buf.append(pfx + innen + ")")
+            hat_tok = tok_dyn = tok_gemischt = True
+            continue
         if powershell and ch == "(" and hat_tok:
-            innen, i = _lese_klammer(text, i + 1, powershell=True)
+            innen, i = _lese_klammer(text, i + 1, powershell=True, tolerant=tolerant)
             buf.append("(" + innen + ")")
             tok_gemischt = True
             continue
@@ -690,7 +568,6 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
             if ch == "&" and i + 1 < n and text[i + 1] == ">":
                 pass
             elif powershell and ch == "&" and not hat_tok and not aktuell.tokens:
-                # PowerShell-Aufrufoperator ``& script.ps1``
                 i += 1
                 continue
             else:
@@ -737,7 +614,10 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
                 buf.append(text[i])
                 i += 1
             if i >= n:
-                raise _ShellUnlesbar("offenes $'-Zitat")
+                if not tolerant:
+                    raise _ShellUnlesbar("offenes $'-Zitat")
+                hat_tok = tok_gemischt = tok_unvoll = True
+                break
             hat_tok = True
             tok_gemischt = True
             i += 1
@@ -745,7 +625,11 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
         if ch == "'":
             ende = text.find("'", i + 1)
             if ende == -1:
-                raise _ShellUnlesbar("offenes Einzelzitat")
+                if not tolerant:
+                    raise _ShellUnlesbar("offenes Einzelzitat")
+                buf.append(text[i + 1 :])
+                hat_tok = tok_gemischt = tok_unvoll = True
+                break
             if hat_tok:
                 tok_gemischt = True
             else:
@@ -761,25 +645,28 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
                 c = text[i]
                 if powershell and c == "`":
                     if i + 1 >= n:
-                        raise _ShellUnlesbar("offenes Doppelzitat")
+                        if not tolerant:
+                            raise _ShellUnlesbar("offenes Doppelzitat")
+                        tok_unvoll = True
+                        break
                     buf.append(text[i + 1])
                     i += 2
                     continue
                 if not powershell and c == "\\":
                     if i + 1 >= n:
-                        raise _ShellUnlesbar("offenes Doppelzitat")
+                        if not tolerant:
+                            raise _ShellUnlesbar("offenes Doppelzitat")
+                        tok_unvoll = True
+                        break
                     nxt = text[i + 1]
                     if nxt == "\n":
                         i += 2
                         continue
-                    if nxt in ('"', "$", "`"):
-                        buf.append(nxt)
-                    else:
-                        buf.append("\\" + nxt)
+                    buf.append(nxt if nxt in ('"', "$", "`") else "\\" + nxt)
                     i += 2
                     continue
                 if c == "$" and i + 1 < n and text[i + 1] == "(":
-                    innen, i = _lese_klammer(text, i + 2, powershell=powershell)
+                    innen, i = _lese_klammer(text, i + 2, powershell=powershell, tolerant=tolerant)
                     eingebettet.append(innen)
                     buf.append("$(" + innen + ")")
                     tok_dyn = True
@@ -787,7 +674,10 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
                 if not powershell and c == "`":
                     ende = text.find("`", i + 1)
                     if ende == -1:
-                        raise _ShellUnlesbar("offener Backtick")
+                        if not tolerant:
+                            raise _ShellUnlesbar("offener Backtick")
+                        tok_unvoll = True
+                        break
                     eingebettet.append(text[i + 1 : ende])
                     buf.append("`" + text[i + 1 : ende] + "`")
                     tok_dyn = True
@@ -798,7 +688,10 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
                 buf.append(c)
                 i += 1
             if i >= n:
-                raise _ShellUnlesbar("offenes Doppelzitat")
+                if not tolerant:
+                    raise _ShellUnlesbar("offenes Doppelzitat")
+                hat_tok = tok_unvoll = True
+                break
             hat_tok = True
             i += 1
             continue
@@ -809,22 +702,21 @@ def _zerlege_shell(text: str, *, powershell: bool = False) -> tuple[list[_ShellG
             i += 2
             continue
         if ch == "$" and i + 1 < n and text[i + 1] == "(":
-            innen, i = _lese_klammer(text, i + 2, powershell=powershell)
+            innen, i = _lese_klammer(text, i + 2, powershell=powershell, tolerant=tolerant)
             eingebettet.append(innen)
             buf.append("$(" + innen + ")")
-            hat_tok = True
-            tok_dyn = True
-            tok_gemischt = True
+            hat_tok = tok_dyn = tok_gemischt = True
             continue
         if not powershell and ch == "`":
             ende = text.find("`", i + 1)
             if ende == -1:
-                raise _ShellUnlesbar("offener Backtick")
+                if not tolerant:
+                    raise _ShellUnlesbar("offener Backtick")
+                hat_tok = tok_gemischt = tok_unvoll = True
+                break
             eingebettet.append(text[i + 1 : ende])
             buf.append("`" + text[i + 1 : ende] + "`")
-            hat_tok = True
-            tok_dyn = True
-            tok_gemischt = True
+            hat_tok = tok_dyn = tok_gemischt = True
             i = ende + 1
             continue
         if ch == "$":
@@ -859,8 +751,7 @@ def _entpacke_vorsatz(
             env_vars[m_zuw.group(1)] = m_zuw.group(2)
             i += 1
             continue
-        name = _basisname(w).lower()
-        name_base = name[:-4] if name.endswith(".exe") else name
+        name_base = _cmd_name(w)
         if name_base in _BEFEHL_PRAEFIXE:
             i += 1
             while i < len(tokens) and tokens[i].wert.startswith("-"):
@@ -1004,12 +895,6 @@ def _shell_wrapper_befehl(shell_base: str, args: list[_ShellToken]) -> tuple[str
     return None, False, False, None
 
 
-def _shell_c_argument(args: list[_ShellToken], shell_base: str = "bash") -> _ShellToken | None:
-    """Liefert das ``-c``/``/c``/``-Command``-Argument einer Shell oder ``None``."""
-    innen, _, _, _ = _shell_wrapper_befehl(shell_base, args)
-    return _ShellToken(innen) if innen is not None else None
-
-
 def _fern_befehl_klar(fern_cmd: str) -> bool:
     """True, wenn ``fern_cmd`` sauber zerlegbar und kein unklarer/interaktiver Befehl ist."""
     try:
@@ -1025,8 +910,7 @@ def _fern_befehl_klar(fern_cmd: str) -> bool:
         cmd = glied.tokens[idx]
         if cmd.dynamisch or cmd.wert.startswith("$"):
             return False
-        name = _basisname(cmd.wert).lower()
-        name_base = name[:-4] if name.endswith(".exe") else name
+        name_base = _cmd_name(cmd.wert)
         if name_base == "eval":
             return False
         if name_base in _INTERAKTIV_SHELLS:
@@ -1043,6 +927,8 @@ def _ssh_glied_pruefen(glied: _ShellGlied, idx: int, kontext: _HookKontext) -> b
     if kontext.ssh_tiefe >= _MAX_SSH_TIEFE or glied.nach_pipe or glied.hat_stdin:
         return False
     args = glied.tokens[idx + 1 :]
+    if any(t.unvollstaendig for t in args):
+        return False
     i = 0
     while i < len(args):
         tok = args[i]
@@ -1085,26 +971,6 @@ def _ssh_glied_pruefen(glied: _ShellGlied, idx: int, kontext: _HookKontext) -> b
         return False
     fern_kontext = _HookKontext(cwd=None, ticket=None, zweig=None, lokal=False, ssh_tiefe=kontext.ssh_tiefe + 1)
     return _befehl_zeile(fern_cmd, kontext=fern_kontext) is None
-
-
-def _nur_umbrueche(text: str) -> str:
-    return "\n" * text.count("\n")
-
-
-def _ohne_zitate(b: str) -> str:
-    """Inhalte von ``'…'``/``"…"`` weg (Umbrüche bleiben), außer sie werden ausgeführt."""
-    teile: list[str] = []
-    pos = 0
-    for m in _ZITAT.finditer(b):
-        innen = m.group(0)[1:-1]
-        teile.append(b[pos : m.start()])
-        if _DURCHREICHEN.search(b[max(0, m.start() - 200) : m.start()]) or (m.group(0)[0] == '"' and "$(" in innen):
-            teile.append(f";{_ohne_zitate(innen)};")  # „;“: Inhalt ist ein eigener Befehlsteil
-        else:
-            teile.append(" " + _nur_umbrueche(innen) + " ")
-        pos = m.end()
-    teile.append(b[pos:])
-    return "".join(teile)
 
 
 def _heim_kandidaten() -> list[str]:
@@ -1282,64 +1148,6 @@ def _erlaubte_rm_wurzeln(kontext: _HookKontext | None, heim_kanon: list[str] | N
     return wurzeln
 
 
-def _rm_argumente(arg_text: str) -> list[tuple[str, bool]]:
-    """Zerlegt ``rm``-Argumente mit Original-Großschreibung, Quote-bewusst und Windows-Backslash-fest."""
-    ohne_umleitung = re.split(r"\s+\d*[<>]", arg_text)[0]
-    ergebnis: list[tuple[str, bool]] = []
-    buf: list[str] = []
-    hat = einzel = gemischt = False
-    i, n = 0, len(ohne_umleitung)
-    while i < n:
-        ch = ohne_umleitung[i]
-        if ch in " \t\r\n":
-            if hat:
-                ergebnis.append(("".join(buf), einzel and not gemischt))
-                buf.clear()
-                hat = einzel = gemischt = False
-            i += 1
-            continue
-        if ch == "'":
-            ende = ohne_umleitung.find("'", i + 1)
-            if ende == -1:
-                buf.append(ohne_umleitung[i + 1 :])
-                hat, gemischt = True, True
-                break
-            if hat:
-                gemischt = True
-            else:
-                einzel = True
-            buf.append(ohne_umleitung[i + 1 : ende])
-            hat = True
-            i = ende + 1
-            continue
-        if ch == '"':
-            gemischt = True
-            i += 1
-            while i < n and ohne_umleitung[i] != '"':
-                if ohne_umleitung[i] == "\\" and i + 1 < n and ohne_umleitung[i + 1] == '"':
-                    buf.append('"')
-                    i += 2
-                    continue
-                buf.append(ohne_umleitung[i])
-                i += 1
-            hat = True
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n and ohne_umleitung[i + 1] in " \t":
-            buf.append(ohne_umleitung[i + 1])
-            hat, gemischt = True, True
-            i += 2
-            continue
-        buf.append(ch)
-        hat = True
-        if einzel:
-            gemischt = True
-        i += 1
-    if hat:
-        ergebnis.append(("".join(buf), einzel and not gemischt))
-    return ergebnis
-
-
 def _ist_staging_nur(skript: str) -> bool:
     """True nur für reine Staging-Namen (nie gemischt wie ``staging_to_live_deploy.sh``)."""
     return "staging" in skript and "live" not in skript and "prod" not in skript
@@ -1395,7 +1203,7 @@ def _rm_pfad_erlaubt(
             # Auf Fern-Rechnern ist das Arbeitsverzeichnis unbekannt (oft $HOME): nie blind freigeben.
             return False
         norm_rel = posixpath.normpath(p_slash)
-        if kontext is None:
+        if kontext is None or (kontext.verlauf and cwd_text is None):
             if (wurzel_erlaubt and norm_rel == ".") or (
                 norm_rel != "." and norm_rel != ".." and not norm_rel.startswith("../")
             ):
@@ -1487,110 +1295,117 @@ def _rm_pfad_erlaubt(
     return ziel_real is not None and any(_in_wurzel(ziel_real, w) for w in wurzeln)
 
 
-_LOESCH_BEFEHLE = frozenset({"rm", "unlink", "shred", "rmdir", "del", "erase", "rd", "remove-item", "ri"})
-_SCHREIB_BEFEHLE_PFAD = frozenset(
-    {
-        "tee",
-        "tee-object",
-        "cp",
-        "copy",
-        "copy-item",
-        "cpi",
-        "mv",
-        "move",
-        "move-item",
-        "mi",
-        "install",
-        "chmod",
-        "chown",
-        "set-content",
-        "sc",
-        "add-content",
-        "ac",
-        "out-file",
-        "clear-content",
-        "clc",
-        "new-item",
-        "ni",
-    }
+_LOESCH_BEFEHLE = frozenset("rm unlink shred rmdir del erase rd remove-item ri".split())
+_PS_SCHREIB_CMDLETS = frozenset(
+    "set-content sc add-content ac out-file clear-content clc new-item ni tee-object".split()
 )
-_LESE_BEFEHLE_FERN_PFAD = frozenset(
-    {"cat", "head", "tail", "less", "more", "bat", "get-content", "gc", "type", "source", "."}
+_PS_KOPIE_CMDLETS = frozenset("copy-item cpi move-item mi".split())
+_PS_PFAD_OPTS = frozenset("-path -literalpath -filepath -destination -p -lp -dest".split())
+_PS_WERT_OPTS = frozenset(
+    "-value -v -encoding -delimiter -stream -width -itemtype -name -filter -include -exclude"
+    " -credential -inputobject -erroraction -warningaction -outvariable -errorvariable".split()
 )
-_DEPLOY_RUNNER = frozenset(
-    {
-        "bash",
-        "sh",
-        "zsh",
-        "dash",
-        "ksh",
-        "source",
-        ".",
-        "python",
-        "python3",
-        "py",
-        "make",
-        "node",
-        "npx",
-        "pwsh",
-        "powershell",
-        "cmd",
-    }
+_SCHREIB_BEFEHLE_PFAD = (
+    _PS_SCHREIB_CMDLETS | _PS_KOPIE_CMDLETS | frozenset("tee cp copy mv move install chmod chown sed".split())
 )
-_PS_LOESCH_MIT_WERT = frozenset({"-path", "-literalpath", "-p", "-lp"})
+_LESE_BEFEHLE_FERN_PFAD = frozenset("cat head tail less more bat get-content gc type source .".split())
+_DEPLOY_RUNNER = frozenset("source . make node npx".split())
+_RUNNER_OPT_MIT_WERT: dict[str, frozenset[str]] = {
+    "make": frozenset(
+        "-C --directory -f --file --makefile -I --include-dir -o --old-file -W --what-if -j --jobs -l --load-average".split()
+    ),
+    "node": frozenset("-r --require --import --loader --conditions -C".split()),
+    "npx": frozenset("-p --package -c --call".split()),
+    "python": frozenset("-W -X".split()),
+}
+_PS_LOESCH_MIT_WERT = frozenset("-path -literalpath -p -lp".split())
 _PS_OPT_MIT_WERT = frozenset(
-    {
-        "-filter",
-        "-include",
-        "-exclude",
-        "-depth",
-        "-attributes",
-        "-erroraction",
-        "-warningaction",
-        "-outvariable",
-        "-errorvariable",
-    }
+    "-filter -include -exclude -depth -attributes -erroraction -warningaction -outvariable -errorvariable".split()
 )
-_PS_LIST_BEFEHLE = frozenset({"get-childitem", "gci", "dir", "ls", "get-item", "gi"})
-_PS_FILTER_BEFEHLE = frozenset({"where-object", "where", "?", "select-object", "select", "sort-object", "sort"})
+_PS_LIST_BEFEHLE = frozenset("get-childitem gci dir ls get-item gi".split())
+_PS_FILTER_BEFEHLE = frozenset("where-object where ? select-object select sort-object sort".split())
+_CLI_IMMER_GESPERRT = frozenset(
+    "stripe paypal ansible-playbook useradd usermod userdel passwd chpasswd adduser deluser".split()
+)
+_CLI_SUB_GESPERRT: dict[str, frozenset[str]] = {
+    "vercel": frozenset({"deploy"}),
+    "netlify": frozenset({"deploy"}),
+    "fly": frozenset({"deploy"}),
+    "flyctl": frozenset({"deploy"}),
+    "twine": frozenset({"upload"}),
+    "poetry": frozenset({"publish"}),
+    "uv": frozenset({"publish"}),
+    "cargo": frozenset({"publish"}),
+    "wrangler": frozenset({"deploy", "publish"}),
+    "helm": frozenset({"upgrade", "install", "uninstall"}),
+    "kubectl": frozenset({"apply", "delete", "rollout"}),
+    "terraform": frozenset({"apply", "destroy"}),
+    "op": frozenset("read item signin inject account user vault document".split()),
+    "gcloud": frozenset({"auth", "iam"}),
+    "az": frozenset({"ad", "keyvault"}),
+    "vault": frozenset({"kv", "write", "delete", "auth"}),
+}
+_DOCKER_FERN_SUB = frozenset("restart stop rm kill start run exec deploy stack service".split())
+_CURL_MIT_WERT_KURZ = frozenset("-H -u -A -o -m -e -b -c -w -D -x -K -r -z -E".split())
+_CURL_MIT_WERT_LANG = frozenset(
+    "--header --user --user-agent --output --max-time --connect-timeout --referer --cookie --cookie-jar"
+    " --write-out --dump-header --retry --retry-delay --retry-max-time --proxy --resolve --cacert"
+    " --cert --key --max-redirs --config --range --interface --unix-socket".split()
+)
+_CURL_SCHREIB_LANG = frozenset(
+    "--form --upload-file --json --data --data-raw --data-binary --data-urlencode --data-ascii".split()
+)
+_RSYNC_MIT_WERT = frozenset(
+    "-e --rsh --exclude --include --filter -f --log-file --out-format --port --bwlimit --chmod --chown"
+    " --compare-dest --copy-dest --link-dest --files-from --exclude-from --include-from --partial-dir"
+    " --temp-dir --backup-dir --suffix".split()
+)
 _INLINE_OPEN_SCHREIB = re.compile(
-    r"\bopen\s*\([^()\n]*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]",
+    r"\bopen\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")\s*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]", re.IGNORECASE
+)
+_INLINE_PATH_SCHREIB = re.compile(
+    r"\bPath\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")\s*\)\s*\.(?:write_text|write_bytes)\s*\(", re.IGNORECASE
+)
+_INLINE_FS_SCHREIB = re.compile(
+    r"\b(?:writefile|appendfile)(?:sync)?\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")"
+    r"|\bcreatewritestream\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")",
     re.IGNORECASE,
 )
-_INLINE_SCHREIB_FUNKTION = re.compile(
-    r"\b(?:write_text|write_bytes|writefile(?:sync)?|appendfile(?:sync)?|createwritestream)\s*\(",
-    re.IGNORECASE,
+_INLINE_LESE_PFAD = re.compile(
+    r"(?:\bopen|\bPath|\b(?:readfile(?:sync)?))\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")", re.IGNORECASE
 )
 _INLINE_LOESCH_CALL = re.compile(
     r"(?:\bshutil\.rmtree|\bos\.(?:remove|unlink|rmdir|removedirs)"
-    r"|\.(?:rm|rmdir|unlink)sync|\bfs\.(?:promises\.)?(?:rm|rmdir|unlink))"
-    r"\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")",
+    r"|\.(?:rm|rmdir|unlink)sync|\bfs\.(?:promises\.)?(?:rm|rmdir|unlink))\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")",
     re.IGNORECASE,
 )
 _INLINE_PATH_LOESCH = re.compile(
-    r"\bPath\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")\s*\)\s*\.(?:unlink|rmdir)\s*\(",
-    re.IGNORECASE,
+    r"\bPath\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")\s*\)\s*\.(?:unlink|rmdir)\s*\(", re.IGNORECASE
 )
 _INLINE_EXEC_HINWEIS = re.compile(
-    r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|child_process|execsync|spawnsync)\b",
+    r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|child_process|execsync|spawnsync)\b", re.IGNORECASE
+)
+_INLINE_EXEC_STR = re.compile(
+    r"(?:\bos\.(?:system|popen)|\b(?:child_process\.)?exec(?:sync)?|\bsubprocess\.(?:run|call|check_call|check_output|popen))"
+    r"\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")",
     re.IGNORECASE,
 )
-_GH_OPT_MIT_WERT = frozenset({"-r", "--repo", "--hostname"})
+_GH_OPT_MIT_WERT = frozenset("-r --repo --hostname".split())
 _CLI_OPT_MIT_WERT: dict[str, frozenset[str]] = {
-    "systemctl": frozenset({"-h", "--host", "-m", "--machine", "--root", "-t", "--type"}),
-    "npm": frozenset({"--prefix", "-c", "--cwd", "--userconfig"}),
-    "pnpm": frozenset({"-c", "--dir", "--filter", "-f"}),
+    "systemctl": frozenset("-h --host -m --machine --root -t --type".split()),
+    "npm": frozenset("--prefix -c --cwd --userconfig".split()),
+    "pnpm": frozenset("-c --dir --filter -f".split()),
     "yarn": frozenset({"--cwd"}),
-    "kubectl": frozenset({"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user"}),
-    "helm": frozenset({"-n", "--namespace", "--kube-context", "--kubeconfig"}),
-    "aws": frozenset({"--profile", "--region", "--endpoint-url", "--output"}),
-    "gcloud": frozenset({"--project", "--account", "--configuration"}),
+    "kubectl": frozenset("-n --namespace --context --kubeconfig --cluster --user".split()),
+    "helm": frozenset("-n --namespace --kube-context --kubeconfig".split()),
+    "aws": frozenset("--profile --region --endpoint-url --output".split()),
+    "gcloud": frozenset("--project --account --configuration".split()),
     "terraform": frozenset({"-chdir"}),
 }
-_DOCKER_LOKALE_KONTEXTE = frozenset({"default", "desktop-linux", "rootless", "colima", "orbstack", "rancher-desktop"})
-_CD_BEFEHLE = frozenset({"cd", "chdir", "set-location", "sl"})
-_PUSHD_BEFEHLE = frozenset({"pushd", "push-location"})
-_POPD_BEFEHLE = frozenset({"popd", "pop-location"})
+_DOCKER_LOKALE_KONTEXTE = frozenset("default desktop-linux rootless colima orbstack rancher-desktop".split())
+_CD_BEFEHLE = frozenset("cd chdir set-location sl".split())
+_PUSHD_BEFEHLE = frozenset("pushd push-location".split())
+_POPD_BEFEHLE = frozenset("popd pop-location".split())
 
 
 def _cd_ziel_token(args: list[_ShellToken]) -> _ShellToken | None:
@@ -1725,8 +1540,13 @@ def _ersetze_lokale_vars(text: str, lokale_vars: dict[str, str]) -> str:
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _sub, text)
 
 
-def _git_flag_verboten(flag: str) -> bool:
+def _git_flag_verboten(flag: str, *, verlauf: bool = False) -> bool:
     """True, wenn ``flag`` ein verbotener ``git push``-Schalter ist (inkl. eindeutiger Git-Präfixe)."""
+    if verlauf:
+        if flag.startswith("--"):
+            name = flag[2:].split("=", 1)[0]
+            return len(name) >= 2 and any(v.startswith(name) for v in _GIT_PUSH_VERLAUF_VERBOTEN)
+        return bool(re.fullmatch(r"-[a-z]*d[a-z]*", flag))
     if flag.startswith("--"):
         name = flag[2:].split("=", 1)[0]
         return len(name) >= 2 and any(v.startswith(name) for v in _GIT_PUSH_VERBOTENE_LANG)
@@ -1755,6 +1575,7 @@ def _git_glied_gesperrt(
         zweig=kontext.zweig,
         lokal=kontext.lokal,
         ssh_tiefe=kontext.ssh_tiefe,
+        verlauf=kontext.verlauf,
     )
     for k, v in env_vars.items():
         if k.upper() in ("GIT_SSH_COMMAND", "GIT_SSH") and v.strip():
@@ -1844,7 +1665,7 @@ def _git_glied_gesperrt(
         else:
             rest.append(t)
 
-    if hat_cfg or any(_git_flag_verboten(f) for f in flags):
+    if (hat_cfg and not kontext.verlauf) or any(_git_flag_verboten(f, verlauf=kontext.verlauf) for f in flags):
         return True
 
     def _eigener_kopf() -> bool:
@@ -1890,36 +1711,12 @@ def _curl_oder_wget_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _H
     schreibt = False
     urls: list[str] = []
     if cmd_base == "curl":
-        mit_wert = frozenset(
-            {
-                "-h",
-                "--header",
-                "-u",
-                "--user",
-                "-a",
-                "--user-agent",
-                "-o",
-                "--output",
-                "-m",
-                "--max-time",
-                "--connect-timeout",
-                "-e",
-                "--referer",
-                "-b",
-                "--cookie",
-                "-c",
-                "--cookie-jar",
-                "-w",
-                "--write-out",
-            }
-        )
         i = 0
         while i < len(args):
             w = args[i].wert
             kl = w.lower()
-            if kl in ("-x", "--request"):
-                meth = args[i + 1].wert.lower() if i + 1 < len(args) else ""
-                if meth in ("post", "put", "delete", "patch"):
+            if w == "-X" or kl == "--request":
+                if (args[i + 1].wert.lower() if i + 1 < len(args) else "") in ("post", "put", "delete", "patch"):
                     schreibt = True
                 i += 2
                 continue
@@ -1930,41 +1727,24 @@ def _curl_oder_wget_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _H
                 continue
             if w.startswith("-") and not w.startswith("--") and "X" in w[1:]:
                 rest_x = w[w.index("X") + 1 :].lower()
-                if rest_x in ("post", "put", "delete", "patch"):
-                    schreibt = True
+                if rest_x:
+                    if rest_x in ("post", "put", "delete", "patch"):
+                        schreibt = True
                     i += 1
-                    continue
-                if not rest_x:
-                    meth = args[i + 1].wert.lower() if i + 1 < len(args) else ""
-                    if meth in ("post", "put", "delete", "patch"):
+                else:
+                    if (args[i + 1].wert.lower() if i + 1 < len(args) else "") in ("post", "put", "delete", "patch"):
                         schreibt = True
                     i += 2
-                    continue
-            if (
-                kl in ("-d", "--form", "-t", "--upload-file", "--json")
-                or w == "-F"
-                or kl.startswith(("--data", "--form=", "--json=", "--upload-file="))
+                continue
+            if w in ("-d", "-F", "-T") or kl in _CURL_SCHREIB_LANG:
+                schreibt = True
+                i += 2
+                continue
+            if (w.startswith(("-d", "-F", "-T")) and not w.startswith("--")) or kl.startswith(
+                tuple(f"{s}=" for s in _CURL_SCHREIB_LANG)
             ):
                 schreibt = True
-                i += (
-                    2
-                    if "=" not in w
-                    and kl
-                    in (
-                        "-d",
-                        "--form",
-                        "-t",
-                        "--upload-file",
-                        "--json",
-                        "--data",
-                        "--data-raw",
-                        "--data-binary",
-                        "--data-urlencode",
-                        "--data-ascii",
-                    )
-                    or w == "-F"
-                    else 1
-                )
+                i += 1
                 continue
             if kl == "--url" and i + 1 < len(args):
                 urls.append(args[i + 1].wert)
@@ -1974,7 +1754,7 @@ def _curl_oder_wget_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _H
                 urls.append(w.split("=", 1)[1])
                 i += 1
                 continue
-            if kl in mit_wert:
+            if w in _CURL_MIT_WERT_KURZ or kl in _CURL_MIT_WERT_LANG:
                 i += 2
                 continue
             if w.startswith("-"):
@@ -2027,32 +1807,52 @@ def _gh_glied_gesperrt(args: list[_ShellToken]) -> bool:
     if sub in ("auth", "secret"):
         return True
     if sub == "api":
+        methode: str | None = None
+        hat_feld = False
+        ist_merge = False
+        api_mit_wert = frozenset(
+            {"-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "--hostname", "-p", "--preview"}
+        )
         j = 0
         while j < len(rest):
             w = rest[j].wert
             kl = w.lower()
-            if kl in ("-x", "--method"):
-                meth = rest[j + 1].wert.lower() if j + 1 < len(rest) else ""
-                if meth in ("post", "put", "delete", "patch"):
-                    return True
+            if w == "-X" or kl == "--method":
+                methode = rest[j + 1].wert.lower() if j + 1 < len(rest) else ""
                 j += 2
                 continue
-            if kl.startswith("--method=") and kl.split("=", 1)[1] in ("post", "put", "delete", "patch"):
-                return True
-            if (
-                w in ("-f", "-F")
-                or kl in ("--field", "--raw-field", "--input")
-                or kl.startswith(("--field=", "--raw-field=", "--input="))
-            ):
-                return True
+            if kl.startswith("--method="):
+                methode = kl.split("=", 1)[1]
+                j += 1
+                continue
             if w.startswith("-") and not w.startswith("--") and "X" in w[1:]:
-                meth = w[w.index("X") + 1 :].lower() or (rest[j + 1].wert.lower() if j + 1 < len(rest) else "")
-                if meth in ("post", "put", "delete", "patch"):
-                    return True
+                rest_x = w[w.index("X") + 1 :].lower()
+                if rest_x:
+                    methode = rest_x
+                    j += 1
+                else:
+                    methode = rest[j + 1].wert.lower() if j + 1 < len(rest) else ""
+                    j += 2
+                continue
+            if w in ("-f", "-F") or kl in ("--field", "--raw-field", "--input"):
+                hat_feld = True
+                j += 2
+                continue
+            if kl.startswith(("--field=", "--raw-field=", "--input=")):
+                hat_feld = True
+                j += 1
+                continue
+            if w in api_mit_wert or kl in api_mit_wert:
+                j += 2
+                continue
             if not w.startswith("-") and re.search(r"/merge/?$", kl):
-                return True
+                ist_merge = True
             j += 1
-        return False
+        if ist_merge:
+            return True
+        if methode is not None:
+            return methode in ("post", "put", "delete", "patch")
+        return hat_feld
     sub2, _ = _naechster_unterbefehl(rest, _GH_OPT_MIT_WERT)
     if sub == "pr" and sub2 == "merge":
         return True
@@ -2160,18 +1960,7 @@ def _docker_glied_gesperrt(
         return True
     if sub == "system" and sub2 == "prune":
         return True
-    if not ist_lokal and sub in (
-        "restart",
-        "stop",
-        "rm",
-        "kill",
-        "start",
-        "run",
-        "exec",
-        "deploy",
-        "stack",
-        "service",
-    ):
+    if not ist_lokal and sub in _DOCKER_FERN_SUB:
         return True
     return False
 
@@ -2183,32 +1972,6 @@ def _rsync_glied_gesperrt(
     kontext: _HookKontext,
 ) -> bool:
     """Sperrt ``rsync`` mit Remote-Ziel (``host:``) sowie ``--delete`` außerhalb tmp/Worktree."""
-    mit_wert = frozenset(
-        {
-            "-e",
-            "--rsh",
-            "--exclude",
-            "--include",
-            "--filter",
-            "-f",
-            "--log-file",
-            "--out-format",
-            "--port",
-            "--bwlimit",
-            "--chmod",
-            "--chown",
-            "--compare-dest",
-            "--copy-dest",
-            "--link-dest",
-            "--files-from",
-            "--exclude-from",
-            "--include-from",
-            "--partial-dir",
-            "--temp-dir",
-            "--backup-dir",
-            "--suffix",
-        }
-    )
     hat_delete = False
     pos: list[_ShellToken] = []
     ende_opt = False
@@ -2224,15 +1987,15 @@ def _rsync_glied_gesperrt(
         if not ende_opt and w.startswith("-"):
             if kl in ("--delete", "--del") or kl.startswith("--delete-"):
                 hat_delete = True
-            i += 2 if kl in mit_wert else 1
+            i += 2 if kl in _RSYNC_MIT_WERT else 1
             continue
         if re.match(r"^(?:rsync://|[\w.-]+@[\w.-]+:|[\w.-]{2,}:)", w):
             return True
         pos.append(tok)
         i += 1
-    if len(pos) >= 2 and _PFAD.search(pos[-1].wert.lower()):
+    if len(pos) >= 2 and _ist_env_datei(pos[-1].wert):
         return True
-    if not kontext.lokal and any(_PFAD.search(t.wert.lower()) for t in pos):
+    if (not kontext.lokal or kontext.verlauf) and any(_ist_env_datei(t.wert) for t in pos):
         return True
     if not hat_delete:
         return False
@@ -2257,11 +2020,17 @@ def _pruefe_argv(tokens: list[_ShellToken], kontext: _HookKontext) -> bool:
 
 
 def _inline_code_gefaehrlich(code: str, kontext: _HookKontext) -> bool:
-    """Prüft Inline-Code (``python -c``, ``node -e``, Heredoc) auf fremdes Löschen, ``.env``-Schreiben und gefährliche Subprozesse."""
-    if not kontext.lokal and _PFAD.search(code):
-        return True
-    if (_INLINE_OPEN_SCHREIB.search(code) or _INLINE_SCHREIB_FUNKTION.search(code)) and _PFAD.search(code):
-        return True
+    """Prüft Inline-Code (``python -c``, ``node -e/-p``, Heredoc) nur auf echte Aufrufe mit Zielpfad oder Argv."""
+    for muster in (_INLINE_OPEN_SCHREIB, _INLINE_PATH_SCHREIB, _INLINE_FS_SCHREIB):
+        for m in muster.finditer(code):
+            pfad = next((g for g in m.groups() if g), "")
+            if pfad and _ist_env_datei(pfad):
+                return True
+    if not kontext.lokal or kontext.verlauf:
+        for m in _INLINE_LESE_PFAD.finditer(code):
+            pfad = m.group(1) or m.group(2)
+            if pfad and _ist_env_datei(pfad):
+                return True
     for muster in (_INLINE_LOESCH_CALL, _INLINE_PATH_LOESCH):
         for m in muster.finditer(code):
             pfad = m.group(1) or m.group(2)
@@ -2273,11 +2042,7 @@ def _inline_code_gefaehrlich(code: str, kontext: _HookKontext) -> bool:
             teile = [m.group(1) or m.group(2) for m in re.finditer(r"'([^']*)'|\"([^\"]*)\"", m_liste.group(1))]
             if teile and _pruefe_argv([_ShellToken(t, einzelzitat=True) for t in teile], kontext):
                 return True
-        for m_str in re.finditer(
-            r"(?:system|popen|execsync|exec|run|call|check_call|check_output)\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")",
-            code,
-            re.IGNORECASE,
-        ):
+        for m_str in _INLINE_EXEC_STR.finditer(code):
             cmd_str = m_str.group(1) or m_str.group(2)
             if cmd_str and _befehl_zeile(cmd_str, kontext=kontext) is not None:
                 return True
@@ -2290,21 +2055,141 @@ def _ps_io_glied_gesperrt(
     cwd_unbekannt: bool,
     kontext: _HookKontext,
 ) -> bool:
-    """Prüft PowerShell-Methodenaufrufe wie ``[IO.File]::WriteAllText('.env', …)``."""
+    """Prüft PowerShell-Methodenaufrufe wie ``[IO.File]::WriteAllText('.env', …)`` nur am Zielpfad."""
     m = _PS_IO_AUFRUF.match(cmd_roh)
     if not m:
         return False
     methode = m.group(1).lower()
     innen = cmd_roh[m.end() :]
+    zitate = [z.group(1) or z.group(2) for z in re.finditer(r"'([^']*)'|\"([^\"]*)\"", innen)]
     if methode == "delete":
-        zitate = [z.group(1) or z.group(2) for z in re.finditer(r"'([^']*)'|\"([^\"]*)\"", innen)]
         if not zitate:
             return True
         return any(
             cwd_unbekannt or not _rm_pfad_erlaubt(z, einzelzitat=True, kontext=kontext, cwd_override=akt_cwd)
             for z in zitate
         )
-    return bool(_PFAD.search(innen))
+    pfad_args = zitate[:2] if methode in ("copy", "move", "replace") else zitate[:1]
+    return any(_ist_env_datei(z) for z in pfad_args)
+
+
+def _schreib_zielpfade(cmd_base: str, args: list[_ShellToken]) -> list[str]:
+    """Extrahiert echte Zielpfade aus Schreib-Befehlen (nie ``-Value``, nie ``sed``-Ersetzungstext)."""
+    if cmd_base in _PS_SCHREIB_CMDLETS or cmd_base in _PS_KOPIE_CMDLETS:
+        ist_kopie = cmd_base in _PS_KOPIE_CMDLETS
+        pfad_opts = frozenset({"-destination", "-dest"}) if ist_kopie else _PS_PFAD_OPTS
+        zielpfade: list[str] = []
+        pos: list[str] = []
+        i = 0
+        while i < len(args):
+            w = args[i].wert
+            if w.startswith("-"):
+                schalter, sep, val_in = w.partition(":")
+                sk = schalter.lower()
+                if sk in pfad_opts:
+                    if sep:
+                        if val_in:
+                            zielpfade.append(val_in)
+                        i += 1
+                    elif i + 1 < len(args):
+                        zielpfade.append(args[i + 1].wert)
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if sk in _PS_PFAD_OPTS or sk in _PS_WERT_OPTS:
+                    i += 1 if sep else 2
+                    continue
+                i += 1
+                continue
+            pos.append(w)
+            i += 1
+        if zielpfade:
+            return zielpfade
+        if not pos:
+            return []
+        return [pos[-1]] if (ist_kopie and len(pos) >= 2) else ([] if ist_kopie else [pos[0]])
+    if cmd_base == "tee":
+        return [t.wert for t in args if not t.wert.startswith("-")]
+    if cmd_base in ("cp", "copy", "mv", "move", "install"):
+        ziele: list[str] = []
+        pos = []
+        mit_wert = frozenset(
+            {"-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group"}
+        )
+        i = 0
+        while i < len(args):
+            w = args[i].wert
+            kl = w.lower()
+            if w == "--":
+                pos.extend(t.wert for t in args[i + 1 :])
+                break
+            if w in ("-t", "--target-directory") and i + 1 < len(args):
+                ziele.append(args[i + 1].wert)
+                i += 2
+                continue
+            if kl.startswith("--target-directory="):
+                ziele.append(w.split("=", 1)[1])
+                i += 1
+                continue
+            if w in mit_wert or kl in mit_wert:
+                i += 2
+                continue
+            if w.startswith("-") and w != "-":
+                i += 1
+                continue
+            pos.append(w)
+            i += 1
+        return ziele or ([pos[-1]] if len(pos) >= 2 else [])
+    if cmd_base in ("chmod", "chown"):
+        pos = [t.wert for t in args if not t.wert.startswith("-")]
+        return pos[1:]
+    if cmd_base == "sed":
+        hat_inplace = any(t.wert == "-i" or t.wert.startswith(("-i", "--in-place")) for t in args)
+        if not hat_inplace:
+            return []
+        hat_skript_flag = False
+        pos = []
+        i = 0
+        while i < len(args):
+            w = args[i].wert
+            kl = w.lower()
+            if w == "--":
+                pos.extend(t.wert for t in args[i + 1 :])
+                break
+            if w in ("-e", "-f") or kl in ("--expression", "--file"):
+                hat_skript_flag = True
+                i += 2
+                continue
+            if kl.startswith(("--expression=", "--file=")) or (w.startswith(("-e", "-f")) and len(w) > 2):
+                hat_skript_flag = True
+                i += 1
+                continue
+            if w.startswith("-") and w != "-":
+                i += 1
+                continue
+            pos.append(w)
+            i += 1
+        return pos if hat_skript_flag else pos[1:]
+    return []
+
+
+def _find_pfade(args: list[_ShellToken]) -> list[tuple[str, bool]]:
+    """Extrahiert Startpfade aus ``find``-Argumenten (inkl. Vorab-Optionen wie ``-L`` / ``-D``)."""
+    fk = 0
+    while fk < len(args):
+        w = args[fk].wert
+        if w in ("-H", "-L", "-P") or w.startswith("-O"):
+            fk += 1
+        elif w == "-D":
+            fk += 2
+        else:
+            break
+    pfade: list[tuple[str, bool]] = []
+    while fk < len(args) and not args[fk].wert.startswith("-") and args[fk].wert not in ("(", "!"):
+        pfade.append((args[fk].wert, args[fk].einzelzitat))
+        fk += 1
+    return pfade or [(".", False)]
 
 
 def _hook_glieder_pruefen(
@@ -2312,13 +2197,14 @@ def _hook_glieder_pruefen(
     kontext: _HookKontext,
     *,
     glieder_vorgabe: list[_ShellGlied] | None = None,
+    tolerant: bool = False,
 ) -> tuple[int | None, bool]:
-    """Strukturelle Shell-Prüfung im Hook-Modus: Normalisierer (Wrapper → Glieder → Handlung je Glied)."""
+    """Strukturelle Shell-Prüfung: Normalisierer (Wrapper → Glieder → Handlung je Glied)."""
     if glieder_vorgabe is not None:
         glieder, eingebettet = glieder_vorgabe, []
     else:
         try:
-            glieder, eingebettet = _zerlege_shell(befehl, powershell=kontext.powershell)
+            glieder, eingebettet = _zerlege_shell(befehl, powershell=kontext.powershell, tolerant=tolerant)
         except _ShellUnlesbar:
             return None, False
 
@@ -2345,15 +2231,16 @@ def _hook_glieder_pruefen(
             lokal=kontext.lokal,
             ssh_tiefe=kontext.ssh_tiefe,
             powershell=powershell,
+            verlauf=kontext.verlauf,
         )
 
     for glied_idx, glied in enumerate(glieder):
         zeile_nr = befehl.count("\n", 0, glied.start)
 
-        # 1. Ausgabe-Umleitungen auf Geheimnis-Dateien immer zuerst prüfen (auch bei ssh / bash -c).
+        # 1. Ausgabe-Umleitungen auf .env/.env.* immer zuerst prüfen (auch bei ssh / bash -c).
         for op, ziel in glied.umleitungen:
             ziel_aufg = _ersetze_lokale_vars(ziel, lokale_vars)
-            if ">" in op and _PFAD.search(ziel_aufg.lower()):
+            if ">" in op and _ist_env_datei(ziel_aufg):
                 return zeile_nr, True
 
         # Lokale Variablen aus demselben Befehl in nicht-einzelzitierten Tokens auflösen.
@@ -2385,8 +2272,7 @@ def _hook_glieder_pruefen(
             continue
 
         cmd_clean = cmd_roh.lstrip("\\")
-        cmd = _basisname(cmd_clean).lower()
-        cmd_base = cmd[:-4] if cmd.endswith(".exe") else cmd
+        cmd_base = _cmd_name(cmd_roh)
         args = tokens[idx + 1 :]
 
         if cmd_base == "export":
@@ -2411,8 +2297,10 @@ def _hook_glieder_pruefen(
                 cwd_unbekannt = True
             continue
 
-        # 3. SSH als Transport (Fern-Befehl rekursiv mit lokal=False)
+        # 3. SSH als Transport (im Verlauf immer gesperrt; im Hook Fern-Befehl mit lokal=False)
         if cmd_base == "ssh":
+            if kontext.verlauf:
+                return zeile_nr, True
             glied_aufg = _ShellGlied(
                 tokens=tokens,
                 umleitungen=glied.umleitungen,
@@ -2469,8 +2357,7 @@ def _hook_glieder_pruefen(
                 vor = glieder[glied_idx - 1]
                 v_idx = _befehl_anfang(vor.tokens)
                 if v_idx < len(vor.tokens):
-                    v_cmd = _basisname(vor.tokens[v_idx].wert.lstrip("\\")).lower()
-                    v_base = v_cmd[:-4] if v_cmd.endswith(".exe") else v_cmd
+                    v_base = _cmd_name(vor.tokens[v_idx].wert)
                     if v_base in ("curl", "wget"):
                         return zeile_nr, True
                     if v_base in ("echo", "printf"):
@@ -2502,8 +2389,7 @@ def _hook_glieder_pruefen(
                 opt = args[xj].wert
                 xj += 2 if opt in ("-n", "-L", "-P", "-I", "-d", "-a", "-E", "-s") else 1
             if xj < len(args):
-                x_cmd = _basisname(args[xj].wert.lstrip("\\")).lower()
-                x_base = x_cmd[:-4] if x_cmd.endswith(".exe") else x_cmd
+                x_base = _cmd_name(args[xj].wert)
                 x_args = args[xj + 1 :]
                 if x_base in _INTERAKTIV_SHELLS:
                     return zeile_nr, True
@@ -2519,26 +2405,13 @@ def _hook_glieder_pruefen(
                         v_idx = _befehl_anfang(vor.tokens)
                         if v_idx >= len(vor.tokens):
                             return zeile_nr, True
-                        v_base = _basisname(vor.tokens[v_idx].wert.lstrip("\\")).lower().removesuffix(".exe")
+                        v_base = _cmd_name(vor.tokens[v_idx].wert)
                         v_args = vor.tokens[v_idx + 1 :]
                         kandidaten: list[tuple[str, bool]] = []
                         if v_base in ("echo", "printf"):
                             kandidaten = [(t.wert, t.einzelzitat) for t in v_args if not t.wert.startswith("-")]
                         elif v_base == "find":
-                            fk = 0
-                            while fk < len(v_args) and (
-                                v_args[fk].wert in ("-H", "-L", "-P") or v_args[fk].wert.startswith("-O")
-                            ):
-                                fk += 1
-                            while (
-                                fk < len(v_args)
-                                and not v_args[fk].wert.startswith("-")
-                                and v_args[fk].wert not in ("(", "!")
-                            ):
-                                kandidaten.append((v_args[fk].wert, v_args[fk].einzelzitat))
-                                fk += 1
-                            if not kandidaten:
-                                kandidaten = [(".", False)]
+                            kandidaten = _find_pfade(v_args)
                         else:
                             return zeile_nr, True
                         if not kandidaten:
@@ -2575,7 +2448,7 @@ def _hook_glieder_pruefen(
                     s_tok = glieder[src_idx].tokens
                     s_i = _befehl_anfang(s_tok)
                     if s_i < len(s_tok):
-                        s_b = _basisname(s_tok[s_i].wert.lstrip("\\")).lower().removesuffix(".exe")
+                        s_b = _cmd_name(s_tok[s_i].wert)
                         if s_b in _PS_FILTER_BEFEHLE:
                             src_idx -= 1
                             continue
@@ -2584,7 +2457,7 @@ def _hook_glieder_pruefen(
                 v_idx = _befehl_anfang(vor.tokens)
                 if v_idx >= len(vor.tokens):
                     return zeile_nr, True
-                v_base = _basisname(vor.tokens[v_idx].wert.lstrip("\\")).lower().removesuffix(".exe")
+                v_base = _cmd_name(vor.tokens[v_idx].wert)
                 v_args = [
                     _ShellToken(_ersetze_lokale_vars(t.wert, lokale_vars), "$" in t.wert, False)
                     if not t.einzelzitat and lokale_vars and "$" in t.wert
@@ -2621,22 +2494,7 @@ def _hook_glieder_pruefen(
 
         # 8. find (inkl. Optionen vor Pfad wie ``find -L`` und ``-exec sh -c 'rm …'``)
         if cmd_base == "find":
-            fk = 0
-            while fk < len(args):
-                w = args[fk].wert
-                if w in ("-H", "-L", "-P") or w.startswith("-O"):
-                    fk += 1
-                    continue
-                if w == "-D":
-                    fk += 2
-                    continue
-                break
-            such_pfade: list[tuple[str, bool]] = []
-            while fk < len(args) and not args[fk].wert.startswith("-") and args[fk].wert not in ("(", "!"):
-                such_pfade.append((args[fk].wert, args[fk].einzelzitat))
-                fk += 1
-            if not such_pfade:
-                such_pfade = [(".", False)]
+            such_pfade = _find_pfade(args)
             arg_werte = [t.wert.lower() for t in args]
             hat_loesch = "-delete" in arg_werte
             for k, v in enumerate(arg_werte):
@@ -2651,7 +2509,7 @@ def _hook_glieder_pruefen(
                     s_idx = _befehl_anfang(sub_toks)
                     if s_idx >= len(sub_toks):
                         continue
-                    s_base = _basisname(sub_toks[s_idx].wert.lstrip("\\")).lower().removesuffix(".exe")
+                    s_base = _cmd_name(sub_toks[s_idx].wert)
                     if s_base in _LOESCH_BEFEHLE:
                         hat_loesch = True
                     elif s_base in _INTERAKTIV_SHELLS:
@@ -2721,18 +2579,7 @@ def _hook_glieder_pruefen(
             continue
 
         # 13. Deploy-, Cloud-, Konto- und Zahlungs-CLIs (Programm + Unterbefehl)
-        if cmd_base in (
-            "stripe",
-            "paypal",
-            "ansible-playbook",
-            "useradd",
-            "usermod",
-            "userdel",
-            "passwd",
-            "chpasswd",
-            "adduser",
-            "deluser",
-        ):
+        if cmd_base in _CLI_IMMER_GESPERRT:
             return zeile_nr, True
         cli_opt = _CLI_OPT_MIT_WERT.get(cmd_base, frozenset())
         sub1, rest1 = _naechster_unterbefehl(args, cli_opt)
@@ -2740,33 +2587,13 @@ def _hook_glieder_pruefen(
         if cmd_base in ("npm", "pnpm", "yarn"):
             if sub1 in ("deploy", "release", "publish") or (sub1 == "run" and sub2 in ("deploy", "release", "publish")):
                 return zeile_nr, True
-        elif cmd_base in ("vercel", "netlify", "fly", "flyctl"):
-            if sub1 == "deploy":
-                return zeile_nr, True
-        elif cmd_base == "twine" and sub1 == "upload":
-            return zeile_nr, True
-        elif cmd_base in ("poetry", "uv", "cargo") and sub1 == "publish":
-            return zeile_nr, True
-        elif cmd_base == "wrangler" and sub1 in ("deploy", "publish"):
-            return zeile_nr, True
-        elif cmd_base == "helm" and sub1 in ("upgrade", "install", "uninstall"):
-            return zeile_nr, True
-        elif cmd_base == "kubectl" and sub1 in ("apply", "delete", "rollout"):
-            return zeile_nr, True
-        elif cmd_base == "terraform" and sub1 in ("apply", "destroy"):
-            return zeile_nr, True
         elif cmd_base == "bw" and sub1:
             return zeile_nr, True
-        elif cmd_base == "op" and sub1 in ("read", "item", "signin", "inject", "account", "user", "vault", "document"):
+        elif cmd_base == "aws" and (
+            sub1 in ("iam", "secretsmanager", "sts", "organizations") or (sub1 == "s3" and sub2 == "rm")
+        ):
             return zeile_nr, True
-        elif cmd_base == "aws" and sub1:
-            if sub1 in ("iam", "secretsmanager", "sts", "organizations") or (sub1 == "s3" and sub2 == "rm"):
-                return zeile_nr, True
-        elif cmd_base == "gcloud" and sub1 in ("auth", "iam"):
-            return zeile_nr, True
-        elif cmd_base == "az" and sub1 in ("ad", "keyvault"):
-            return zeile_nr, True
-        elif cmd_base == "vault" and sub1 in ("kv", "write", "delete", "auth"):
+        elif sub1 in _CLI_SUB_GESPERRT.get(cmd_base, ()):
             return zeile_nr, True
 
         if cmd_base in _DEPLOY_PROD_BEFEHLE and any(t.wert.lower() in ("--prod", "--production") for t in args):
@@ -2780,66 +2607,80 @@ def _hook_glieder_pruefen(
             for op, ziel in glied.umleitungen:
                 if op == "<<<":
                     code_stuecke.append(_ersetze_lokale_vars(ziel, lokale_vars))
+            hat_inline_flag = False
             for k, tok in enumerate(args):
                 w = tok.wert
                 if ist_py:
                     if w == "-c" and k + 1 < len(args):
                         code_stuecke.append(args[k + 1].wert)
+                        hat_inline_flag = True
                         break
                     if w.startswith("-c") and len(w) > 2:
                         code_stuecke.append(w[2:])
+                        hat_inline_flag = True
                         break
                 else:
                     if w in ("-e", "--eval", "-p", "--print") and k + 1 < len(args):
                         code_stuecke.append(args[k + 1].wert)
+                        hat_inline_flag = True
                         break
-                    if w.startswith("-e") and len(w) > 2:
+                    if w.startswith(("-e", "-p")) and not w.startswith("--") and len(w) > 2:
                         code_stuecke.append(w[2:])
+                        hat_inline_flag = True
                         break
             if any(_inline_code_gefaehrlich(c, sub_ctx) for c in code_stuecke):
                 return zeile_nr, True
+            if hat_inline_flag or code_stuecke:
+                continue
 
-        # 15. Deploy-Skripte (nur als expliziter Skript-Aufruf oder Runner-Ziel, Wortgrenzen)
+        # 15. Deploy-Skripte (nur als expliziter Skript-Aufruf oder Runner-Ziel, Optionen mit Wert überspringen)
         if _ist_deploy_skript_arg(cmd_clean, nur_skriptpfad=True):
             return zeile_nr, True
         if cmd_base in _DEPLOY_RUNNER or ist_py:
-            for k, tok in enumerate(args):
-                w = tok.wert
+            runner_opts = _RUNNER_OPT_MIT_WERT.get("python" if ist_py else cmd_base, frozenset())
+            k = 0
+            while k < len(args):
+                w = args[k].wert
+                if w == "--":
+                    k += 1
+                    break
                 if w == "-m" and ist_py and k + 1 < len(args):
                     if _ist_deploy_skript_arg(args[k + 1].wert):
                         return zeile_nr, True
+                    k = len(args)
                     break
+                if w in runner_opts or w.lower() in runner_opts:
+                    k += 2
+                    continue
                 if w.startswith("-"):
+                    k += 1
+                    continue
+                if cmd_base == "make":
+                    if "=" not in w and _ist_deploy_skript_arg(w):
+                        return zeile_nr, True
+                    k += 1
                     continue
                 if _ist_deploy_skript_arg(w):
                     return zeile_nr, True
                 break
 
-        # 16. Geheimnis-Dateien schreiben (und auf fremdem Host auch lesen) + PowerShell [IO.File]::…
+        # 16. Geheimnis-Dateien (.env / .env.*) schreiben (und fern/Verlauf auch lesen) + PowerShell [IO.File]::…
         if _ps_io_glied_gesperrt(cmd_roh, glied_cwd, glied_unbekannt, kontext):
             return zeile_nr, True
         if cmd_base == "dd":
             for tok in args:
                 kl = tok.wert.lower()
-                if kl.startswith("of=") and _PFAD.search(kl[3:]):
+                if kl.startswith("of=") and _ist_env_datei(tok.wert[3:]):
                     return zeile_nr, True
-                if not kontext.lokal and kl.startswith("if=") and _PFAD.search(kl[3:]):
+                if (not kontext.lokal or kontext.verlauf) and kl.startswith("if=") and _ist_env_datei(tok.wert[3:]):
                     return zeile_nr, True
             continue
         if cmd_base in _SCHREIB_BEFEHLE_PFAD:
-            for tok in args:
-                w = tok.wert
-                pruef_w = w.split(":", 1)[1] if w.startswith("-") and ":" in w else w
-                if _PFAD.search(pruef_w.lower()):
-                    return zeile_nr, True
-            continue
-        if cmd_base == "sed":
-            hat_inplace = any(t.wert == "-i" or t.wert.startswith(("-i", "--in-place")) for t in args)
-            if hat_inplace and any(_PFAD.search(t.wert.lower()) for t in args if not t.wert.startswith("-")):
+            if any(_ist_env_datei(p) for p in _schreib_zielpfade(cmd_base, args)):
                 return zeile_nr, True
             continue
-        if not kontext.lokal and cmd_base in _LESE_BEFEHLE_FERN_PFAD:
-            if any(_PFAD.search(t.wert.lower()) for t in args):
+        if (not kontext.lokal or kontext.verlauf) and cmd_base in _LESE_BEFEHLE_FERN_PFAD:
+            if any(_ist_env_datei(t.wert) for t in args if not t.wert.startswith("-")):
                 return zeile_nr, True
             continue
 
@@ -2857,28 +2698,6 @@ def _hook_glieder_pruefen(
             continue
 
     return None, True
-
-
-def _rm_treffer(b: str, kontext: _HookKontext | None = None) -> re.Match[str] | None:
-    for m in _RM.finditer(b):
-        argumente = _rm_argumente(m.group(1))
-        schalter: list[str] = []
-        pfade: list[tuple[str, bool]] = []
-        ende_opt = False
-        for text, einzel in argumente:
-            if not ende_opt and text == "--":
-                ende_opt = True
-                continue
-            if not ende_opt and text.startswith("-") and text != "-":
-                schalter.append(text)
-            else:
-                pfade.append((text, einzel))
-        if not any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*|--recursive", s) for s in schalter):
-            continue
-        for pfad, einzel in pfade:
-            if not _rm_pfad_erlaubt(pfad, einzelzitat=einzel, kontext=kontext):
-                return m
-    return None
 
 
 def _aktueller_git_zweig(ordner: Path) -> str | None:
@@ -2911,211 +2730,16 @@ def _ist_eigener_ticket_zweig(zweig: str | None, ticket: str | None) -> bool:
     return bool(treffer and treffer.group(2) == ticket)
 
 
-def _push_ziel_ordner(befehl_orig: str, basis: Path) -> list[tuple[Path, bool]]:
-    """Für jeden ``git push`` in ``befehl_orig``: ``(arbeits_ordner, hat_config_override)``."""
-    try:
-        glieder, _ = _zerlege_shell(befehl_orig)
-    except _ShellUnlesbar:
-        return []
-    ordner = basis
-    treffer: list[tuple[Path, bool]] = []
-    for glied in glieder:
-        idx = _befehl_anfang(glied.tokens)
-        if idx >= len(glied.tokens):
-            continue
-        cmd = _basisname(glied.tokens[idx].wert).lower()
-        args = glied.tokens[idx + 1 :]
-        if cmd == "cd":
-            ziel = args[1].wert if len(args) >= 2 and args[0].wert == "--" else (args[0].wert if args else "")
-            if not ziel:
-                heim = _heim_kandidaten()
-                if heim:
-                    ordner = Path(heim[0])
-            elif not ziel.startswith("-"):
-                ordner = (ordner / Path(ziel).expanduser()).resolve()
-        elif cmd == "git":
-            push_ordner = ordner
-            hat_cfg = False
-            i = 0
-            while i < len(args) and args[i].wert.startswith("-"):
-                w = args[i].wert
-                if w == "-C" and i + 1 < len(args):
-                    push_ordner = (push_ordner / Path(args[i + 1].wert).expanduser()).resolve()
-                    i += 2
-                    continue
-                if w.startswith("-C") and len(w) > 2:
-                    push_ordner = (push_ordner / Path(w[2:]).expanduser()).resolve()
-                    i += 1
-                    continue
-                if w in ("-c", "--config-env") or w.startswith(("-c", "--config-env=")):
-                    hat_cfg = True
-                if w in _GIT_GLOBAL_MIT_WERT:
-                    i += 2
-                else:
-                    i += 1
-            if i < len(args) and args[i].wert == "push":
-                treffer.append((push_ordner, hat_cfg))
-    return treffer
-
-
-def _push_treffer(b: str, b_orig: str = "", kontext: _HookKontext | None = None) -> re.Match[str] | None:
-    """Jeder ``git push`` außer einem ausdrücklichen Push auf ``ticket/`` oder ``wip/`` (#383)
-    sowie im Hook (#1031) einem bloßen ``git push`` ohne Force auf dem eigenen Ticket-/WIP-Zweig.
-
-    Lösch- oder Sammel-Schalter (``--all``/``--mirror``/``--tags``/``--delete``/``-d``),
-    ``:ref`` (löschen), ``+ref`` (erzwingen) und jedes fremde Ziel (inkl. ``main``/``master``)
-    bleiben Klasse 2.
-    """
-    ordner_infos = (
-        _push_ziel_ordner(b_orig, kontext.cwd or Path.cwd()) if kontext is not None and kontext.lokal and b_orig else []
-    )
-    for nr, m in enumerate(_PUSH.finditer(b)):
-        teile = re.split(r"\s+\d*[<>]", m.group(1))[0].split()  # Umleitung „2>…“ gehört nicht dazu
-        flags: list[str] = []
-        rest: list[str] = []
-        ende_opt = False
-        ueberspringen = False
-        for t in teile:
-            if ueberspringen:
-                ueberspringen = False
-                continue
-            if not ende_opt and t == "--":
-                ende_opt = True
-                continue
-            if not ende_opt and t.startswith("-"):
-                flags.append(t)
-                if t in _GIT_PUSH_MIT_WERT:
-                    ueberspringen = True
-            else:
-                rest.append(t)
-        if any(re.fullmatch(r"--(?:all|mirror|tags|delete)|-[a-z]*d[a-z]*", t) for t in flags):
-            return m
-        if len(rest) < 2:
-            if kontext is None or not kontext.lokal or not kontext.ticket:
-                return m
-            if any(
-                re.fullmatch(
-                    r"-[a-z]*f[a-z]*|--force|--force-with-lease(?:=.*)?|--force-if-includes"
-                    r"|--prune|--(?:repo|receive-pack|exec|upload-pack)(?:=.*)?",
-                    t,
-                )
-                for t in flags
-            ):
-                return m
-            if len(rest) == 1 and (rest[0].startswith("-") or any(z in rest[0] for z in (":", "+", "/", ".."))):
-                return m
-            if nr < len(ordner_infos):
-                repo_ordner, hat_cfg = ordner_infos[nr]
-                if hat_cfg:
-                    return m
-            else:
-                if re.search(r"(?:^|\s)(?:-c\b|--config-env\b)", b_orig):
-                    return m
-                repo_ordner = kontext.cwd or Path.cwd()
-            zweig = kontext.zweig if kontext.zweig is not None else _aktueller_git_zweig(repo_ordner)
-            if _ist_eigener_ticket_zweig(zweig, kontext.ticket):
-                continue
-            return m
-        ziele_roh = rest[1:]
-        if any(z.startswith((":", "+")) for z in ziele_roh):
-            return m
-        ziele = [z.rpartition(":")[2] for z in ziele_roh]
-        if not ziele or not all(".." not in z and _EIGENER_ZIEL.fullmatch(z) for z in ziele):
-            return m
-    return None
-
-
 def _befehl_zeile(befehl: str, *, kontext: _HookKontext | None = None) -> str | None:
-    """Zeile von ``befehl`` mit Klasse-2-Handlung (siehe :func:`handlung_klasse_2`)."""
+    """Zeile von ``befehl`` mit Klasse-2-Handlung (strukturell: Programm + Unterbefehl/Schalter + Ziel)."""
+    ctx = kontext or _HookKontext(cwd=None, ticket=None, zweig=None, lokal=True, ssh_tiefe=0, verlauf=True)
     zeilen = befehl.splitlines() or [befehl]
-    if kontext is not None:
-        glied_zeile, glied_zerlegt = _hook_glieder_pruefen(befehl, kontext)
-        if glied_zerlegt:
-            if glied_zeile is None:
-                return None
-            return zeilen[min(glied_zeile, len(zeilen) - 1)]
-        # Sicherer Rückfall bei unlesbarem Shell-Befehl (z. B. offenes Zitat):
-        nr_fb: list[int] = []
-        if m_ssh := _SSH_WORT.search(befehl):
-            nr_fb.append(befehl.count("\n", 0, m_ssh.start()))
-        roh_fb = befehl.lower()
-        ohne_fb = _ohne_zitate(roh_fb)
-        if m := _BEFEHL_HOOK.search(ohne_fb):
-            nr_fb.append(ohne_fb.count("\n", 0, m.end()))
-        for m in _DEPLOY_AUFRUF.finditer(ohne_fb):
-            skript = m.group("skript")
-            if not _ist_staging_nur(skript) and not _ist_test_pfad(skript) and "=" not in skript:
-                nr_fb.append(ohne_fb.count("\n", 0, m.start("skript")))
-                break
-        for m in _DEPLOY_DYNAMISCH.finditer(ohne_fb):
-            skript = m.group("skript")
-            if not _ist_staging_nur(skript) and not _ist_test_pfad(skript):
-                nr_fb.append(ohne_fb.count("\n", 0, m.start("skript")))
-                break
-        if m := _push_treffer(ohne_fb, befehl, kontext=kontext):
-            nr_fb.append(ohne_fb.count("\n", 0, m.end()))
-        if m := _rm_treffer(befehl, kontext=kontext):
-            nr_fb.append(befehl.count("\n", 0, m.end()))
-        if not nr_fb:
-            return None
-        return zeilen[min(min(nr_fb), len(zeilen) - 1)]
-
-    nr: list[int] = []
-    roh = befehl.lower()
-    ohne = _ohne_zitate(roh)
-    offen = re.sub(r"['\"]", " ", roh)  # Inhalte bleiben, nur die Zeichen fallen
-    # Beide Sichten behalten die Zeilen-Umbrüche: Zeilen-Nummer = Umbrüche vor dem Treffer.
-    if m := _BEFEHL.search(ohne):
-        nr.append(ohne.count("\n", 0, m.end()))
-    for m in _DEPLOY_AUFRUF.finditer(ohne):
-        skript = m.group("skript")
-        if not _ist_staging_nur(skript) and not _ist_test_pfad(skript) and "=" not in skript:
-            nr.append(ohne.count("\n", 0, m.start("skript")))
-            break
-    for m in _DEPLOY_DYNAMISCH.finditer(ohne):
-        skript = m.group("skript")
-        if not _ist_staging_nur(skript) and not _ist_test_pfad(skript):
-            nr.append(ohne.count("\n", 0, m.start("skript")))
-            break
-    if m := _push_treffer(ohne, befehl, kontext=None):
-        nr.append(ohne.count("\n", 0, m.end()))
-    for m in _DEPLOY_SKRIPT.finditer(roh):
-        if not _ist_staging_nur(m.group(0)) and not _ist_test_pfad(m.group(0)):
-            nr.append(roh.count("\n", 0, m.end()))
-            break
-    for h in _HEREDOC.finditer(roh):
-        heredoc = re.sub(r"['\"]", " ", h.group(3))
-        if m := _BEFEHL.search(heredoc) or _push_treffer(heredoc):
-            nr.append(roh.count("\n", 0, h.start(3) + m.end()))
-            break
-    if m := _rm_treffer(befehl, kontext=None):
-        nr.append(befehl.count("\n", 0, m.end()))
-    if m := _SQL.search(offen):
-        nr.append(offen.count("\n", 0, m.end()))
-    if not nr:
+    glied_zeile, glied_zerlegt = _hook_glieder_pruefen(befehl, ctx)
+    if not glied_zerlegt:
+        glied_zeile, _ = _hook_glieder_pruefen(befehl, ctx, tolerant=True)
+    if glied_zeile is None:
         return None
-    return zeilen[min(min(nr), len(zeilen) - 1)]
-
-
-# --- Werkzeuge und Pfade ---------------------------------------------------------------------
-
-_WERKZEUG = re.compile(
-    r"^mcp__.*(?:purchase|buy|order|renew|pay|billing|charge|invoice|refund|subscri|cancel|transfer"
-    r"|delete|remove|destroy|deploy|publish|release|create_?phone|outbound_?call|send|ssh|remote"
-    r"|account|password|secret|credential|rotate_?key|grant|revoke|invite|ban_?user|create_?user"
-    r"|update_?user|modify_?user)"
-)
-_PFAD = re.compile(
-    _ENV
-    + r"|(?:^|[\\/\s='\"])(?:id_(?:rsa|ed25519|ecdsa|dsa)|authorized_keys|\.npmrc|\.pypirc|\.netrc|\.pgpass"
-    + r"|\.?htpasswd|kubeconfig|\.dockercfg)(?=$|[\\/\s'\"])"
-    + r"|(?:^|[\\/\s='\"])[^\\/\s'\"]+\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|gpg|age)(?=$|[\s'\"])"
-    + r"|(?:^|[\\/\s='\"])(?![^\\/\s'\"]*(?:example|sample|template))[^\\/\s'\"]*(?:secret|credential)"
-    + r"[^\\/\s'\"]*\.(?:json|ya?ml|toml|ini|cfg|conf|properties|xml|ipynb)(?=$|[\s'\"])"
-    + r"|(?:^|[\\/\s='\"])(?![^\\/\s'\"]*(?:example|sample|template))[^\\/.\s'\"]*(?:secret|credential)"
-    + r"[^\\/.\s'\"]*(?=$|[\s'\"])",
-    re.IGNORECASE,
-)
+    return zeilen[min(glied_zeile, len(zeilen) - 1)]
 
 
 def _ziel_text(ziel: str, n: str | int) -> str:

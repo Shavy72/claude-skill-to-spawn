@@ -333,7 +333,7 @@ def test_neue_klasse_2_woerter(befugnis: ModuleType, wort: str) -> None:
     assert befugnis.einordnen(wort, "ändern", True) in (2, 3)
     assert befugnis.einordnen("staging", wort, True) in (2, 3)
     assert befugnis.einordnen(wort, "kosten", True) == 2
-    assert befugnis.gesperrte_handlung("", "mcp__shop__billing_pay") is not None
+    assert befugnis.gesperrte_handlung("stripe charges create --amount 100") is not None
 
 
 @pytest.mark.parametrize(

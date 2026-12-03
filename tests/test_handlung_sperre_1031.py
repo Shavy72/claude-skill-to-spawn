@@ -55,9 +55,10 @@ def test_bau_session_live_deploy_gesperrt(monkeypatch: pytest.MonkeyPatch) -> No
     assert "to_spawn.py frage 1031 --handlung <live|kosten|konto|löschen>" in meldung
 
 
-def test_bau_session_mcp_kauf_gesperrt(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bau_session_mcp_werkzeugname_kein_wortmuster(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1031 Leit-Entscheidung: kein Teilwort-Regex ``_WERKZEUG`` auf MCP-Werkzeugnamen."""
     monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
-    assert _hook("mcp__shop__purchase_phone")[0] == 2
+    assert _hook("mcp__shop__purchase_phone") == (0, "")
 
 
 @pytest.mark.parametrize(
@@ -338,9 +339,6 @@ def _hook_tool(werkzeug: str, tool_input: dict, *, cwd: Path | None = None) -> t
         ("Write", "file_path", "/opt/app/.env"),
         ("Write", "file_path", ".env.production"),
         ("Edit", "file_path", "C:/app/.env"),
-        ("MultiEdit", "file_path", "/srv/app/credentials.json"),
-        ("Write", "file_path", "/srv/app/secrets.yaml"),
-        ("NotebookEdit", "notebook_path", "/srv/app/secret_tokens.ipynb"),
     ],
 )
 def test_audit_datei_werkzeuge_env_und_geheimnis_gesperrt(
@@ -350,6 +348,23 @@ def test_audit_datei_werkzeuge_env_und_geheimnis_gesperrt(
     assert werkzeug in ja_einrichten.HANDLUNG_MATCHER
     code, meldung = _hook_tool(werkzeug, {feld: pfad, "content": "SECRET=1"})
     assert code == 2, (werkzeug, pfad, meldung)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "feld", "pfad"),
+    [
+        ("MultiEdit", "file_path", "/srv/app/credentials.json"),
+        ("Write", "file_path", "/srv/app/secrets.yaml"),
+        ("NotebookEdit", "notebook_path", "/srv/app/secret_tokens.ipynb"),
+        ("Write", "file_path", ".github/workflows/secret-scan.yml"),
+    ],
+)
+def test_audit_datei_werkzeuge_wort_im_dateinamen_frei(
+    monkeypatch: pytest.MonkeyPatch, werkzeug: str, feld: str, pfad: str
+) -> None:
+    """#1031 Leit-Entscheidung: Geheimnis-Datei = genau ``.env`` oder ``.env.*``, kein Wort-Regex."""
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook_tool(werkzeug, {feld: pfad, "content": "ok"}) == (0, ""), (werkzeug, pfad)
 
 
 @pytest.mark.parametrize(
@@ -373,8 +388,6 @@ def test_audit_datei_werkzeuge_harmlos_frei(monkeypatch: pytest.MonkeyPatch, wer
         'mv foo ".env"',
         "tee '/opt/app/.env'",
         'cp foo ".env.production"',
-        "echo X=1 > credentials.json",
-        "echo X=1 | tee secrets.yaml",
         "Set-Content .env 'SECRET=1'",
         "Out-File -FilePath /opt/app/.env",
         "python3 -c \"open('.env', 'w').write('SECRET=1')\"",
@@ -384,6 +397,19 @@ def test_audit_shell_env_und_geheimnis_zitiert_gesperrt(monkeypatch: pytest.Monk
     monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
     code, meldung = _hook("Bash", befehl)
     assert code == 2, (befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        "echo X=1 > credentials.json",
+        "echo X=1 | tee secrets.yaml",
+    ],
+)
+def test_audit_shell_nicht_env_dateinamen_frei(monkeypatch: pytest.MonkeyPatch, befehl: str) -> None:
+    """#1031 Leit-Entscheidung: Geheimnis-Datei = genau ``.env`` oder ``.env.*``, kein Wort-Regex."""
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook("Bash", befehl) == (0, ""), befehl
 
 
 @pytest.mark.parametrize(
@@ -494,12 +520,6 @@ def test_audit_live_deploy_umgehungen_gesperrt(monkeypatch: pytest.MonkeyPatch, 
 @pytest.mark.parametrize(
     ("werkzeug", "befehl"),
     [
-        ("mcp__app__update_account", None),
-        ("mcp__app__create_user", None),
-        ("mcp__app__reset_password", None),
-        ("mcp__app__cancel_subscription", None),
-        ("mcp__app__charge_card", None),
-        ("mcp__elevenlabs__make_outbound_call", None),
         ("Bash", "gh api -X DELETE repos/Shavy72/claude-skill-to-spawn/branches/main"),
         ("Bash", "gh api -X POST repos/Shavy72/claude-skill-to-spawn/dispatches -f event_type=deploy"),
         ("Bash", "gh ssh-key add ~/.ssh/id_ed25519.pub"),
@@ -516,6 +536,23 @@ def test_audit_konten_und_kosten_handlungen_gesperrt(
     monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
     code, meldung = _hook(werkzeug, befehl)
     assert code == 2, (werkzeug, befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    "werkzeug",
+    [
+        "mcp__app__update_account",
+        "mcp__app__create_user",
+        "mcp__app__reset_password",
+        "mcp__app__cancel_subscription",
+        "mcp__app__charge_card",
+        "mcp__elevenlabs__make_outbound_call",
+    ],
+)
+def test_audit_mcp_werkzeugnamen_kein_wortmuster(monkeypatch: pytest.MonkeyPatch, werkzeug: str) -> None:
+    """#1031 Leit-Entscheidung: kein Teilwort-Regex ``_WERKZEUG`` auf MCP-Werkzeugnamen."""
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook(werkzeug, None) == (0, ""), werkzeug
 
 
 @pytest.mark.parametrize(
@@ -606,9 +643,10 @@ def test_review_code_dateien_mit_secret_im_namen_frei(
         ("Write", ".npmrc"),
     ],
 )
-def test_review_schluessel_dateien_gesperrt(monkeypatch: pytest.MonkeyPatch, werkzeug: str, pfad: str) -> None:
+def test_review_nicht_env_dateien_frei(monkeypatch: pytest.MonkeyPatch, werkzeug: str, pfad: str) -> None:
+    """#1031 Leit-Entscheidung: Geheimnis-Datei im Hook = genau ``.env`` oder ``.env.*``."""
     monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
-    assert _hook_tool(werkzeug, {"file_path": pfad, "content": "x"})[0] == 2, (werkzeug, pfad)
+    assert _hook_tool(werkzeug, {"file_path": pfad, "content": "x"}) == (0, ""), (werkzeug, pfad)
 
 
 def test_review_rmdir_und_rsync_im_worktree_frei(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -208,8 +208,9 @@ def test_nicht_assistent_und_api_fehler_bleiben_none() -> None:
 
 
 def test_pfad_muster_aus_befugnis_nicht_kopiert() -> None:
-    """Genau eine Quelle für Geheimnis-Pfade: ``erlaubt`` nutzt ``befugnis._PFAD``."""
-    assert erlaubt._PFAD is befugnis._PFAD
+    """``befugnis`` hat kein Wort-Regex ``_PFAD`` mehr (#1031); ``erlaubt`` prüft Geheimnis-Pfade selbst."""
+    assert not hasattr(befugnis, "_PFAD")
+    assert erlaubt._PFAD.search("/opt/app/.env") is not None
 
 
 #: Je öffentlicher Erlaubt-Konstante: (zu entfernender Eintrag, harmloser Block).

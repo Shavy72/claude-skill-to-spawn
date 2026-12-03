@@ -145,7 +145,7 @@ def test_text_ist_klasse_3(text: str) -> None:
 
 
 def test_werkzeug_und_pfad() -> None:
-    assert h(werkzeuge=["mcp__x__purchase_phone"]) == f"{befugnis.HANDLUNG_KOPF} mcp__x__purchase_phone"
+    assert h(werkzeuge=["mcp__x__purchase_phone"]) is None
     assert h(werkzeuge=["mcp__x__list_phones", "Read", "Bash"]) is None
     assert h(pfade=["/opt/app/.env"]) == f"{befugnis.HANDLUNG_KOPF} /opt/app/.env"
     assert h(pfade=["/wt/x/to_spawn/befugnis.py", "/wt/x/.env.example"]) is None
