@@ -809,8 +809,6 @@ def frage_kurz(frage: str, grenze: int = FRAGE_MAX) -> str:
     return frage if len(frage) <= grenze else "…" + frage[len(frage) - grenze + 1 :]
 
 
-
-
 def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str, str]:
     """(Frage, bis) im Fenster ``ziel`` (#372); ohne Ziel/lesbares Pane/Frage ``("", "")``.
 

@@ -333,6 +333,7 @@ _SHELL_SCHLUESSEL = frozenset({"if", "then", "else", "elif", "do", "while", "unt
 _BEFEHL_PRAEFIXE = frozenset({"sudo", "exec", "nohup", "env", "time", "command", "nice", "stdbuf", "setsid"})
 _PRAEFIX_MIT_WERT = frozenset({"-u", "-g", "-C", "-n", "-i", "-o", "-e", "-k", "-s", "--signal", "--kill-after"})
 _INTERAKTIV_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"})
+_POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
 _ZUWEISUNG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _GIT_GLOBAL_MIT_WERT = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
@@ -765,7 +766,7 @@ def _ssh_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | None, str]:
             if not _ssh_glied_pruefen(glied, idx, kontext):
                 return befehl.count("\n", 0, glied.start), befehl
             entfernen.append((glied.start, glied.ende))
-        elif name in ("bash", "sh", "zsh", "dash"):
+        elif name in _POSIX_SHELLS:
             innen_tok = _shell_c_argument(glied.tokens[idx + 1 :])
             if innen_tok is not None and _SSH_WORT.search(innen_tok.wert):
                 if _befehl_zeile(innen_tok.wert, kontext=kontext) is not None:
@@ -859,7 +860,10 @@ def _kanon_pfad(pfad: str, cwd: Path | None = None, *, real: bool = False) -> st
     s = pfad.strip().replace("\\", "/")
     if not s:
         return None
-    if real:
+    if sys.platform == "win32" and (msys := re.fullmatch(r"/([a-zA-Z])(/.*)?", s)):
+        s = f"{msys.group(1).upper()}:{msys.group(2) or '/'}"
+    ist_posix_ohne_lw = s.startswith("/")
+    if real and not (sys.platform == "win32" and ist_posix_ohne_lw):
         p_obj = Path(s)
         if not p_obj.is_absolute() and cwd is not None:
             p_obj = cwd / p_obj
@@ -874,8 +878,6 @@ def _kanon_pfad(pfad: str, cwd: Path | None = None, *, real: bool = False) -> st
             if cur.exists() and rest_teile:
                 basis = os.path.realpath(cur).replace("\\", "/").rstrip("/")
                 s = basis + "/" + "/".join(reversed(rest_teile))
-    if sys.platform == "win32" and (msys := re.fullmatch(r"/([a-zA-Z])(/.*)?", s)):
-        s = f"{msys.group(1).upper()}:{msys.group(2) or '/'}"
     if laufwerk := re.match(r"^([a-zA-Z]):(?:/(.*))?$", s):
         rest = posixpath.normpath("/" + (laufwerk.group(2) or ""))
         return f"{laufwerk.group(1).lower()}:{rest.lower()}"
@@ -1069,9 +1071,12 @@ def _rm_pfad_erlaubt(pfad: str, *, einzelzitat: bool, kontext: _HookKontext | No
     ziel_real = _kanon_pfad(aufgeloest, cwd, real=True)
     if ziel_lex is None:
         return False
+    wurzeln = _erlaubte_rm_wurzeln(kontext)
+    wurzel_menge = {w.rstrip("/") for w in wurzeln}
+    if ziel_lex.rstrip("/") in wurzel_menge or (ziel_real is not None and ziel_real.rstrip("/") in wurzel_menge):
+        return False
     if _RM_ERLAUBT.match(ziel_lex):
         return True
-    wurzeln = _erlaubte_rm_wurzeln(kontext)
     if any(_ist_unterhalb(ziel_lex, w) for w in wurzeln):
         # Symlink-Ausbruch abfangen, falls ein übergeordneter Teil existiert und nach außen zeigt.
         if ziel_real is not None and ziel_real != ziel_lex:

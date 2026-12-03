@@ -193,9 +193,7 @@ def test_start_text_nennt_handlungen_aus_tabelle(befugnis: ModuleType) -> None:
         ("vps live", "anlegen", 3),
     ],
 )
-def test_klasse_2_nur_exakter_treffer_in_ziel_und_art(
-    befugnis: ModuleType, ziel: str, art: str, klasse: int
-) -> None:
+def test_klasse_2_nur_exakter_treffer_in_ziel_und_art(befugnis: ModuleType, ziel: str, art: str, klasse: int) -> None:
     assert befugnis.einordnen(ziel, art, True) == klasse
 
 

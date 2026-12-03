@@ -52,9 +52,7 @@ def sperre_eintragen(claude_dir: Path, python: str, cli: Path = CLI, zeit: str |
 
 def handlung_sperre_eintragen(claude_dir: Path, python: str, cli: Path = CLI, zeit: str | None = None) -> bool:
     """Handlungs-Sperre (#1031) eintragen. True = geschrieben, False = stand schon drin."""
-    return _eintragen(
-        claude_dir, python, cli, hooks.HANDLUNG_SPERRE_HOOK, _ist_handlung_sperre, HANDLUNG_MATCHER, zeit
-    )
+    return _eintragen(claude_dir, python, cli, hooks.HANDLUNG_SPERRE_HOOK, _ist_handlung_sperre, HANDLUNG_MATCHER, zeit)
 
 
 def _eintragen(

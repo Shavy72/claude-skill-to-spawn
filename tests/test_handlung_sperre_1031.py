@@ -281,6 +281,15 @@ def test_rm_rf_ausserhalb_temp_oder_worktree_gesperrt(monkeypatch: pytest.Monkey
     monkeypatch.setenv("TO_SPAWN_LOG_REPO", "/srv/worktrees/wt-1031")
     monkeypatch.delenv("UNBEKANNT_1031", raising=False)
 
+    # Auch wenn TMPDIR selbst unter /tmp liegt (z. B. pytest tmp_path auf Linux), bleibt die Wurzel gesperrt.
+    assert _hook("Bash", "rm -rf $TMPDIR", cwd=wt)[0] == 2
+    assert _hook("Bash", "rm -rf $TMPDIR/", cwd=wt)[0] == 2
+
+    # Außerhalb von /tmp liegender Temp-Ordner: Wurzel selbst und Ausbruch per .. sind gesperrt.
+    monkeypatch.setenv("TMPDIR", "/srv/tmp-bau")
+    monkeypatch.setenv("TEMP", "/srv/tmp-bau")
+    monkeypatch.setenv("TMP", "/srv/tmp-bau")
+
     gesperrt = [
         "rm -rf /opt/app",
         "rm -rf $TMPDIR",
