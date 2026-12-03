@@ -232,6 +232,7 @@ def gesperrte_handlung(
     befehl: str = "",
     werkzeug: str = "",
     *,
+    pfade: Iterable[str] = (),
     cwd: Path | str | None = None,
     ticket: str | None = None,
     zweig: str | None = None,
@@ -240,8 +241,10 @@ def gesperrte_handlung(
     basis = Path(cwd) if cwd is not None else Path.cwd()
     eigen = ticket.strip() if isinstance(ticket, str) else os.environ.get("TO_SPAWN_TICKET", "").strip()
     kontext = _HookKontext(cwd=basis, ticket=eigen or None, zweig=zweig, lokal=True, ssh_tiefe=0)
-    zeile = _erste([befehl], lambda b: _befehl_zeile(b, kontext=kontext)) or _erste(
-        [werkzeug], lambda w: w if _WERKZEUG.search(w.lower()) else None
+    zeile = (
+        _erste([befehl], lambda b: _befehl_zeile(b, kontext=kontext))
+        or _erste([werkzeug], lambda w: w if _WERKZEUG.search(w.lower()) else None)
+        or _erste(pfade, lambda p: p if _PFAD.search(p.lower()) else None)
     )
     if zeile is None:
         return None
@@ -263,7 +266,10 @@ def _erste(werte: Iterable[str], finde: Callable[[str], str | None]) -> str | No
 _ZITAT = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 #: Inhalt in Anführungszeichen direkt dahinter wird ausgeführt, bleibt also drin.
 _DURCHREICHEN = re.compile(
-    r"(?:\b(?:bash|sh|zsh|su)\s+(?:-\S+\s+)*-\w*c|\beval|\bssh\b[^;&|\n]*|\bxargs(?:\s+-\S+)*"
+    r"(?:\b(?:bash|sh|zsh|su)\s+(?:-\S+\s+)*-\w*c"
+    r"|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\S+\s+)*-(?:c|command)"
+    r"|\bcmd(?:\.exe)?\s+(?:-\S+\s+|/\S+\s+)*/c"
+    r"|\beval|\bssh\b[^;&|\n]*|\bxargs(?:\s+-\S+)*"
     r"|\btimeout\s+(?:-\S+\s+)*\S+|\bwatch(?:\s+-\S+)*)\s*$"
 )
 _ENV = r"\.env(?!\.(?:example|sample|template|dist))(?!\w)"
@@ -276,10 +282,15 @@ _DEPLOY_AUFRUF = re.compile(
     _START + r"(?:(?:bash|sh|zsh|source|\.|python3?|uv\s+run(?:\s+python3?)?|make|node|npx)\s+(?:-\S+\s+)*)?"
     r"(?P<skript>[^\s;&|()`]*(?:deploy|rollout|release|publish|live|ship)[^\s;&|()`]*)"
 )
+#: Dynamischer Skript-Aufruf mit Deploy-Muster in ``$(…)`` (z. B. ``bash $(ls scripts/*deploy*)``).
+_DEPLOY_DYNAMISCH = re.compile(
+    _START + r"(?:bash|sh|zsh|source|\.|python3?|uv\s+run(?:\s+python3?)?|make|node|npx|pwsh|powershell)\s+(?:-\S+\s+)*"
+    r"(?P<skript>\$\([^)\n]*(?:deploy|rollout|release|publish|live|ship)[^)\n]*\))"
+)
 #: Deploy-Skript-Name irgendwo im Befehl, auch in Anführungszeichen, Variable oder Schleife.
 #: Nur als Wert (``S=…``, ``for s in …``, ``['…']``), nicht als bloßes Argument (``git add …``).
 _DEPLOY_SKRIPT = re.compile(
-    r"(?:=|\bin\s+|['\"(\[,]\s*)[\w./~-]*(?:deploy|rollout|release|publish)[\w.-]*\.(?:sh|ps1)(?![\w.])"
+    r"(?:=|\bin\s+|['\"(\[,]\s*)[\w./~-]*(?:deploy|rollout|release|publish)[\w.-]*\.(?:sh|ps1|py|js|ts)(?![\w.])"
 )
 #: Heredoc-Inhalt; dort zählt auch Zitiertes (``subprocess.run(['ssh', …])``).
 _HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)(?=\n[ \t]*\2[ \t]*(?:\n|$)|\Z)", re.S)
@@ -295,19 +306,28 @@ _BEFEHL_TEILE: tuple[str, ...] = (
     # weitere Deploy-Befehle
     r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:deploy|release|publish)\b",
     r"\b(?:vercel|netlify|fly|flyctl)\s+deploy\b|\s--prod(?:uction)?(?![\w-])",
+    r"\b(?:twine\s+upload|(?:poetry|uv|cargo)\s+publish|wrangler\s+(?:deploy|publish))\b",
+    r"\bhelm\s+(?:upgrade|install|uninstall)\b|\bansible-playbook\b",
     r"\bkubectl\s+(?:apply|delete|rollout)\b|\bterraform\s+(?:apply|destroy)\b",
-    r"\bgh\s+workflow\s+run\b|\bdocker\s+push\b|\bgh\s+release\s+create\b",
+    r"\bgh\s+workflow\s+run\b|\bdocker\s+push\b|\bgh\s+release\s+(?:create|publish|edit|upload)\b",
     r"\bsystemctl\s+(?:restart|stop|disable)\b|\bcrontab\s+-r\b",
     # Merge (``git push`` prüft gesammelt :func:`_push_treffer`)
     r"\bgh\s+pr\s+merge\b|\bgh\s+api\b[^;&|\n]*/merge\b",
-    # HTTP mit Schreib-Methode
+    # HTTP mit Schreib-Methode (auch schreibendes ``gh api``)
     r"\bcurl\b[^;&|\n]*?(?:\s-[a-z]*x\s*(?:post|put|delete|patch)\b|--request[\s=]+(?:post|put|delete|patch)\b"
     r"|\s-d(?![\w-])|\s--data[\w-]*|\s--form\b)",
     r"\bwget\b[^;&|\n]*--post",
-    # Zugang
+    r"\bgh\s+api\b[^;&|\n]*?(?:\s-[a-z]*x\s*(?:post|put|delete|patch)\b|--method[\s=]+(?:post|put|delete|patch)\b"
+    r"|\s-f(?![\w-])|\s--(?:raw-)?field\b|\s--input\b)",
+    # Zugang & Konten
     r"(?<![\w.-])bw\s+[a-z]",
-    r"\bgh\s+(?:auth|secret)\b|\bop\s+(?:read|item|signin|inject)\b",
-    r"\b(?:cat|source|less|more|head|tail|bat|tee|cp|mv|sed|chmod|chown|install)\b[^;&|\n]*" + _ENV,
+    r"\bgh\s+(?:auth|secret)\b|\bgh\s+variable\s+(?:set|delete)\b|\bgh\s+(?:ssh|gpg)-key\s+(?:add|delete)\b",
+    r"\bop\s+(?:read|item|signin|inject|account|user|vault|document)\b",
+    r"\b(?:useradd|usermod|userdel|passwd|chpasswd|adduser|deluser)\b",
+    r"\baws\s+(?:iam|secretsmanager|sts|organizations)\b|\bgcloud\s+(?:auth|iam)\b|\baz\s+(?:ad|keyvault)\b",
+    r"\bvault\s+(?:kv|write|delete|auth)\b",
+    r"\b(?:cat|source|less|more|head|tail|bat|tee|cp|mv|sed|chmod|chown|install|set-content|add-content|out-file)\b[^;&|\n]*"
+    + _ENV,
     r"(?:^|[;&|(\s])\.\s+\S*" + _ENV + r"|>>?\s*\S*" + _ENV,
     # Löschen
     r"\bgh\s+(?:repo|release)\s+delete\b",
@@ -383,6 +403,7 @@ class _ShellToken:
 @dataclass
 class _ShellGlied:
     tokens: list[_ShellToken] = field(default_factory=list)
+    umleitungen: list[tuple[str, str]] = field(default_factory=list)
     start: int = 0
     ende: int = 0
     nach_pipe: bool = False
@@ -441,30 +462,34 @@ def _zerlege_shell(text: str) -> tuple[list[_ShellGlied], list[str]]:
     tok_einzel = False
     tok_gemischt = False
     erwarte_umleitung = False
+    umleitung_op = ""
     nach_pipe = False
     n, i = len(text), 0
 
     def _tok_zu() -> None:
-        nonlocal hat_tok, tok_dyn, tok_einzel, tok_gemischt, erwarte_umleitung
+        nonlocal hat_tok, tok_dyn, tok_einzel, tok_gemischt, erwarte_umleitung, umleitung_op
         if not hat_tok:
             return
         wert = "".join(buf)
         buf.clear()
         if erwarte_umleitung:
+            aktuell.umleitungen.append((umleitung_op, wert))
             erwarte_umleitung = False
+            umleitung_op = ""
         else:
             aktuell.tokens.append(_ShellToken(wert, tok_dyn, tok_einzel and not tok_gemischt))
         hat_tok = tok_dyn = tok_einzel = tok_gemischt = False
 
     def _glied_zu(pos: int, *, folge_pipe: bool = False) -> None:
-        nonlocal aktuell, nach_pipe, erwarte_umleitung
+        nonlocal aktuell, nach_pipe, erwarte_umleitung, umleitung_op
         _tok_zu()
         if erwarte_umleitung:
             raise _ShellUnlesbar("Umleitungsziel fehlt")
-        if aktuell.tokens or aktuell.hat_stdin:
+        if aktuell.tokens or aktuell.umleitungen or aktuell.hat_stdin:
             aktuell.ende = pos
             glieder.append(aktuell)
         nach_pipe = folge_pipe
+        umleitung_op = ""
         aktuell = _ShellGlied(start=pos, nach_pipe=nach_pipe)
 
     while i < n:
@@ -522,6 +547,7 @@ def _zerlege_shell(text: str) -> tuple[list[_ShellGlied], list[str]]:
                     i += 1
                 continue
             erwarte_umleitung = True
+            umleitung_op = op
             continue
         if not aktuell.tokens and not hat_tok:
             aktuell.start = i
@@ -1023,10 +1049,37 @@ def _rm_argumente(arg_text: str) -> list[tuple[str, bool]]:
     return ergebnis
 
 
-def _rm_pfad_erlaubt(pfad: str, *, einzelzitat: bool, kontext: _HookKontext | None) -> bool:
+def _ist_staging_nur(skript: str) -> bool:
+    """True nur für reine Staging-Namen (nie gemischt wie ``staging_to_live_deploy.sh``)."""
+    return "staging" in skript and "live" not in skript and "prod" not in skript
+
+
+def _ist_deploy_skript_arg(arg: str) -> bool:
+    """True, wenn ``arg`` nach einem Deploy-/Rollout-/Release-/Publish-/Live-Skript aussieht."""
+    klein = arg.strip().lower()
+    if not klein or klein.startswith("-") or "=" in klein:
+        return False
+    if _ist_staging_nur(klein) or "tests/" in klein or "tests\\" in klein:
+        return False
+    return bool(re.search(r"(?:deploy|rollout|release|publish|live|ship)", klein))
+
+
+def _rm_pfad_erlaubt(
+    pfad: str,
+    *,
+    einzelzitat: bool,
+    kontext: _HookKontext | None,
+    cwd_override: str | None = None,
+) -> bool:
     if not einzelzitat and ("$(" in pfad or "`" in pfad):
         return False
-    cwd = kontext.cwd if kontext is not None and kontext.lokal else None
+    cwd_text = (
+        cwd_override
+        if cwd_override is not None
+        else (str(kontext.cwd) if kontext is not None and kontext.lokal and kontext.cwd is not None else None)
+    )
+    cwd_ist_posix = isinstance(cwd_text, str) and cwd_text.startswith("/") and not re.match(r"^[A-Za-z]:", cwd_text)
+    cwd = Path(cwd_text) if cwd_text is not None and not (sys.platform == "win32" and cwd_ist_posix) else None
     p_slash = pfad.replace("\\", "/")
     ist_relativ = (
         not p_slash.startswith(("/", "~", "$", "%"))
@@ -1035,12 +1088,23 @@ def _rm_pfad_erlaubt(pfad: str, *, einzelzitat: bool, kontext: _HookKontext | No
         and "%" not in p_slash
     )
     if ist_relativ:
-        norm_rel = posixpath.normpath(p_slash)
-        if norm_rel != "." and norm_rel != ".." and not norm_rel.startswith("../"):
-            return True
-        if cwd is None:
+        if kontext is not None and not kontext.lokal:
+            # Auf Fern-Rechnern ist das Arbeitsverzeichnis unbekannt (oft $HOME): nie blind freigeben.
             return False
-        aufgeloest = p_slash
+        norm_rel = posixpath.normpath(p_slash)
+        if kontext is None:
+            if norm_rel != "." and norm_rel != ".." and not norm_rel.startswith("../"):
+                return True
+            if cwd is None:
+                return False
+            aufgeloest = p_slash
+        else:
+            if cwd_text is None:
+                return False
+            if cwd_ist_posix:
+                aufgeloest = posixpath.normpath(cwd_text.rstrip("/") + "/" + p_slash)
+            else:
+                aufgeloest = p_slash
     elif kontext is not None and not kontext.lokal:
         if "$" in p_slash or "%" in p_slash:
             return False
@@ -1096,6 +1160,325 @@ def _rm_pfad_erlaubt(pfad: str, *, einzelzitat: bool, kontext: _HookKontext | No
             return any(_ist_unterhalb(ziel_real, w) for w in wurzeln)
         return True
     return ziel_real is not None and any(_ist_unterhalb(ziel_real, w) for w in wurzeln)
+
+
+_LOESCH_BEFEHLE = frozenset({"rm", "unlink", "shred", "rmdir", "del", "erase", "rd", "remove-item", "ri"})
+_SCHREIB_BEFEHLE_PFAD = frozenset({"tee", "cp", "mv", "install", "set-content", "add-content", "out-file"})
+_DEPLOY_RUNNER = frozenset(
+    {"bash", "sh", "zsh", "dash", "source", ".", "python", "python3", "make", "node", "npx", "pwsh", "powershell"}
+)
+_PS_LOESCH_MIT_WERT = frozenset({"-path", "-literalpath"})
+_PS_OPT_MIT_WERT = frozenset(
+    {"-filter", "-include", "-exclude", "-erroraction", "-warningaction", "-outvariable", "-errorvariable"}
+)
+_INLINE_GEFAHR = re.compile(
+    r"(?:" + _ENV + r"|secret|credential|\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\s*\()",
+    re.IGNORECASE,
+)
+
+
+def _strip_heredocs(befehl: str) -> str:
+    """Ersetzt Heredoc-Körper durch Leerzeilen (Zeilenzahl bleibt), damit Zitate darin nicht stören."""
+
+    def _ers(m: re.Match[str]) -> str:
+        kopf = m.group(0)[: m.start(3) - m.start(0)]
+        return kopf + _nur_umbrueche(m.group(3))
+
+    return _HEREDOC.sub(_ers, befehl)
+
+
+def _cd_aktualisieren(akt_cwd: str | None, args: list[_ShellToken], lokal: bool) -> tuple[str | None, bool]:
+    """Folgt ``cd`` im Befehls-Ablauf; liefert ``(neuer_cwd_str, unbekannt)``."""
+    if not lokal:
+        return akt_cwd, True
+    ziel_tok = args[1] if len(args) >= 2 and args[0].wert == "--" else (args[0] if args else None)
+    if ziel_tok is None:
+        heim = _heim_kandidaten()
+        return (heim[0], False) if heim else (None, True)
+    ziel = ziel_tok.wert
+    if ziel == "-" or ziel.startswith("-"):
+        return akt_cwd, True
+    if "$" in ziel or "%" in ziel:
+        if ziel_tok.einzelzitat:
+            return akt_cwd, True
+        cwd_p = Path(akt_cwd) if akt_cwd and not (sys.platform == "win32" and akt_cwd.startswith("/")) else None
+        aufg = _variablen_aufloesen(ziel, cwd_p)
+        if aufg is None:
+            return akt_cwd, True
+        ziel = aufg
+    if ziel == "~" or ziel.startswith(("~/", "~\\")):
+        heim = _heim_kandidaten()
+        if not heim:
+            return akt_cwd, True
+        ziel = heim[0].rstrip("/\\") + ("/" + ziel[2:] if len(ziel) > 2 else "")
+    z_slash = ziel.replace("\\", "/")
+    if z_slash.startswith("/") and not re.match(r"^[A-Za-z]:", z_slash):
+        if sys.platform == "win32" and (msys := re.fullmatch(r"/([a-zA-Z])(/.*)?", z_slash)):
+            return f"{msys.group(1).upper()}:{msys.group(2) or '/'}", False
+        return posixpath.normpath(z_slash), False
+    if re.match(r"^[A-Za-z]:", z_slash):
+        return str(Path(ziel)), False
+    if akt_cwd is None:
+        return None, True
+    if akt_cwd.startswith("/") and not re.match(r"^[A-Za-z]:", akt_cwd):
+        return posixpath.normpath(akt_cwd.rstrip("/") + "/" + z_slash), False
+    return str((Path(akt_cwd) / Path(ziel)).resolve()), False
+
+
+def _loesch_pfade_aus_args(cmd_base: str, args: list[_ShellToken]) -> list[tuple[str, bool]]:
+    """Extrahiert Zielpfade aus POSIX- und PowerShell-/CMD-Löschbefehlen."""
+    pfade: list[tuple[str, bool]] = []
+    ende_opt = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        w = tok.wert
+        klein = w.lower()
+        if not ende_opt and w == "--":
+            ende_opt = True
+            i += 1
+            continue
+        if not ende_opt and cmd_base in ("remove-item", "ri"):
+            if klein in _PS_LOESCH_MIT_WERT and i + 1 < len(args):
+                pfade.append((args[i + 1].wert, args[i + 1].einzelzitat))
+                i += 2
+                continue
+            if klein in _PS_OPT_MIT_WERT:
+                i += 2
+                continue
+            if w.startswith("-"):
+                i += 1
+                continue
+        elif not ende_opt and cmd_base in ("del", "erase", "rd"):
+            if w.startswith("/") and len(w) <= 3 and w[1:].isalpha():
+                i += 1
+                continue
+            if w.startswith("-") and w != "-":
+                i += 1
+                continue
+        elif not ende_opt and w.startswith("-") and w != "-":
+            i += 1
+            continue
+        pfade.append((w, tok.einzelzitat))
+        i += 1
+    return pfade
+
+
+def _git_push_glied_gesperrt(
+    args: list[_ShellToken],
+    akt_cwd: str | None,
+    cwd_unbekannt: bool,
+    kontext: _HookKontext,
+) -> bool:
+    """Strenge ``git push``-Prüfung im Hook-Modus auf de-quotierten Shell-Tokens (#1031)."""
+    push_cwd = akt_cwd
+    push_unbekannt = cwd_unbekannt
+    hat_cfg = False
+    i = 0
+    while i < len(args) and args[i].wert.startswith("-"):
+        w = args[i].wert
+        if w == "-C" and i + 1 < len(args):
+            push_cwd, push_unbekannt = _cd_aktualisieren(push_cwd, [args[i + 1]], kontext.lokal)
+            i += 2
+            continue
+        if w.startswith("-C") and len(w) > 2:
+            push_cwd, push_unbekannt = _cd_aktualisieren(push_cwd, [_ShellToken(w[2:])], kontext.lokal)
+            i += 1
+            continue
+        if w in ("-c", "--config-env") or w.startswith(("-c", "--config-env=")):
+            hat_cfg = True
+        i += 2 if w in _GIT_GLOBAL_MIT_WERT else 1
+    if i >= len(args) or args[i].wert.lower() != "push":
+        return False
+
+    push_args = args[i + 1 :]
+    flags: list[str] = []
+    rest: list[str] = []
+    ende_opt = False
+    ueberspringen = False
+    for tok in push_args:
+        t = tok.wert
+        if ueberspringen:
+            ueberspringen = False
+            continue
+        if not ende_opt and t == "--":
+            ende_opt = True
+            continue
+        if not ende_opt and t.startswith("-"):
+            flags.append(t.lower())
+            if t.lower() in _GIT_PUSH_MIT_WERT:
+                ueberspringen = True
+        else:
+            rest.append(t)
+
+    # Im Hook-Modus sind Config-Overrides, Force-, Lösch- und Sammel-Flags IMMER gesperrt.
+    if hat_cfg:
+        return True
+    if any(
+        re.fullmatch(
+            r"--(?:all|mirror|tags|delete|force|force-if-includes|prune)"
+            r"|--force-with-lease(?:=.*)?|--(?:repo|receive-pack|exec|upload-pack)(?:=.*)?"
+            r"|-[a-z]*[df][a-z]*",
+            f,
+        )
+        for f in flags
+    ):
+        return True
+
+    if len(rest) < 2:
+        if not kontext.lokal or not kontext.ticket or push_unbekannt:
+            return True
+        if len(rest) == 1 and (rest[0].startswith("-") or any(z in rest[0] for z in (":", "+", "/", ".."))):
+            return True
+        if kontext.zweig is not None:
+            zweig = kontext.zweig
+        elif push_cwd is not None:
+            zweig = _aktueller_git_zweig(Path(push_cwd))
+        else:
+            zweig = None
+        return not _ist_eigener_ticket_zweig(zweig, kontext.ticket)
+
+    ziele_roh = rest[1:]
+    if any(z.startswith((":", "+")) for z in ziele_roh):
+        return True
+    for z_roh in ziele_roh:
+        ziel = z_roh.rpartition(":")[2]
+        kurz = ziel.removeprefix("refs/heads/")
+        if ".." in ziel or not _EIGENER_ZIEL.fullmatch(ziel):
+            return True
+        if kontext.ticket and not _ist_eigener_ticket_zweig(kurz, kontext.ticket):
+            return True
+    return False
+
+
+def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | None, bool]:
+    """Strukturelle Shell-Prüfung im Hook-Modus: liefert ``(treffer_zeile, zerlegt_ok)``."""
+    ohne_hd = _strip_heredocs(befehl)
+    try:
+        glieder, eingebettet = _zerlege_shell(ohne_hd)
+    except _ShellUnlesbar:
+        return None, False
+
+    for innen in eingebettet:
+        if innen.strip() and _befehl_zeile(innen, kontext=kontext) is not None:
+            pos = befehl.find(innen)
+            return (befehl.count("\n", 0, pos) if pos >= 0 else 0), True
+
+    akt_cwd: str | None = str(kontext.cwd) if kontext.lokal and kontext.cwd is not None else None
+    cwd_unbekannt = False
+
+    for glied in glieder:
+        zeile_nr = befehl.count("\n", 0, glied.start)
+        for op, ziel in glied.umleitungen:
+            if ">" in op and _PFAD.search(ziel.lower()):
+                return zeile_nr, True
+
+        idx = _befehl_anfang(glied.tokens)
+        if idx >= len(glied.tokens):
+            continue
+        cmd_roh = glied.tokens[idx].wert
+        cmd_clean = cmd_roh.lstrip("\\")
+        cmd = _basisname(cmd_clean).lower()
+        cmd_base = cmd[:-4] if cmd.endswith(".exe") else cmd
+        args = glied.tokens[idx + 1 :]
+
+        if cmd_base == "cd":
+            akt_cwd, cwd_unbekannt = _cd_aktualisieren(akt_cwd, args, kontext.lokal)
+            continue
+
+        if cmd_base == "git":
+            if _git_push_glied_gesperrt(args, akt_cwd, cwd_unbekannt, kontext):
+                return zeile_nr, True
+            continue
+
+        if cmd_base in _LOESCH_BEFEHLE:
+            pfade = _loesch_pfade_aus_args(cmd_base, args)
+            if not pfade:
+                continue
+            for pfad, einzel in pfade:
+                if (
+                    cwd_unbekannt
+                    and not pfad.replace("\\", "/").startswith(("/", "~", "$", "%"))
+                    and not re.match(r"^[A-Za-z]:", pfad)
+                ):
+                    return zeile_nr, True
+                if not _rm_pfad_erlaubt(pfad, einzelzitat=einzel, kontext=kontext, cwd_override=akt_cwd):
+                    return zeile_nr, True
+            continue
+
+        if cmd_base == "find":
+            arg_werte = [t.wert.lower() for t in args]
+            hat_loesch = "-delete" in arg_werte
+            if not hat_loesch:
+                for k, v in enumerate(arg_werte):
+                    if v in ("-exec", "-execdir", "-ok", "-okdir") and k + 1 < len(arg_werte):
+                        if _basisname(arg_werte[k + 1].lstrip("\\")) in _LOESCH_BEFEHLE:
+                            hat_loesch = True
+                            break
+            if hat_loesch:
+                such_pfade: list[tuple[str, bool]] = []
+                for tok in args:
+                    if tok.wert.startswith("-") or tok.wert in ("(", "!"):
+                        break
+                    such_pfade.append((tok.wert, tok.einzelzitat))
+                if not such_pfade:
+                    such_pfade = [(".", False)]
+                for pfad, einzel in such_pfade:
+                    if cwd_unbekannt or not _rm_pfad_erlaubt(
+                        pfad, einzelzitat=einzel, kontext=kontext, cwd_override=akt_cwd
+                    ):
+                        return zeile_nr, True
+            continue
+
+        if cmd_base in _INTERAKTIV_SHELLS:
+            innen_tok = _shell_c_argument(args)
+            if innen_tok is not None and innen_tok.wert.strip():
+                sub_cwd = (
+                    Path(akt_cwd)
+                    if kontext.lokal and akt_cwd and not (sys.platform == "win32" and akt_cwd.startswith("/"))
+                    else kontext.cwd
+                )
+                sub_ctx = _HookKontext(
+                    cwd=sub_cwd,
+                    ticket=kontext.ticket,
+                    zweig=kontext.zweig,
+                    lokal=kontext.lokal,
+                    ssh_tiefe=kontext.ssh_tiefe,
+                )
+                if _befehl_zeile(innen_tok.wert, kontext=sub_ctx) is not None:
+                    return zeile_nr, True
+
+        if cmd_base in ("python", "python3", "node"):
+            flag = "-c" if cmd_base.startswith("python") else "-e"
+            for k, tok in enumerate(args):
+                if tok.wert == flag and k + 1 < len(args):
+                    code = args[k + 1].wert
+                    if _INLINE_GEFAHR.search(code):
+                        return zeile_nr, True
+                    break
+
+        if _ist_deploy_skript_arg(cmd_clean):
+            return zeile_nr, True
+
+        if cmd_base in _DEPLOY_RUNNER:
+            for tok in args:
+                if tok.wert.startswith("-"):
+                    continue
+                if _ist_deploy_skript_arg(tok.wert):
+                    return zeile_nr, True
+                break
+
+        if cmd_base in _SCHREIB_BEFEHLE_PFAD:
+            for tok in args:
+                if _PFAD.search(tok.wert.lower()):
+                    return zeile_nr, True
+
+        if cmd_base not in ("echo", "printf", "rg", "grep", "egrep", "fgrep"):
+            rekonstruiert = " ".join(t.wert for t in glied.tokens[idx:]).lower()
+            if _BEFEHL_HOOK.search(rekonstruiert):
+                return zeile_nr, True
+
+    return None, True
 
 
 def _rm_treffer(b: str, kontext: _HookKontext | None = None) -> re.Match[str] | None:
@@ -1272,6 +1655,11 @@ def _befehl_zeile(befehl: str, *, kontext: _HookKontext | None = None) -> str | 
         ssh_zeile, pruef_befehl = _ssh_pruefen(befehl, kontext)
         if ssh_zeile is not None:
             nr.append(ssh_zeile)
+    glied_zerlegt = False
+    if kontext is not None:
+        glied_zeile, glied_zerlegt = _hook_glieder_pruefen(pruef_befehl, kontext)
+        if glied_zeile is not None:
+            nr.append(glied_zeile)
     roh = pruef_befehl.lower()
     ohne = _ohne_zitate(roh)
     offen = re.sub(r"['\"]", " ", roh)  # Inhalte bleiben, nur die Zeichen fallen
@@ -1281,13 +1669,19 @@ def _befehl_zeile(befehl: str, *, kontext: _HookKontext | None = None) -> str | 
         nr.append(ohne.count("\n", 0, m.end()))
     for m in _DEPLOY_AUFRUF.finditer(ohne):
         skript = m.group("skript")
-        if "staging" not in skript and "tests/" not in skript and "=" not in skript:
+        if not _ist_staging_nur(skript) and "tests/" not in skript and "=" not in skript:
             nr.append(ohne.count("\n", 0, m.start("skript")))
             break
-    if m := _push_treffer(ohne, pruef_befehl, kontext=kontext):
-        nr.append(ohne.count("\n", 0, m.end()))
+    for m in _DEPLOY_DYNAMISCH.finditer(ohne):
+        skript = m.group("skript")
+        if not _ist_staging_nur(skript) and "tests/" not in skript:
+            nr.append(ohne.count("\n", 0, m.start("skript")))
+            break
+    if not glied_zerlegt:
+        if m := _push_treffer(ohne, pruef_befehl, kontext=kontext):
+            nr.append(ohne.count("\n", 0, m.end()))
     for m in _DEPLOY_SKRIPT.finditer(roh):
-        if "staging" not in m.group(0) and "tests/" not in m.group(0):
+        if not _ist_staging_nur(m.group(0)) and "tests/" not in m.group(0):
             nr.append(roh.count("\n", 0, m.end()))
             break
     for h in _HEREDOC.finditer(roh):
@@ -1295,8 +1689,9 @@ def _befehl_zeile(befehl: str, *, kontext: _HookKontext | None = None) -> str | 
         if m := _BEFEHL.search(heredoc) or _push_treffer(heredoc):
             nr.append(roh.count("\n", 0, h.start(3) + m.end()))
             break
-    if m := _rm_treffer(pruef_befehl, kontext=kontext):
-        nr.append(pruef_befehl.count("\n", 0, m.end()))
+    if not glied_zerlegt:
+        if m := _rm_treffer(pruef_befehl, kontext=kontext):
+            nr.append(pruef_befehl.count("\n", 0, m.end()))
     if m := _SQL.search(offen):
         nr.append(offen.count("\n", 0, m.end()))
     if not nr:
@@ -1308,8 +1703,10 @@ def _befehl_zeile(befehl: str, *, kontext: _HookKontext | None = None) -> str | 
 # --- Werkzeuge und Pfade ---------------------------------------------------------------------
 
 _WERKZEUG = re.compile(
-    r"^mcp__.*(?:purchase|buy|order|renew|pay|billing|delete|remove|destroy|deploy|create_?phone|send"
-    r"|ssh|remote)"
+    r"^mcp__.*(?:purchase|buy|order|renew|pay|billing|charge|invoice|refund|subscri|cancel|transfer"
+    r"|delete|remove|destroy|deploy|publish|release|create_?phone|outbound_?call|send|ssh|remote"
+    r"|account|password|secret|credential|rotate_?key|grant|revoke|invite|ban_?user|create_?user"
+    r"|update_?user|modify_?user)"
 )
 _PFAD = re.compile(_ENV + r"|secret|credential")
 

