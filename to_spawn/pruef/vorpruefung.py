@@ -435,7 +435,7 @@ def vorpruefen(
             protokollieren=protokollieren,
         )
 
-    effektive_push_zeit = push_zeit if push_zeit is not None else protokoll.commit_zeit(wurzel, ziel_sha)
+    effektive_push_zeit = protokoll.loese_push_zeit(push_zeit, wurzel, ziel_sha)
 
     try:
         with _arbeits_repo(wurzel, ziel_sha, kopf, isoliert=isoliert) as (arbeits_repo, ist_temp):

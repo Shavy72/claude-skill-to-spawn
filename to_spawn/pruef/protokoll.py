@@ -59,14 +59,34 @@ def normalisiere_zeitstempel(wert: str | datetime | None) -> str | None:
 
 
 def commit_zeit(repo: Path, ref: str) -> str | None:
-    """Liest die Committer-Zeit (ISO-8601 UTC) von ``ref`` als Rückfall für ``push_zeit`` (#982)."""
+    """Liest die Committer-Zeit (ISO-8601 UTC) von ``ref`` (auch annotierte Tags) als Rückfall für ``push_zeit`` (#982)."""
+    ziel = ref.strip()
+    if not ziel:
+        return None
     try:
-        erg = konsole.lauf_daten(["git", "show", "-s", "--format=%cI", ref], cwd=repo, check=False)
+        erg = konsole.lauf_daten(["git", "log", "-1", "--format=%cI", f"{ziel}^{{commit}}"], cwd=repo, check=False)
     except OSError:
         return None
     if erg is None or erg.returncode != 0:
         return None
     return normalisiere_zeitstempel(erg.stdout.strip())
+
+
+def loese_push_zeit(
+    push_zeit: str | datetime | None,
+    repo: Path,
+    ref: str,
+) -> str | None:
+    """Bestimmt die wirksame ``push_zeit`` (ISO-8601 UTC): expliziter Wert vor Commit-Zeit-Rückfall (#982).
+
+    Fehlende oder leere/Whitespace-Angaben greifen auf :func:`commit_zeit` zurück;
+    ein nicht-leerer, ungültiger Wert wird nicht still überschrieben (``None``).
+    """
+    if isinstance(push_zeit, datetime):
+        return normalisiere_zeitstempel(push_zeit)
+    if push_zeit is not None and str(push_zeit).strip():
+        return normalisiere_zeitstempel(push_zeit)
+    return commit_zeit(repo, ref)
 
 
 def _nicht_negative_zahl(wert: Any) -> float | None:
@@ -321,28 +341,21 @@ def _ist_vorpruefung_gruen(daten: dict[str, Any]) -> bool:
 
 
 def _eintrag_push_zu_urteil_s(daten: dict[str, Any]) -> float | None:
+    """Liest die echte Push→Urteil-Dauer aus ``push_zu_urteil_s`` oder ``push_zeit``/``urteil_zeit``.
+
+    ``warte_bis_master_s`` aus Alt-Fahrtenbüchern wird bewusst nicht als Push→Urteil gewertet:
+    es zählt erst ab erstem Sichten im Poll-Takt und existiert nur bei ``ticket-gruen`` (#982).
+    """
     direkt = _nicht_negative_zahl(daten.get("push_zu_urteil_s"))
     if direkt is not None:
         return round(direkt, 2)
-    aus_zeit = dauer_push_zu_urteil_s(daten.get("push_zeit"), daten.get("urteil_zeit") or daten.get("zeit"))
-    if aus_zeit is not None:
-        return aus_zeit
-    warte_bis_master = _nicht_negative_zahl(daten.get("warte_bis_master_s"))
-    if warte_bis_master is not None:
-        return round(warte_bis_master, 2)
-    return None
+    return dauer_push_zu_urteil_s(daten.get("push_zeit"), daten.get("urteil_zeit") or daten.get("zeit"))
 
 
 def _eintrag_warte_s(daten: dict[str, Any]) -> float | None:
-    """Liest ``warte_s`` direkt oder leitet es im Fahrtenbuch aus ``warte_bis_master_s - gate_s`` ab."""
+    """Liest ausschließlich echt gemessenes ``warte_s`` (nie aus ``warte_bis_master_s - gate_s``)."""
     direkt = _nicht_negative_zahl(daten.get("warte_s"))
-    if direkt is not None:
-        return round(direkt, 3)
-    warte_bis_master = _nicht_negative_zahl(daten.get("warte_bis_master_s"))
-    if warte_bis_master is None:
-        return None
-    gate_s = _nicht_negative_zahl(daten.get("gate_s")) or 0.0
-    return round(max(0.0, warte_bis_master - gate_s), 3)
+    return round(direkt, 3) if direkt is not None else None
 
 
 @dataclass(frozen=True)

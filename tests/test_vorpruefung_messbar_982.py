@@ -645,7 +645,7 @@ def test_vorpruefen_und_pruefen_fallback_commit_zeit_ohne_push_zeit(tmp_path: Pa
 
 
 def test_auswerten_m9_m13_fahrtenbuch_warte_bis_master_und_weg_ohne_explizites_weg(tmp_path: Path) -> None:
-    """Reales Fahrtenbuch mit ``warte_bis_master_s``/``gate_s`` und ohne ``weg`` liefert M9/M13 ehrlich."""
+    """Fahrtenbuch ohne ``weg`` trennt staging/live sauber und zählt nur echte ``push_zeit``/``warte_s``."""
     from to_spawn.pruef import protokoll
 
     fb = tmp_path / "fahrtenbuch.jsonl"
@@ -694,14 +694,14 @@ def test_auswerten_m9_m13_fahrtenbuch_warte_bis_master_und_weg_ohne_explizites_w
     assert staging.staging_laeufe == 4
     assert staging.vorpruefungen_gesamt == 1
     assert staging.vorpruefung_abgewiesen == 1
-    assert staging.mit_push_zeit == 3
+    assert staging.mit_push_zeit == 1
     assert staging.zeitraum_tage == 3
     assert staging.zeitraum_von == "2026-12-01"
     assert staging.zeitraum_bis == "2026-12-03"
     assert staging.push_zu_urteil_min_s == pytest.approx(10.0)
-    assert staging.push_zu_urteil_median_s == pytest.approx(20.0)
-    assert staging.push_zu_urteil_max_s == pytest.approx(150.0)
-    assert staging.max_warte_s == pytest.approx(30.0)
+    assert staging.push_zu_urteil_median_s == pytest.approx(10.0)
+    assert staging.push_zu_urteil_max_s == pytest.approx(10.0)
+    assert staging.max_warte_s == pytest.approx(0.0)
     assert staging.schwellen["m9_ok"] is True
     assert staging.schwellen["m13_warte_ok"] is True
     assert staging.schwellen["m13_ok"] is True
@@ -729,10 +729,11 @@ def test_auswerten_m9_m13_ordner_mit_fahrtenbuch_jsonl(tmp_path: Path) -> None:
         json.dumps(
             {
                 "zeit": "2026-12-03T05:03:08+01:00",
+                "push_zeit": "2026-12-03T05:02:23+01:00",
                 "ergebnis": "ticket-gruen",
                 "gate_art": "AUSWAHL",
                 "gate_s": 30.0,
-                "warte_bis_master_s": 45.0,
+                "warte_s": 15.0,
             },
             ensure_ascii=False,
         )
@@ -744,3 +745,136 @@ def test_auswerten_m9_m13_ordner_mit_fahrtenbuch_jsonl(tmp_path: Path) -> None:
     assert bericht.mit_push_zeit == 1
     assert bericht.push_zu_urteil_median_s == pytest.approx(45.0)
     assert bericht.max_warte_s == pytest.approx(15.0)
+
+
+# --- 6. Review-Nachbesserung PR #1039: echte Push→Urteil-Zeit, annotierte Tags, zentrale push_zeit ---
+
+
+def test_auswerten_m9_m13_ignoriert_warte_bis_master_s_ohne_echte_push_zeit(tmp_path: Path) -> None:
+    """Alt-Fahrtenbuch mit nur ``warte_bis_master_s``/``gate_s`` bleibt für M9/M13 ehrlich unbelegt."""
+    from to_spawn.pruef import protokoll
+
+    fb = tmp_path / "fahrtenbuch.jsonl"
+    zeilen = [
+        {
+            "zeit": "2026-12-01T10:05:00+00:00",
+            "ergebnis": "ticket-gruen",
+            "gate_art": "AUSWAHL",
+            "gate_s": 120.0,
+            "warte_bis_master_s": 150.0,
+            "ticket": "ticket/201-gruen",
+        },
+        {
+            "zeit": "2026-12-02T11:00:20+00:00",
+            "ergebnis": "ticket-gruen",
+            "gate_art": "SKIP",
+            "gate_s": None,
+            "warte_bis_master_s": 19.1,
+            "ticket": "ticket/202-doku",
+        },
+        {
+            "zeit": "2026-12-02T12:00:00+00:00",
+            "ergebnis": "ticket-rot",
+            "gate_art": "AUSWAHL",
+            "gate_s": 400.0,
+            "ticket": "ticket/203-rot",
+        },
+    ]
+    fb.write_text("\n".join(json.dumps(z, ensure_ascii=False) for z in zeilen) + "\n", encoding="utf-8")
+
+    bericht = protokoll.auswerten_m9_m13(fb, weg="staging")
+    assert bericht.laeufe_gesamt == 3
+    assert bericht.staging_laeufe == 3
+    assert bericht.mit_push_zeit == 0
+    assert bericht.push_zu_urteil_min_s is None
+    assert bericht.push_zu_urteil_median_s is None
+    assert bericht.push_zu_urteil_p90_s is None
+    assert bericht.push_zu_urteil_max_s is None
+    assert bericht.max_warte_s is None
+    assert bericht.schwellen["belegt"] is False
+    assert bericht.schwellen["m9_ok"] is False
+    assert bericht.schwellen["m13_median_ok"] is False
+    assert bericht.schwellen["m13_p90_ok"] is False
+    assert bericht.schwellen["m13_warte_ok"] is False
+    assert bericht.schwellen["m13_ok"] is False
+
+
+def test_commit_zeit_loest_annotierten_tag_auf(tmp_path: Path) -> None:
+    """``protokoll.commit_zeit`` löst auch annotierte Tags auf die Committer-Zeit auf."""
+    from to_spawn.pruef import protokoll, vorpruefung
+
+    repo = _probe_repo(tmp_path / "repo")
+    _commit(repo, "rechnen.py", "def addiere(a: int, b: int) -> int:\n    return a + b + 0\n", "release")
+    _git(repo, "tag", "-a", "v1", "-m", "Annotierter Tag v1")
+
+    kopf_zeit = protokoll.commit_zeit(repo, "HEAD")
+    tag_zeit = protokoll.commit_zeit(repo, "v1")
+    assert kopf_zeit is not None
+    assert tag_zeit == kopf_zeit
+
+    urteil = vorpruefung.vorpruefen(repo, "base", "v1")
+    assert urteil.exit == 0
+    assert urteil.zeile["push_zeit"] == kopf_zeit
+    assert urteil.zeile["push_zu_urteil_s"] >= 0.0
+
+
+def test_leere_push_zeit_faellt_zentral_auf_commit_zeit_zurueck(tmp_path: Path) -> None:
+    """Leere oder Whitespace-``push_zeit`` greift zentral auf ``commit_zeit`` zurück (Python & CLI)."""
+    from to_spawn import pruef
+    from to_spawn.pruef import protokoll, vorpruefung
+
+    repo = _probe_repo(tmp_path / "repo")
+    _commit(repo, "rechnen.py", "def addiere(a: int, b: int) -> int:\n    return a + b + 0\n", "sauber")
+    erwartete = protokoll.commit_zeit(repo, "HEAD")
+    assert erwartete is not None
+
+    assert protokoll.loese_push_zeit(None, repo, "HEAD") == erwartete
+    assert protokoll.loese_push_zeit("", repo, "HEAD") == erwartete
+    assert protokoll.loese_push_zeit("   \t\n", repo, "HEAD") == erwartete
+    assert protokoll.loese_push_zeit("2026-11-28T10:00:00Z", repo, "HEAD") == "2026-11-28T10:00:00+00:00"
+    assert protokoll.loese_push_zeit("kein-zeitstempel", repo, "HEAD") is None
+
+    vor_leer = vorpruefung.vorpruefen(repo, "base", "HEAD", push_zeit="")
+    assert vor_leer.exit == 0
+    assert vor_leer.zeile["push_zeit"] == erwartete
+    assert vor_leer.zeile["push_zu_urteil_s"] >= 0.0
+
+    vor_ws = vorpruefung.vorpruefen(repo, "base", "HEAD", push_zeit="   ")
+    assert vor_ws.exit == 0
+    assert vor_ws.zeile["push_zeit"] == erwartete
+    assert vor_ws.zeile["push_zu_urteil_s"] >= 0.0
+
+    voll_leer = pruef.pruefen(repo, "base", "HEAD", push_zeit="")
+    assert voll_leer.exit == 0
+    assert voll_leer.zeile["push_zeit"] == erwartete
+    assert voll_leer.zeile["push_zu_urteil_s"] >= 0.0
+
+    voll_ws = pruef.pruefen(repo, "base", "HEAD", push_zeit="  ")
+    assert voll_ws.exit == 0
+    assert voll_ws.zeile["push_zeit"] == erwartete
+    assert voll_ws.zeile["push_zu_urteil_s"] >= 0.0
+
+    erg = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "pruefen",
+            "base",
+            "HEAD",
+            "--vorpruefung",
+            "--push-zeit",
+            "",
+            "--weg",
+            "staging",
+            "--repo",
+            str(repo),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert erg.returncode == 0, erg.stderr
+    zeile = json.loads(erg.stdout.strip().splitlines()[-1])
+    assert zeile["push_zeit"] == erwartete
+    assert zeile["push_zu_urteil_s"] >= 0.0

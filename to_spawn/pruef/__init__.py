@@ -182,7 +182,7 @@ def pruefen(
             push_zeit=push_zeit,
             weg=weg,
         )
-    effektive_push_zeit = push_zeit if push_zeit is not None else protokoll.commit_zeit(repo, ziel_sha)
+    effektive_push_zeit = protokoll.loese_push_zeit(push_zeit, repo, ziel_sha)
     # ponytail: geprüft wird der Arbeitsbaum, darum muss ziel ausgecheckt sein;
     # Upgrade: eigener Worktree je ziel, wenn die Schlange fremde Stände prüft (3b-6).
     if ziel_sha != kopf:
