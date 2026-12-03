@@ -835,7 +835,7 @@ _DIALOG_MCP_BEFEHL_ARG = re.compile(
 )
 _DIALOG_MCP_BEFEHL_WERT = re.compile(
     r"""(?:^|[,{\s])['"]?(?:command|cmd|script|shell|code|bash|sh|args|argv|exec|input)['"]?\s*[:=]\s*([^\n'"{}\[\],][^\n]*)$""",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 _DIALOG_ZITAT = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 #: Führende Claude-Ausgabe-Einrückung ``⎿`` (samt optionalem Shell-Prompt ``$ ``) in Dialog-Zeilen.
@@ -855,6 +855,52 @@ def _dialog_zeile_sauber(zeile: str) -> str:
     return _DIALOG_AUSGABE_PRAEFIX.sub("", sauber).strip()
 
 
+def _ist_in_zitat(
+    anfang: int,
+    ende: int,
+    vor_ende: int,
+    saubere: list[str],
+    hat_bullets: list[bool],
+    ist_ausgabe_unterzeilen: list[bool],
+) -> bool:
+    """``True``, wenn ``anfang..ende`` innerhalb eines offenen Mehrzeilen-Zitats vor ``vor_ende`` liegt (#1031)."""
+    start = 0
+    for i in range(anfang - 1, -1, -1):
+        if _DIALOG_MENUE.match(saubere[i]) or ist_ausgabe_unterzeilen[i]:
+            start = i + 1
+            break
+        if hat_bullets[i]:
+            start = i
+            break
+    offen: str | None = None
+    for i in range(start, anfang):
+        zeile = saubere[i]
+        pos = 0
+        laenge = len(zeile)
+        while pos < laenge:
+            ch = zeile[pos]
+            if offen is None:
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if ch == '"':
+                    offen = '"'
+                elif ch == "'" and not (
+                    pos > 0 and zeile[pos - 1].isalnum() and pos + 1 < laenge and zeile[pos + 1].isalnum()
+                ):
+                    offen = "'"
+            elif offen == '"':
+                if ch == "\\":
+                    pos += 2
+                    continue
+                if ch == '"':
+                    offen = None
+            elif ch == "'":
+                offen = None
+            pos += 1
+    return offen is not None and any(offen in saubere[j] for j in range(ende, vor_ende))
+
+
 def _ist_echtes_box_ende(
     ende: int,
     vor_ende: int,
@@ -863,6 +909,7 @@ def _ist_echtes_box_ende(
     hat_seitenraender: list[bool],
     saubere: list[str],
     hat_bullets: list[bool],
+    ist_ausgabe_unterzeilen: list[bool],
 ) -> bool:
     """``True``, wenn ``ende`` eine echte, geschlossene TUI-Box vor ``vor_ende`` abschließt (#1031)."""
     anfang = max((b for b in box_anfaenge if b <= ende), default=None)
@@ -870,6 +917,8 @@ def _ist_echtes_box_ende(
         return False
     koerper_start = anfang + 1 if anfang < len(ist_box_titel) and ist_box_titel[anfang] else anfang
     if koerper_start >= ende or not any(hat_seitenraender[i] for i in range(koerper_start, ende)):
+        return False
+    if _ist_in_zitat(anfang, ende, vor_ende, saubere, hat_bullets, ist_ausgabe_unterzeilen):
         return False
     for i in range(ende - 1, -1, -1):
         if _DIALOG_MENUE.match(saubere[i]):
@@ -881,6 +930,46 @@ def _ist_echtes_box_ende(
         if hat_bullets[i]:
             break
     return True
+
+
+def _hat_dialog_kopf_in(
+    start: int,
+    ende: int,
+    saubere: list[str],
+    hat_bullets: list[bool],
+    ist_shell_prompts: list[bool],
+    ist_ausgabe_unterzeilen: list[bool],
+    ist_box_titel: list[bool],
+) -> bool:
+    """``True``, wenn in ``start..ende`` ein neuer Dialog-Kopf außerhalb von Unterzeilen/Box-Titeln folgt (#1031)."""
+    for i in range(start, ende):
+        if ist_ausgabe_unterzeilen[i] or ist_box_titel[i]:
+            continue
+        if hat_bullets[i] or ist_shell_prompts[i] or _dialog_kopf_art(saubere[i], hat_bullets[i]) is not None:
+            return True
+    return False
+
+
+def _hat_offenen_shell_kopf_vor(
+    ende: int,
+    saubere: list[str],
+    hat_bullets: list[bool],
+    ist_shell_prompts: list[bool],
+    ist_ausgabe_unterzeilen: list[bool],
+    ist_box_titel: list[bool],
+) -> bool:
+    """``True``, wenn direkt vor ``ende`` ein unboxed Shell-Kopf ohne trennendes Menü/Ausgabe-Ende läuft (#1031)."""
+    for i in range(ende - 1, -1, -1):
+        if _DIALOG_MENUE.match(saubere[i]) or ist_ausgabe_unterzeilen[i]:
+            return False
+        if ist_box_titel[i]:
+            continue
+        if ist_shell_prompts[i]:
+            return True
+        art = _dialog_kopf_art(saubere[i], hat_bullets[i])
+        if art is not None or hat_bullets[i]:
+            return art == "shell"
+    return False
 
 
 def _ist_lesendes_mcp(tool: str) -> bool:
@@ -902,8 +991,9 @@ def _mcp_befehl_werte(tool: str, arg: str) -> list[str]:
         wert = roh.replace('\\"', '"').replace("\\'", "'").strip()
         if wert:
             werte.append(wert)
-    if (treffer := _DIALOG_MCP_BEFEHL_WERT.search(arg)) and (wert := treffer.group(1).strip()):
-        werte.append(wert)
+    for treffer in _DIALOG_MCP_BEFEHL_WERT.finditer(arg):
+        if wert := treffer.group(1).strip():
+            werte.append(wert)
     return werte
 
 
@@ -1005,13 +1095,50 @@ def _dialog_handlung(text: str) -> str | None:
     # - Ungeboxter Dialog: höchstens _DIALOG_KOPF_ZEILEN vor vor_ende (nie über älteres Menü/echte Box hinaus),
     #   eingegrenzt ab dem letzten Werkzeug-/Datei-Kopf, ohne dass ⎿-Unterzeilen oder Box-Zeichen im Inhalt abschneiden.
     letzter_box = max((b for b in box_anfaenge if b < vor_ende), default=None)
-    box_abgeschlossen = letzter_box is not None and any(letzter_box < e < vor_ende for e, _ in box_enden)
+    letzter_box_zu = [
+        (e, war_in_klammer) for e, war_in_klammer in box_enden if letzter_box is not None and letzter_box < e < vor_ende
+    ]
+    box_vor_dialog = any(
+        not war_in_klammer
+        and _ist_echtes_box_ende(
+            e, vor_ende, box_anfaenge, ist_box_titel, hat_seitenraender, saubere, hat_bullets, ist_ausgabe_unterzeilen
+        )
+        and _hat_dialog_kopf_in(
+            e, vor_ende, saubere, hat_bullets, ist_shell_prompts, ist_ausgabe_unterzeilen, ist_box_titel
+        )
+        for e, war_in_klammer in letzter_box_zu
+    )
+    box_mit_hinweis_zu = (
+        letzter_box is not None
+        and not box_vor_dialog
+        and any(
+            not war_in_klammer
+            and _ist_echtes_box_ende(
+                e,
+                vor_ende,
+                box_anfaenge,
+                ist_box_titel,
+                hat_seitenraender,
+                saubere,
+                hat_bullets,
+                ist_ausgabe_unterzeilen,
+            )
+            for e, war_in_klammer in letzter_box_zu
+        )
+        and (
+            _dialog_kopf_art(saubere[letzter_box], hat_bullets[letzter_box]) is not None
+            or not _hat_offenen_shell_kopf_vor(
+                letzter_box, saubere, hat_bullets, ist_shell_prompts, ist_ausgabe_unterzeilen, ist_box_titel
+            )
+        )
+    )
+    box_abgeschlossen = box_vor_dialog or (bool(letzter_box_zu) and not box_mit_hinweis_zu)
     if letzter_box is not None:
         box_koerper_start = letzter_box + 1 if ist_box_titel[letzter_box] else letzter_box
         hat_box_seitenrand = (prompt_idx is not None and hat_seitenraender[prompt_idx]) or any(
             hat_seitenraender[i] for i in range(box_koerper_start, vor_ende)
         )
-        hat_box_abschluss = any(e >= vor_ende for e, _ in box_enden)
+        hat_box_abschluss = box_mit_hinweis_zu or any(e >= vor_ende for e, _ in box_enden)
         ist_echte_box = (
             (prompt_idx is not None and hat_seitenraender[prompt_idx])
             or (hat_box_seitenrand and hat_box_abschluss)
@@ -1040,7 +1167,19 @@ def _dialog_handlung(text: str) -> str | None:
             for e, war_in_klammer in box_enden
             if e < vor_ende
             and not war_in_klammer
-            and _ist_echtes_box_ende(e, vor_ende, box_anfaenge, ist_box_titel, hat_seitenraender, saubere, hat_bullets)
+            and _ist_echtes_box_ende(
+                e,
+                vor_ende,
+                box_anfaenge,
+                ist_box_titel,
+                hat_seitenraender,
+                saubere,
+                hat_bullets,
+                ist_ausgabe_unterzeilen,
+            )
+            and _hat_dialog_kopf_in(
+                e, vor_ende, saubere, hat_bullets, ist_shell_prompts, ist_ausgabe_unterzeilen, ist_box_titel
+            )
         ]
         if letztes_ende := max(echte_box_enden, default=0):
             kopf_grenze = max(kopf_grenze, letztes_ende)
@@ -1063,9 +1202,9 @@ def _dialog_handlung(text: str) -> str | None:
                 continue
             if kandidaten_unterzeilen[idx] or kandidaten_box_titel[idx]:
                 continue
-            art = _dialog_kopf_art(zeile, kandidaten_bullets[idx])
-            if dialog_kopf == "shell" and not kandidaten_bullets[idx] and art == "datei":
+            if dialog_kopf == "shell" and not kandidaten_bullets[idx] and not kandidaten_shell_prompts[idx]:
                 continue
+            art = _dialog_kopf_art(zeile, kandidaten_bullets[idx])
             if kandidaten_bullets[idx] or kandidaten_shell_prompts[idx] or art is not None:
                 dialog_start = idx
                 dialog_kopf = "shell" if kandidaten_shell_prompts[idx] else art
@@ -1109,8 +1248,6 @@ def _dialog_handlung(text: str) -> str | None:
 
     aktives_mcp: str | None = None
     for idx, zeile in enumerate(dialog_fenster):
-        if kopf_art != "shell":
-            werkzeuge.extend(_DIALOG_MCP.findall(zeile))
         if _DIALOG_SHELL_KOPF.match(zeile):
             rest = _DIALOG_SHELL_KOPF.sub("", zeile).lstrip(" :").strip()
             if rest:
@@ -1131,6 +1268,7 @@ def _dialog_handlung(text: str) -> str | None:
             elif tool.lower().startswith("mcp__"):
                 aktives_mcp = tool
                 if arg and not _ist_lesendes_mcp(tool):
+                    werkzeuge.extend(_DIALOG_MCP.findall(arg))
                     befehle.extend(_mcp_befehl_werte(tool, arg))
                     rohe_befehle.append(arg)
                     if _DIALOG_MCP_DATEI.search(tool) or _DIALOG_MCP_PFAD_ARG.search(arg):
@@ -1141,8 +1279,10 @@ def _dialog_handlung(text: str) -> str | None:
             continue
         if kopf_art != "shell" and (mcp_kopf := _DIALOG_MCP_KOPF.match(zeile)) is not None:
             aktives_mcp = mcp_kopf.group(1)
+            werkzeuge.append(aktives_mcp)
             rest = zeile[mcp_kopf.end() :].strip()
             if rest and not _ist_lesendes_mcp(aktives_mcp):
+                werkzeuge.extend(_DIALOG_MCP.findall(rest))
                 befehle.extend(_mcp_befehl_werte(aktives_mcp, rest))
                 rohe_befehle.append(rest)
                 if _DIALOG_MCP_DATEI.search(aktives_mcp) or _DIALOG_MCP_PFAD_ARG.search(rest):
@@ -1150,21 +1290,37 @@ def _dialog_handlung(text: str) -> str | None:
             continue
         if aktives_mcp is not None:
             if not _ist_lesendes_mcp(aktives_mcp):
+                werkzeuge.extend(_DIALOG_MCP.findall(zeile))
                 befehle.extend(_mcp_befehl_werte(aktives_mcp, zeile))
                 rohe_befehle.append(zeile)
                 if _DIALOG_MCP_DATEI.search(aktives_mcp) or _DIALOG_MCP_PFAD_ARG.search(zeile):
                     pfade.append(zeile)
             continue
+        if kopf_art != "shell":
+            werkzeuge.extend(_DIALOG_MCP.findall(zeile))
         befehle.append(zeile)
         rohe_befehle.append(zeile)
 
     if len(rohe_befehle) > 1:
         block = "\n".join(rohe_befehle)
         befehle.append(block)
+        if aktives_mcp is not None and not _ist_lesendes_mcp(aktives_mcp):
+            befehle.extend(_mcp_befehl_werte(aktives_mcp, block))
         fortgesetzt = re.sub(r"\\[ \t]*\n\s*", " ", block)
         if fortgesetzt != block:
             befehle.append(fortgesetzt)
-    return befugnis.handlung_klasse_2(befehle=befehle, werkzeuge=werkzeuge, pfade=pfade)
+            if aktives_mcp is not None and not _ist_lesendes_mcp(aktives_mcp):
+                befehle.extend(_mcp_befehl_werte(aktives_mcp, fortgesetzt))
+    if treffer := befugnis.handlung_klasse_2(befehle=befehle, werkzeuge=werkzeuge, pfade=pfade):
+        return treffer
+    for tool in werkzeuge:
+        if (
+            tool.lower().startswith("mcp__")
+            and not _ist_lesendes_mcp(tool)
+            and befugnis.ist_klasse_2(tool.replace("_", " "))
+        ):
+            return tool
+    return None
 
 
 def _grund_kurz(zeile: str, grenze: int) -> str:

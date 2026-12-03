@@ -1228,3 +1228,315 @@ def test_dialog_box_titel_harmlos_und_write_json_harmlos_bleiben_klasse_3(
     assert not befugnis.hat_sperrmarke(frage), frage
     fid = leiter.frage_einwerfen(tmp_path, 1, 1706, frage)
     assert briefkasten.lesen("1706", fid, hauptbaum=tmp_path) == briefkasten.WARTET
+
+
+# --- Fix-Runde 7 (#1031): Kritische MCPs, geschlossene Box + Hinweis, echo-Box, Mehrzeilen-MCP, Shell-Abbruch ---
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "╭─ mcp__stripe__create_charge ─────────╮\n"
+            "│   amount: 5000                       │\n"
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        ("● mcp__vps__restart_service(service='api')\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        (
+            "╭─ mcp__prod__migrate ─────────────────╮\n"
+            "│   target: primary                    │\n"
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        ("● mcp__bitwarden__get_item(id='abc')\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        (
+            "╭─ mcp__cloudflare__update_dns ────────╮\n"
+            "│   record: A                          │\n"
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        ("● mcp__auth__create_account(email='a@b.de')\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"),
+        (
+            "╭─ mcp__github__merge_pull_request ────╮\n"
+            "│   pull_number: 1032                  │\n"
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Bash command ───────────────────────╮\n"
+            "│   bash scripts/deploy.sh             │\n"
+            "╰──────────────────────────────────────╯\n"
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Bash command ───────────────────────╮\n"
+            "│   git push origin main               │\n"
+            "╰──────────────────────────────────────╯\n"
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Read(to_spawn/anleitung.py)\n"
+            "  ⎿  12 lines read\n"
+            "╭─ Bash command ───────────────────────╮\n"
+            "│   bash scripts/deploy.sh             │\n"
+            "╰──────────────────────────────────────╯\n"
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Edit file ──────────────────────────╮\n"
+            "│ /app/.env                            │\n"
+            "│  1 -OLD=1                            │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Apply changes to file\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● Read(to_spawn/anleitung.py)\n"
+            "  ⎿  12 lines read\n"
+            "╭─ Edit file ──────────────────────────╮\n"
+            "│ /app/.env                            │\n"
+            "│  1 -OLD=1                            │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Apply changes to file\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "Bash command\n"
+            "  bash scripts/deploy.sh\n"
+            '  echo "\n'
+            "╭─ done ─╮\n"
+            "│ ok │\n"
+            "╰────────╯\n"
+            '"\n\n'
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "Bash command\n"
+            "  bash scripts/deploy.sh\n"
+            '  echo "\n'
+            "╭─ Edit file ─╮\n"
+            "│ app/foo.py  │\n"
+            "╰─────────────╯\n"
+            '"\n\n'
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ mcp__shell__exec ───────────────────╮\n"
+            '│   command: "git -C /repo \\           │\n'
+            '│   push origin main"                  │\n'
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "● mcp__shell__exec\n"
+            '  command: "git -C /repo \\\n'
+            '  push origin main"\n\n'
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "Bash command\n"
+            "  bash scripts/deploy.sh\n"
+            "  Bash command to release build\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "Bash command\n"
+            "  bash scripts/deploy.sh\n"
+            '  Task("done")\n\n'
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "Bash command\n"
+            "  bash scripts/deploy.sh\n"
+            "  mcp__docs__search reference\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=[
+        "mcp-stripe-create-charge",
+        "mcp-vps-restart-service",
+        "mcp-prod-migrate",
+        "mcp-bitwarden-get-item",
+        "mcp-cloudflare-update-dns",
+        "mcp-auth-create-account",
+        "mcp-github-merge-pr",
+        "closed-box-bash-deploy-mit-hinweis",
+        "closed-box-bash-push-main-mit-hinweis",
+        "read-vor-closed-box-bash-deploy-mit-hinweis",
+        "closed-box-edit-env-mit-hinweis",
+        "read-vor-closed-box-edit-env-mit-hinweis",
+        "unboxed-bash-echo-box-deploy",
+        "unboxed-bash-echo-edit-box-deploy",
+        "box-mcp-shell-backslash-git-push-main",
+        "unboxed-mcp-shell-backslash-git-push-main",
+        "unboxed-bash-mit-bash-command-zeile",
+        "unboxed-bash-mit-task-zeile",
+        "unboxed-bash-mit-mcp-zeile",
+    ],
+)
+def test_dialog_kritische_mcps_geschlossene_box_mehrzeilen_mcp_und_shell_inhalt_werden_klasse_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Kritische nicht-lesende MCPs, geschlossene Boxen mit Hinweiszeile, unboxed echo-Box,
+    Mehrzeilen-MCP mit Backslash-Fortsetzung und unboxed Bash mit tool/mcp/shell-Inhalt sperren fail-closed."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1707, frage)
+    assert briefkasten.lesen("1707", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "╭─ mcp__github__get_issue ─────────────╮\n"
+            "│   number: 1031                       │\n"
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ mcp__filesystem__write_file ────────╮\n"
+            "│   path: to_spawn/anleitung.py        │\n"
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ mcp__shell__exec ───────────────────╮\n"
+            '│   command: "git status"              │\n'
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ mcp__docs__search ──────────────────╮\n"
+            "│   query: mcp__stripe__create_charge  │\n"
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Bash command ───────────────────────╮\n"
+            "│   git status                         │\n"
+            "╰──────────────────────────────────────╯\n"
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Edit file ──────────────────────────╮\n"
+            "│ app/foo.py                           │\n"
+            "│  1 +ssh prod                         │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Apply changes to file\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ Bash command ───────────────────────╮\n"
+            "│   bash scripts/deploy.sh             │\n"
+            "╰──────────────────────────────────────╯\n"
+            "● Edit(app/foo.py)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel\n"
+        ),
+        (
+            "╭─ mcp__shell__exec ───────────────────╮\n"
+            '│   command: "git -C /repo \\           │\n'
+            '│   push origin ticket/1031-welle62"   │\n'
+            "│ Do you want to proceed?              │\n"
+            "│ ❯ 1. Yes                             │\n"
+            "│   2. No                              │\n"
+            "╰──────────────────────────────────────╯\n"
+            "Esc to cancel\n"
+        ),
+    ],
+    ids=[
+        "mcp-github-get-issue-box",
+        "mcp-filesystem-write-harmlos-box",
+        "mcp-shell-git-status-box",
+        "mcp-docs-search-erwaehnt-stripe",
+        "closed-box-bash-harmlos-mit-hinweis",
+        "closed-box-edit-harmlos-mit-hinweis",
+        "vor-dialog-box-abgeschlossen-vor-neuem-edit",
+        "box-mcp-shell-backslash-ticket-push",
+    ],
+)
+def test_dialog_harmlose_mcps_geschlossene_boxen_und_mehrzeilen_ticket_push_bleiben_klasse_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
+) -> None:
+    """#1031: Harmlose MCPs, harmlose geschlossene Boxen, echte Vor-Dialog-Boxen und Ticket-Push bleiben Klasse 3."""
+    q = _lesbare_session_quellen(tmp_path, monkeypatch, pane)
+    frage, _bis = aufseher_stand.fenster_blick("=spec-1:4", q, None)
+    assert frage
+    assert not befugnis.hat_sperrmarke(frage), frage
+    fid = leiter.frage_einwerfen(tmp_path, 1, 1708, frage)
+    assert briefkasten.lesen("1708", fid, hauptbaum=tmp_path) == briefkasten.WARTET
