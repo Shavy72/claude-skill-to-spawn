@@ -1142,7 +1142,7 @@ def _rm_pfad_erlaubt(
     ziel_real = _kanon_pfad(aufgeloest, cwd, real=True)
     if ziel_lex is None:
         return False
-    # Relativer Ausbruch per ``..`` aus dem eigenen Worktree bleibt gesperrt (auch wenn der Worktree unter /tmp oder ~/wt liegt).
+    # Relativer Ausbruch per ``..`` aus dem eigenen Worktree bleibt gesperrt (auch unter Temp-Ordner oder ~/wt).
     if ist_relativ and kontext is not None and kontext.lokal and (norm_rel == ".." or norm_rel.startswith("../")):
         wt = _git_worktree_wurzel(cwd)
         if wt is not None:
