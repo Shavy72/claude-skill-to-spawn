@@ -809,6 +809,15 @@ def verteilen(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             trocken=args.trocken,
             sitzung=args.sitzung,
         )
+    if args.befehl == "platz":
+        from to_spawn import parkhaus
+
+        zeile = list(args.befehl_zeile)
+        if zeile[:1] == ["--"]:
+            zeile = zeile[1:]
+        if not zeile:
+            ap.error("platz braucht einen Befehl: platz <art> -- <befehl…>")
+        return parkhaus.ausfuehren(args.art, zeile)
 
     if args.befehl == "auswahl":
         return auswahl.lauf(args, _repo_aus_umgebung() or config.repo_wurzel())
