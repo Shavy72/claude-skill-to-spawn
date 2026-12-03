@@ -2081,8 +2081,13 @@ def hook_handlung_sperre(strom: TextIO | None = None, fehler: TextIO | None = No
         roh = daten.get("tool_input") if isinstance(daten, dict) else None
         befehl = roh.get("command") if isinstance(roh, dict) else None
         werkzeug = daten.get("tool_name") if isinstance(daten, dict) else None
+        start = daten.get("cwd") if isinstance(daten, dict) else None
+        basis = Path(start) if isinstance(start, str) and start.strip() else Path.cwd()
         zeile = befugnis.gesperrte_handlung(
-            befehl if isinstance(befehl, str) else "", werkzeug if isinstance(werkzeug, str) else ""
+            befehl if isinstance(befehl, str) else "",
+            werkzeug if isinstance(werkzeug, str) else "",
+            cwd=basis,
+            ticket=n,
         )
     except Exception:
         log.exception("Handlungs-Sperre: Eingabe nicht lesbar — Aufruf läuft durch.")
