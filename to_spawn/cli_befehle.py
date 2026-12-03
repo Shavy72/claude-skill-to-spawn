@@ -815,7 +815,7 @@ def verteilen(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             zeile = zeile[1:]
         if not zeile:
             ap.error("platz braucht einen Befehl: platz <art> -- <befehl…>")
-        return parkhaus.ausfuehren(args.art, zeile)
+        return parkhaus.ausfuehren(args.art, zeile, warte_max=args.warte_max)
 
     if args.befehl == "auswahl":
         return auswahl.lauf(args, _repo_aus_umgebung() or config.repo_wurzel())
