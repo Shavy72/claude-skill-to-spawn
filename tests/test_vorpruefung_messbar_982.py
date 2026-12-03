@@ -611,3 +611,136 @@ def test_pruef_auswertung_verarbeitet_fahrtenbuch_schema(tmp_path: Path) -> None
     assert daten["vorpruefung_abgewiesen"] == 2
     assert daten["vorpruefung_gruen"] == 1
     assert daten["schwellen"]["m13_ok"] is True
+
+
+# --- 5. Commit-Zeit-Rückfall und echtes Fahrtenbuch-Schema (warte_bis_master_s, Weg) ---------
+
+
+def test_vorpruefen_und_pruefen_fallback_commit_zeit_ohne_push_zeit(tmp_path: Path) -> None:
+    """Ohne explizites ``push_zeit`` nutzen ``vorpruefen`` und ``pruefen`` die Commit-Zeit des Ziels."""
+    from to_spawn import pruef
+    from to_spawn.pruef import protokoll, vorpruefung
+
+    repo = _probe_repo(tmp_path / "repo")
+    _commit(repo, "rechnen.py", "def addiere(a: int, b: int) -> int:\n    return a + b + 0\n", "sauber")
+    erwartete_commit_zeit = protokoll.commit_zeit(repo, "HEAD")
+    assert erwartete_commit_zeit is not None
+
+    vor = vorpruefung.vorpruefen(repo, "base", "HEAD")
+    assert vor.exit == 0
+    assert vor.zeile["push_zeit"] == erwartete_commit_zeit
+    assert "urteil_zeit" in vor.zeile
+    assert vor.zeile["push_zu_urteil_s"] >= 0.0
+
+    voll = pruef.pruefen(repo, "base", "HEAD")
+    assert voll.exit == 0
+    assert voll.zeile["push_zeit"] == erwartete_commit_zeit
+    assert voll.zeile["push_zu_urteil_s"] >= 0.0
+
+    # Explizite push_zeit hat immer Vorrang vor der Commit-Zeit.
+    explizit = (datetime.now(UTC) - timedelta(seconds=120)).isoformat(timespec="seconds")
+    mit_explizit = vorpruefung.vorpruefen(repo, "base", "HEAD", push_zeit=explizit)
+    assert mit_explizit.zeile["push_zeit"] == explizit
+    assert mit_explizit.zeile["push_zu_urteil_s"] >= 115.0
+
+
+def test_auswerten_m9_m13_fahrtenbuch_warte_bis_master_und_weg_ohne_explizites_weg(tmp_path: Path) -> None:
+    """Reales Fahrtenbuch mit ``warte_bis_master_s``/``gate_s`` und ohne ``weg`` liefert M9/M13 ehrlich."""
+    from to_spawn.pruef import protokoll
+
+    fb = tmp_path / "fahrtenbuch.jsonl"
+    zeilen = [
+        {
+            "zeit": "2026-12-01T10:05:00+00:00",
+            "ergebnis": "ticket-gruen",
+            "gate_art": "AUSWAHL",
+            "gate_s": 120.0,
+            "warte_bis_master_s": 150.0,
+            "ticket": "ticket/101-demo",
+        },
+        {
+            "zeit": "2026-12-02T11:00:20+00:00",
+            "ergebnis": "ticket-gruen",
+            "gate_art": "SKIP",
+            "gate_s": None,
+            "warte_bis_master_s": 20.0,
+            "ticket": "ticket/102-doku",
+        },
+        {
+            "zeit": "2026-12-02T11:01:00+00:00",
+            "ergebnis": "staging",
+            "gate_s": None,
+            "staging_rc": 0,
+        },
+        {
+            "zeit": "2026-12-02T12:00:00+00:00",
+            "ergebnis": "live",
+            "push_zu_urteil_s": 9999.0,
+            "warte_s": 9999.0,
+        },
+        {
+            "zeit": "2026-12-03T08:00:10+00:00",
+            "push_zeit": "2026-12-03T08:00:00+00:00",
+            "ergebnis": "ticket-vorpruefung-rot",
+            "gate_art": "VORPRUEFUNG",
+            "warte_s": 0.0,
+            "ticket": "ticket/103-syntax",
+        },
+    ]
+    fb.write_text("\n".join(json.dumps(z, ensure_ascii=False) for z in zeilen) + "\n", encoding="utf-8")
+
+    staging = protokoll.auswerten_m9_m13(fb, weg="staging")
+    assert staging.laeufe_gesamt == 4
+    assert staging.staging_laeufe == 4
+    assert staging.vorpruefungen_gesamt == 1
+    assert staging.vorpruefung_abgewiesen == 1
+    assert staging.mit_push_zeit == 3
+    assert staging.zeitraum_tage == 3
+    assert staging.zeitraum_von == "2026-12-01"
+    assert staging.zeitraum_bis == "2026-12-03"
+    assert staging.push_zu_urteil_min_s == pytest.approx(10.0)
+    assert staging.push_zu_urteil_median_s == pytest.approx(20.0)
+    assert staging.push_zu_urteil_max_s == pytest.approx(150.0)
+    assert staging.max_warte_s == pytest.approx(30.0)
+    assert staging.schwellen["m9_ok"] is True
+    assert staging.schwellen["m13_warte_ok"] is True
+    assert staging.schwellen["m13_ok"] is True
+
+    erg_live = subprocess.run(
+        [sys.executable, str(CLI), "pruef-auswertung", "--protokoll", str(fb), "--weg", "live", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert erg_live.returncode == 0, erg_live.stderr
+    daten_live = json.loads(erg_live.stdout)
+    assert daten_live["laeufe_gesamt"] == 1
+    assert daten_live["staging_laeufe"] == 0
+
+
+def test_auswerten_m9_m13_ordner_mit_fahrtenbuch_jsonl(tmp_path: Path) -> None:
+    """Ein Schlangen-Ordner mit ``fahrtenbuch.jsonl`` lässt sich direkt auswerten."""
+    from to_spawn.pruef import protokoll
+
+    schlange = tmp_path / "deploy-schlange"
+    schlange.mkdir()
+    (schlange / "fahrtenbuch.jsonl").write_text(
+        json.dumps(
+            {
+                "zeit": "2026-12-03T05:03:08+01:00",
+                "ergebnis": "ticket-gruen",
+                "gate_art": "AUSWAHL",
+                "gate_s": 30.0,
+                "warte_bis_master_s": 45.0,
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bericht = protokoll.auswerten_m9_m13(schlange, weg="staging")
+    assert bericht.laeufe_gesamt == 1
+    assert bericht.mit_push_zeit == 1
+    assert bericht.push_zu_urteil_median_s == pytest.approx(45.0)
+    assert bericht.max_warte_s == pytest.approx(15.0)

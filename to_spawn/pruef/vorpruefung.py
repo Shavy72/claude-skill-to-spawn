@@ -435,6 +435,8 @@ def vorpruefen(
             protokollieren=protokollieren,
         )
 
+    effektive_push_zeit = push_zeit if push_zeit is not None else protokoll.commit_zeit(wurzel, ziel_sha)
+
     try:
         with _arbeits_repo(wurzel, ziel_sha, kopf, isoliert=isoliert) as (arbeits_repo, ist_temp):
             if not ist_temp:
@@ -446,7 +448,7 @@ def vorpruefen(
                         ziel_sha,
                         f"Arbeitsbaum nicht gespeichert (erst committen): {', '.join(offen[:5])}",
                         start,
-                        push_zeit=push_zeit,
+                        push_zeit=effektive_push_zeit,
                         weg=weg,
                         warte_s=warte_s,
                         protokollieren=protokollieren,
@@ -490,7 +492,7 @@ def vorpruefen(
                     fehler_kurz="",
                     gesamt_s=time.monotonic() - start,
                     cache_treffer=True,
-                    push_zeit=push_zeit,
+                    push_zeit=effektive_push_zeit,
                     weg=weg,
                     warte_s=warte_s,
                 )
@@ -528,7 +530,7 @@ def vorpruefen(
                         ziel_sha,
                         "keine Sprache erkannt (weder Python noch Node)",
                         start,
-                        push_zeit=push_zeit,
+                        push_zeit=effektive_push_zeit,
                         weg=weg,
                         warte_s=warte_s,
                         protokollieren=protokollieren,
@@ -583,7 +585,7 @@ def vorpruefen(
                     for test in stufe.rote_tests
                 ],
                 schluessel=ziel_schluessel,
-                push_zeit=push_zeit,
+                push_zeit=effektive_push_zeit,
                 weg=weg,
                 warte_s=warte_s,
             )
@@ -614,7 +616,7 @@ def vorpruefen(
             ziel_sha,
             str(fehler),
             start,
-            push_zeit=push_zeit,
+            push_zeit=effektive_push_zeit,
             weg=weg,
             warte_s=warte_s,
             protokollieren=protokollieren,

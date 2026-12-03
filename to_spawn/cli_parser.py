@@ -190,7 +190,7 @@ def baue_parser() -> _Parser:
         "--protokoll",
         type=Path,
         default=None,
-        help="direkter Pfad zu einer protokoll.jsonl (überschreibt --repo)",
+        help="direkter Pfad zu protokoll.jsonl, fahrtenbuch.jsonl oder Schlangen-Ordner (überschreibt --repo)",
     )
     p_ausw.add_argument(
         "--tage",
@@ -201,7 +201,7 @@ def baue_parser() -> _Parser:
     )
     p_ausw.add_argument(
         "--weg",
-        choices=["alle", "staging", "lokal"],
+        choices=["alle", "staging", "live", "lokal"],
         default="alle",
         help="auf einen Weg filtern (Vorgabe: alle)",
     )

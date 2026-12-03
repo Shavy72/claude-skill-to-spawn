@@ -11,11 +11,15 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from to_spawn import konsole
+
 log = logging.getLogger("to_spawn.pruef")
 
 #: Ort im geprüften Repo; der Ordner bekommt ein eigenes ``.gitignore``, damit nichts mitcommittet wird.
 ORDNER = Path(".to-spawn") / "pruef"
 DATEI = "protokoll.jsonl"
+#: Alternativer Dateiname im Schlangen-Ordner der Deploy-Schlange (#982).
+FAHRTENBUCH_DATEI = "fahrtenbuch.jsonl"
 #: Liste aller Wackler mit Datum, eine Zeile je Test (3b-4).
 WACKLER_DATEI = "wackler.jsonl"
 #: Quarantäne-Ledger für wiederkehrende Wackler (Stufe 3, #798).
@@ -52,6 +56,23 @@ def normalisiere_zeitstempel(wert: str | datetime | None) -> str | None:
     """Normiert einen Zeitstempel auf ISO-8601 in UTC (Sekundengenauigkeit); ungültig → ``None``."""
     dt = parse_zeitstempel(wert)
     return dt.isoformat(timespec="seconds") if dt is not None else None
+
+
+def commit_zeit(repo: Path, ref: str) -> str | None:
+    """Liest die Committer-Zeit (ISO-8601 UTC) von ``ref`` als Rückfall für ``push_zeit`` (#982)."""
+    try:
+        erg = konsole.lauf_daten(["git", "show", "-s", "--format=%cI", ref], cwd=repo, check=False)
+    except OSError:
+        return None
+    if erg is None or erg.returncode != 0:
+        return None
+    return normalisiere_zeitstempel(erg.stdout.strip())
+
+
+def _nicht_negative_zahl(wert: Any) -> float | None:
+    if isinstance(wert, (int, float)) and not isinstance(wert, bool) and math.isfinite(wert) and wert >= 0:
+        return float(wert)
+    return None
 
 
 def dauer_push_zu_urteil_s(
@@ -213,8 +234,16 @@ def schreibe(repo: Path, daten: dict[str, Any]) -> None:
 
 
 def _protokoll_pfad(quelle: Path) -> Path:
-    """Löst Repo-Ordner oder direkten JSONL-Pfad auf die Protokoll-Datei auf."""
-    return quelle if quelle.is_file() or quelle.suffix == ".jsonl" else quelle / ORDNER / DATEI
+    """Löst Repo-Ordner, Schlangen-Ordner (``fahrtenbuch.jsonl``) oder JSONL-Pfad auf."""
+    if quelle.is_file() or quelle.suffix == ".jsonl":
+        return quelle
+    standard = quelle / ORDNER / DATEI
+    if standard.is_file():
+        return standard
+    fahrtenbuch = quelle / FAHRTENBUCH_DATEI
+    if fahrtenbuch.is_file():
+        return fahrtenbuch
+    return standard
 
 
 def lies_alle(quelle: Path) -> list[dict[str, Any]]:
@@ -258,12 +287,14 @@ def _eintrag_urteil_dt(daten: dict[str, Any]) -> datetime | None:
 
 
 def _eintrag_weg(daten: dict[str, Any]) -> str:
-    """Ermittelt den Weg (``staging``/``lokal``/…) aus Protokoll- oder Fahrtenbuch-Zeile."""
+    """Ermittelt den Weg (``staging``/``live``/``lokal``/…) aus Protokoll- oder Fahrtenbuch-Zeile."""
     weg = str(daten.get("weg") or "").strip().lower()
     if weg:
         return weg
     ergebnis = str(daten.get("ergebnis") or "").strip().lower()
-    if ergebnis == "staging" or ergebnis.startswith("staging-"):
+    if ergebnis in ("live", "teil-live") or ergebnis.startswith("live-"):
+        return "live"
+    if ergebnis == "staging" or ergebnis.startswith(("staging-", "ticket-")):
         return "staging"
     return ""
 
@@ -290,10 +321,28 @@ def _ist_vorpruefung_gruen(daten: dict[str, Any]) -> bool:
 
 
 def _eintrag_push_zu_urteil_s(daten: dict[str, Any]) -> float | None:
-    roh = daten.get("push_zu_urteil_s")
-    if isinstance(roh, (int, float)) and not isinstance(roh, bool) and math.isfinite(roh) and roh >= 0:
-        return round(float(roh), 2)
-    return dauer_push_zu_urteil_s(daten.get("push_zeit"), daten.get("urteil_zeit") or daten.get("zeit"))
+    direkt = _nicht_negative_zahl(daten.get("push_zu_urteil_s"))
+    if direkt is not None:
+        return round(direkt, 2)
+    aus_zeit = dauer_push_zu_urteil_s(daten.get("push_zeit"), daten.get("urteil_zeit") or daten.get("zeit"))
+    if aus_zeit is not None:
+        return aus_zeit
+    warte_bis_master = _nicht_negative_zahl(daten.get("warte_bis_master_s"))
+    if warte_bis_master is not None:
+        return round(warte_bis_master, 2)
+    return None
+
+
+def _eintrag_warte_s(daten: dict[str, Any]) -> float | None:
+    """Liest ``warte_s`` direkt oder leitet es im Fahrtenbuch aus ``warte_bis_master_s - gate_s`` ab."""
+    direkt = _nicht_negative_zahl(daten.get("warte_s"))
+    if direkt is not None:
+        return round(direkt, 3)
+    warte_bis_master = _nicht_negative_zahl(daten.get("warte_bis_master_s"))
+    if warte_bis_master is None:
+        return None
+    gate_s = _nicht_negative_zahl(daten.get("gate_s")) or 0.0
+    return round(max(0.0, warte_bis_master - gate_s), 3)
 
 
 @dataclass(frozen=True)
@@ -397,14 +446,9 @@ def auswerten_m9_m13(
         pzu = _eintrag_push_zu_urteil_s(daten)
         if pzu is not None:
             dauern.append(pzu)
-        warte_roh = daten.get("warte_s")
-        if (
-            isinstance(warte_roh, (int, float))
-            and not isinstance(warte_roh, bool)
-            and math.isfinite(warte_roh)
-            and warte_roh >= 0
-        ):
-            warten.append(float(warte_roh))
+        warte_wert = _eintrag_warte_s(daten)
+        if warte_wert is not None:
+            warten.append(warte_wert)
         if urteil_dt is not None:
             tag_str = urteil_dt.date().isoformat()
             pro_tag.setdefault(tag_str, []).append(daten)
