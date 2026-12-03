@@ -45,9 +45,18 @@ def _umgebung(ordner: Path, gib: int = 1, kerne: int = 1) -> dict[str, str]:
             "TO_SPAWN_SPEICHER_MEMINFO": str(meminfo),
             "TO_SPAWN_SPEICHER_KERNE": str(kerne),
             "TO_SPAWN_PARKHAUS_ORDNER": str(ordner / "parkhaus"),
+            "TO_SPAWN_TEST_BIN": str(ordner / "bin"),
         }
     )
+    (ordner / "bin").mkdir(exist_ok=True)
     return env
+
+
+def _kind(ordner: Path, name: str, code: str) -> str:
+    """Kind-Skript im Attrappen-Ordner (einzig erlaubter Weg für echte Kinder unter Test)."""
+    datei = ordner / "bin" / f"{name}.py"
+    datei.write_text(code, encoding="utf-8")
+    return str(datei)
 
 
 def _platz(env: dict[str, str], art: str, *befehl: str) -> subprocess.Popen[str]:
@@ -80,7 +89,8 @@ def test_toter_halter_gibt_platz_frei(tmp_path: Path) -> None:
     env = _umgebung(tmp_path)
     marken = tmp_path / "marken"
     marken.mkdir()
-    halter = _platz(env, "voll", sys.executable, "-c", _MARKE_SCHLAFEN, str(marken), "0", "60")
+    schlafen = _kind(tmp_path, "schlafen", _MARKE_SCHLAFEN)
+    halter = _platz(env, "voll", sys.executable, schlafen, str(marken), "0", "60")
     try:
         _warte_auf(marken / "0.start")
         _hart_toeten(halter.pid)
@@ -90,7 +100,7 @@ def test_toter_halter_gibt_platz_frei(tmp_path: Path) -> None:
             halter.kill()
         halter.communicate()
     start = time.monotonic()
-    zweiter = _platz(env, "voll", sys.executable, "-c", "pass")
+    zweiter = _platz(env, "voll", sys.executable, _kind(tmp_path, "nichts", "pass"))
     _, fehler = zweiter.communicate(timeout=20)
     assert zweiter.returncode == 0, fehler
     assert time.monotonic() - start < 10
@@ -100,7 +110,8 @@ def test_cli_wartende_ruecken_nach_nie_zwei_gleichzeitig(tmp_path: Path) -> None
     env = _umgebung(tmp_path)
     marken = tmp_path / "marken"
     marken.mkdir()
-    kinder = [_platz(env, "voll", sys.executable, "-c", _MARKE_SCHLAFEN, str(marken), str(i), "1.0") for i in range(3)]
+    schlafen = _kind(tmp_path, "schlafen", _MARKE_SCHLAFEN)
+    kinder = [_platz(env, "voll", sys.executable, schlafen, str(marken), str(i), "1.0") for i in range(3)]
     fehler_texte = []
     for kind in kinder:
         _, fehler = kind.communicate(timeout=90)
@@ -115,7 +126,8 @@ def test_cli_wartende_ruecken_nach_nie_zwei_gleichzeitig(tmp_path: Path) -> None
 
 def test_cli_reicht_exit_durch_und_merkt_bedarf(tmp_path: Path) -> None:
     env = _umgebung(tmp_path, gib=16, kerne=8)
-    kind = _platz(env, "gate", sys.executable, "-c", "import time; time.sleep(0.5); raise SystemExit(3)")
+    exit3 = _kind(tmp_path, "exit3", "import time\ntime.sleep(0.5)\nraise SystemExit(3)\n")
+    kind = _platz(env, "gate", sys.executable, exit3)
     _, fehler = kind.communicate(timeout=30)
     assert kind.returncode == 3, fehler
     bedarf = json.loads((tmp_path / "parkhaus" / "bedarf.json").read_text(encoding="utf-8"))
@@ -124,7 +136,7 @@ def test_cli_reicht_exit_durch_und_merkt_bedarf(tmp_path: Path) -> None:
 
 def test_cli_nicht_startbar_127_und_leer_ist_argumentfehler(tmp_path: Path) -> None:
     env = _umgebung(tmp_path, gib=16, kerne=8)
-    kind = _platz(env, "gate", str(tmp_path / "gibt-es-nicht"))
+    kind = _platz(env, "gate", str(tmp_path / "bin" / "gibt-es-nicht"))
     _, fehler = kind.communicate(timeout=30)
     assert kind.returncode == parkhaus.NICHT_STARTBAR_EXIT, fehler
     assert "nicht startbar" in fehler

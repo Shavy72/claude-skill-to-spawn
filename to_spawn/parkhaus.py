@@ -41,7 +41,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from to_spawn import config, prozessbaum, speicher, sperre
+from to_spawn import config, prozessbaum, speicher, sperre, starter
 
 log = logging.getLogger("to_spawn.parkhaus")
 
@@ -286,7 +286,7 @@ def ausfuehren(art: str, befehl: Sequence[str]) -> int:
     spitze = 0
     with platz(art):
         try:
-            kind = subprocess.Popen(list(befehl), **prozessbaum.fensterlos())
+            kind = starter.starte(list(befehl), notnagel=None)
         except OSError as fehler:
             log.error("Befehl nicht startbar: %s (%s)", befehl[0], fehler)
             return NICHT_STARTBAR_EXIT
