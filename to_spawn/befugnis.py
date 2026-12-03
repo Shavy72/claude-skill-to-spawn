@@ -889,7 +889,8 @@ def _kanon_pfad(pfad: str, cwd: Path | None = None, *, real: bool = False) -> st
     if sys.platform == "win32" and (msys := re.fullmatch(r"/([a-zA-Z])(/.*)?", s)):
         s = f"{msys.group(1).upper()}:{msys.group(2) or '/'}"
     ist_posix_ohne_lw = s.startswith("/")
-    if real and not (sys.platform == "win32" and ist_posix_ohne_lw):
+    ist_win_lw = bool(re.match(r"^[a-zA-Z]:", s))
+    if real and not (sys.platform == "win32" and ist_posix_ohne_lw) and not (sys.platform != "win32" and ist_win_lw):
         p_obj = Path(s)
         if not p_obj.is_absolute() and cwd is not None:
             p_obj = cwd / p_obj
@@ -1141,6 +1142,17 @@ def _rm_pfad_erlaubt(
     ziel_real = _kanon_pfad(aufgeloest, cwd, real=True)
     if ziel_lex is None:
         return False
+    # Relativer Ausbruch per ``..`` aus dem eigenen Worktree bleibt gesperrt (auch wenn der Worktree unter /tmp oder ~/wt liegt).
+    if ist_relativ and kontext is not None and kontext.lokal and (norm_rel == ".." or norm_rel.startswith("../")):
+        wt = _git_worktree_wurzel(cwd)
+        if wt is not None:
+            wt_lex = _kanon_pfad(str(wt), real=False)
+            wt_real = _kanon_pfad(str(wt), real=True)
+            im_wt = (wt_lex is not None and _ist_unterhalb(ziel_lex, wt_lex)) and (
+                ziel_real is None or wt_real is None or _ist_unterhalb(ziel_real, wt_real)
+            )
+            if not im_wt:
+                return False
     heim_kanon = _heim_kanon()
     wurzeln = _erlaubte_rm_wurzeln(kontext, heim_kanon)
     wurzel_menge = {w.rstrip("/") for w in wurzeln}
