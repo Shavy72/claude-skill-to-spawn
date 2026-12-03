@@ -275,7 +275,7 @@ _DURCHREICHEN = re.compile(
     r"|\beval|\bssh\b[^;&|\n]*|\bxargs(?:\s+-\S+)*"
     r"|\btimeout\s+(?:-\S+\s+)*\S+|\bwatch(?:\s+-\S+)*)\s*$"
 )
-_ENV = r"\.env(?!\.(?:example|sample|template|dist))(?!\w)"
+_ENV = r"(?:(?<=^)|(?<=[\\/\s='\">]))\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w-])"
 #: Anfang eines Befehlsteils samt Vorsätzen, die den Befehl nur weiterreichen.
 _START = (
     r"(?:^|[;&|(`\n]|\$\()\s*(?:(?:sudo|exec|nohup|env|time|command)\s+(?:-\S+\s+)*)*(?:\w+=\S*\s+)*"
@@ -972,10 +972,15 @@ def _shell_wrapper_befehl(shell_base: str, args: list[_ShellToken]) -> tuple[str
     if shell_base == "cmd":
         i = 0
         while i < len(args):
-            klein = args[i].wert.lower()
-            if klein in ("/c", "/k", "-c"):
+            w = args[i].wert
+            klein = w.lower()
+            if klein in ("/c", "/k", "//c", "//k", "-c"):
                 innen = " ".join(t.wert for t in args[i + 1 :]).strip()
                 return (innen or None), False, False, None
+            for pfx in ("//c", "//k", "/c", "/k"):
+                if klein.startswith(pfx) and len(w) > len(pfx):
+                    innen = " ".join([w[len(pfx) :], *(t.wert for t in args[i + 1 :])]).strip()
+                    return (innen or None), False, False, None
             if klein.startswith("/") and len(klein) >= 2:
                 i += 1
                 continue
@@ -1346,14 +1351,19 @@ def _ist_test_pfad(pfad: str) -> bool:
     return norm.startswith("tests/") or "/tests/" in norm
 
 
-def _ist_deploy_skript_arg(arg: str) -> bool:
-    """True, wenn ``arg`` nach einem Deploy-/Rollout-/Release-/Publish-/Live-Skript aussieht."""
+_DEPLOY_SKRIPT_WORT = re.compile(r"(?<![a-z])(?:deploy|rollout|release|publish)(?![a-z])")
+
+
+def _ist_deploy_skript_arg(arg: str, *, nur_skriptpfad: bool = False) -> bool:
+    """True, wenn ``arg`` ein expliziter Deploy-/Rollout-/Release-/Publish-Skript- oder Target-Name ist."""
     klein = arg.strip().lower()
     if not klein or klein.startswith("-") or "=" in klein:
         return False
     if _ist_staging_nur(klein) or _ist_test_pfad(klein):
         return False
-    return bool(re.search(r"(?:deploy|rollout|release|publish|live|ship)", klein))
+    if nur_skriptpfad and not ("/" in klein or "\\" in klein or re.search(r"\.(?:sh|ps1|py|js|ts|bat|cmd)$", klein)):
+        return False
+    return bool(_DEPLOY_SKRIPT_WORT.search(klein))
 
 
 def _rm_pfad_erlaubt(
@@ -1362,6 +1372,7 @@ def _rm_pfad_erlaubt(
     einzelzitat: bool,
     kontext: _HookKontext | None,
     cwd_override: str | None = None,
+    wurzel_erlaubt: bool = False,
 ) -> bool:
     if not einzelzitat and ("$(" in pfad or "`" in pfad):
         return False
@@ -1385,7 +1396,9 @@ def _rm_pfad_erlaubt(
             return False
         norm_rel = posixpath.normpath(p_slash)
         if kontext is None:
-            if norm_rel != "." and norm_rel != ".." and not norm_rel.startswith("../"):
+            if (wurzel_erlaubt and norm_rel == ".") or (
+                norm_rel != "." and norm_rel != ".." and not norm_rel.startswith("../")
+            ):
                 return True
             if cwd is None:
                 return False
@@ -1404,11 +1417,14 @@ def _rm_pfad_erlaubt(
             rest = posixpath.normpath(p_slash[2:])
             if rest in (".", "..") or rest.startswith("../"):
                 return False
+            if wurzel_erlaubt and rest in ("wt", "tmp-bau"):
+                return True
             ziel_tilde = "~/" + rest
             return bool(_RM_ERLAUBT.match(ziel_tilde)) and rest not in ("wt", "tmp-bau")
         if p_slash.startswith("/"):
             norm = posixpath.normpath(p_slash)
-            return bool(_RM_ERLAUBT.match(norm))
+            pruef = norm.rstrip("/") + "/" if wurzel_erlaubt else norm
+            return bool(_RM_ERLAUBT.match(pruef))
         return False
     else:
         aufgeloest = pfad
@@ -1433,21 +1449,27 @@ def _rm_pfad_erlaubt(
     ziel_real = _kanon_pfad(aufgeloest, cwd, real=True)
     if ziel_lex is None:
         return False
+
+    def _in_wurzel(ziel: str, w: str) -> bool:
+        return _ist_unterhalb(ziel, w) or (wurzel_erlaubt and ziel.rstrip("/") == w.rstrip("/"))
+
     # Relativer Ausbruch per ``..`` aus dem eigenen Worktree bleibt gesperrt (auch unter Temp-Ordner oder ~/wt).
     if ist_relativ and kontext is not None and kontext.lokal and (norm_rel == ".." or norm_rel.startswith("../")):
         wt = _git_worktree_wurzel(cwd)
         if wt is not None:
             wt_lex = _kanon_pfad(str(wt), real=False)
             wt_real = _kanon_pfad(str(wt), real=True)
-            im_wt = (wt_lex is not None and _ist_unterhalb(ziel_lex, wt_lex)) and (
-                ziel_real is None or wt_real is None or _ist_unterhalb(ziel_real, wt_real)
+            im_wt = (wt_lex is not None and _in_wurzel(ziel_lex, wt_lex)) and (
+                ziel_real is None or wt_real is None or _in_wurzel(ziel_real, wt_real)
             )
             if not im_wt:
                 return False
     heim_kanon = _heim_kanon()
     wurzeln = _erlaubte_rm_wurzeln(kontext, heim_kanon)
     wurzel_menge = {w.rstrip("/") for w in wurzeln}
-    if ziel_lex.rstrip("/") in wurzel_menge or (ziel_real is not None and ziel_real.rstrip("/") in wurzel_menge):
+    if not wurzel_erlaubt and (
+        ziel_lex.rstrip("/") in wurzel_menge or (ziel_real is not None and ziel_real.rstrip("/") in wurzel_menge)
+    ):
         return False
     in_heim = any(
         ziel_lex.rstrip("/") == h.rstrip("/")
@@ -1455,14 +1477,14 @@ def _rm_pfad_erlaubt(
         or (ziel_real is not None and (ziel_real.rstrip("/") == h.rstrip("/") or _ist_unterhalb(ziel_real, h)))
         for h in heim_kanon
     )
-    if not in_heim and _RM_ERLAUBT.match(ziel_lex):
+    if not in_heim and _RM_ERLAUBT.match(ziel_lex.rstrip("/") + "/" if wurzel_erlaubt else ziel_lex):
         return True
-    if any(_ist_unterhalb(ziel_lex, w) for w in wurzeln):
+    if any(_in_wurzel(ziel_lex, w) for w in wurzeln):
         # Symlink-Ausbruch abfangen, falls ein übergeordneter Teil existiert und nach außen zeigt.
         if ziel_real is not None and ziel_real != ziel_lex:
-            return any(_ist_unterhalb(ziel_real, w) for w in wurzeln)
+            return any(_in_wurzel(ziel_real, w) for w in wurzeln)
         return True
-    return ziel_real is not None and any(_ist_unterhalb(ziel_real, w) for w in wurzeln)
+    return ziel_real is not None and any(_in_wurzel(ziel_real, w) for w in wurzeln)
 
 
 _LOESCH_BEFEHLE = frozenset({"rm", "unlink", "shred", "rmdir", "del", "erase", "rd", "remove-item", "ri"})
@@ -1517,23 +1539,55 @@ _DEPLOY_RUNNER = frozenset(
 )
 _PS_LOESCH_MIT_WERT = frozenset({"-path", "-literalpath", "-p", "-lp"})
 _PS_OPT_MIT_WERT = frozenset(
-    {"-filter", "-include", "-exclude", "-erroraction", "-warningaction", "-outvariable", "-errorvariable"}
+    {
+        "-filter",
+        "-include",
+        "-exclude",
+        "-depth",
+        "-attributes",
+        "-erroraction",
+        "-warningaction",
+        "-outvariable",
+        "-errorvariable",
+    }
 )
-_INLINE_GEFAHR = re.compile(
-    r"(?:"
-    + _ENV
-    + r"|\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b|\.(?:unlink|rmdir)\s*\("
-    + r"|\.(?:rm|rmdir|unlink)sync\s*\(|\bfs\.(?:promises\.)?(?:rm|rmdir|unlink)\s*\()",
+_PS_LIST_BEFEHLE = frozenset({"get-childitem", "gci", "dir", "ls", "get-item", "gi"})
+_PS_FILTER_BEFEHLE = frozenset({"where-object", "where", "?", "select-object", "select", "sort-object", "sort"})
+_INLINE_OPEN_SCHREIB = re.compile(
+    r"\bopen\s*\([^()\n]*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]",
+    re.IGNORECASE,
+)
+_INLINE_SCHREIB_FUNKTION = re.compile(
+    r"\b(?:write_text|write_bytes|writefile(?:sync)?|appendfile(?:sync)?|createwritestream)\s*\(",
+    re.IGNORECASE,
+)
+_INLINE_LOESCH_CALL = re.compile(
+    r"(?:\bshutil\.rmtree|\bos\.(?:remove|unlink|rmdir|removedirs)"
+    r"|\.(?:rm|rmdir|unlink)sync|\bfs\.(?:promises\.)?(?:rm|rmdir|unlink))"
+    r"\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")",
+    re.IGNORECASE,
+)
+_INLINE_PATH_LOESCH = re.compile(
+    r"\bPath\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")\s*\)\s*\.(?:unlink|rmdir)\s*\(",
     re.IGNORECASE,
 )
 _INLINE_EXEC_HINWEIS = re.compile(
     r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|child_process|execsync|spawnsync)\b",
     re.IGNORECASE,
 )
-_INLINE_DATEI_SCHREIB = re.compile(
-    r"\b(?:open|write_text|write_bytes|writefile(?:sync)?|appendfile(?:sync)?)\s*\(",
-    re.IGNORECASE,
-)
+_GH_OPT_MIT_WERT = frozenset({"-r", "--repo", "--hostname"})
+_CLI_OPT_MIT_WERT: dict[str, frozenset[str]] = {
+    "systemctl": frozenset({"-h", "--host", "-m", "--machine", "--root", "-t", "--type"}),
+    "npm": frozenset({"--prefix", "-c", "--cwd", "--userconfig"}),
+    "pnpm": frozenset({"-c", "--dir", "--filter", "-f"}),
+    "yarn": frozenset({"--cwd"}),
+    "kubectl": frozenset({"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user"}),
+    "helm": frozenset({"-n", "--namespace", "--kube-context", "--kubeconfig"}),
+    "aws": frozenset({"--profile", "--region", "--endpoint-url", "--output"}),
+    "gcloud": frozenset({"--project", "--account", "--configuration"}),
+    "terraform": frozenset({"-chdir"}),
+}
+_DOCKER_LOKALE_KONTEXTE = frozenset({"default", "desktop-linux", "rootless", "colima", "orbstack", "rancher-desktop"})
 _CD_BEFEHLE = frozenset({"cd", "chdir", "set-location", "sl"})
 _PUSHD_BEFEHLE = frozenset({"pushd", "push-location"})
 _POPD_BEFEHLE = frozenset({"popd", "pop-location"})
@@ -1948,16 +2002,28 @@ def _curl_oder_wget_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _H
     return not all(_ist_lokale_url(u) for u in urls)
 
 
+def _naechster_unterbefehl(tokens: list[_ShellToken], mit_wert: frozenset[str]) -> tuple[str, list[_ShellToken]]:
+    """Erstes Positions-Argument (Unterbefehl) hinter Optionen inkl. Wert-Optionen."""
+    i = 0
+    while i < len(tokens):
+        w = tokens[i].wert
+        if w == "--":
+            i += 1
+            break
+        if not w.startswith("-") or w == "-":
+            break
+        kl = w.lower()
+        i += 2 if kl in mit_wert else 1
+    if i >= len(tokens):
+        return "", []
+    return tokens[i].wert.lower(), tokens[i + 1 :]
+
+
 def _gh_glied_gesperrt(args: list[_ShellToken]) -> bool:
     """Prüft ``gh`` strukturell nach Unterbefehl (nie über Text in ``--body``/``--title``)."""
-    i = 0
-    while i < len(args) and args[i].wert.startswith("-"):
-        kl = args[i].wert.lower()
-        i += 2 if kl in ("-r", "--repo", "--hostname") else 1
-    if i >= len(args):
+    sub, rest = _naechster_unterbefehl(args, _GH_OPT_MIT_WERT)
+    if not sub:
         return False
-    sub = args[i].wert.lower()
-    rest = args[i + 1 :]
     if sub in ("auth", "secret"):
         return True
     if sub == "api":
@@ -1987,7 +2053,7 @@ def _gh_glied_gesperrt(args: list[_ShellToken]) -> bool:
                 return True
             j += 1
         return False
-    sub2 = next((t.wert.lower() for t in rest if not t.wert.startswith("-")), "")
+    sub2, _ = _naechster_unterbefehl(rest, _GH_OPT_MIT_WERT)
     if sub == "pr" and sub2 == "merge":
         return True
     if sub == "workflow" and sub2 == "run":
@@ -2003,13 +2069,69 @@ def _gh_glied_gesperrt(args: list[_ShellToken]) -> bool:
     return False
 
 
-def _docker_glied_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _HookKontext) -> bool:
-    """Prüft ``docker``/``docker-compose`` lokal und strenger auf fremden Hosts (``ssh``)."""
-    i = 0
+def _ist_lokaler_docker_host(host: str) -> bool:
+    h = host.strip().lower()
+    if not h:
+        return True
+    return h.startswith(("unix://", "npipe://")) or bool(
+        re.fullmatch(r"(?:tcp|http)://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/?", h)
+    )
+
+
+def _docker_glied_gesperrt(
+    cmd_base: str,
+    args: list[_ShellToken],
+    kontext: _HookKontext,
+    env_vars: dict[str, str] | None = None,
+) -> bool:
+    """Prüft ``docker``/``docker-compose`` lokal und strenger auf fremden Hosts (``ssh``/``-H``/``--context``)."""
+    ist_lokal = kontext.lokal
+    if env_vars:
+        for k, v in env_vars.items():
+            ku = k.upper()
+            if ku == "DOCKER_HOST" and v.strip() and not _ist_lokaler_docker_host(v):
+                ist_lokal = False
+            elif ku == "DOCKER_CONTEXT" and v.strip() and v.strip().lower() not in _DOCKER_LOKALE_KONTEXTE:
+                ist_lokal = False
+
+    def _scan_docker_opts(toks: list[_ShellToken], extra_mit_wert: frozenset[str]) -> int:
+        nonlocal ist_lokal
+        k = 0
+        while k < len(toks) and toks[k].wert.startswith("-"):
+            w = toks[k].wert
+            kl = w.lower()
+            if w == "-H" or kl == "--host":
+                val = toks[k + 1].wert if k + 1 < len(toks) else ""
+                if not _ist_lokaler_docker_host(val):
+                    ist_lokal = False
+                k += 2
+                continue
+            if w.startswith("-H") and len(w) > 2:
+                if not _ist_lokaler_docker_host(w[2:].lstrip("=")):
+                    ist_lokal = False
+                k += 1
+                continue
+            if kl.startswith("--host="):
+                if not _ist_lokaler_docker_host(w.split("=", 1)[1]):
+                    ist_lokal = False
+                k += 1
+                continue
+            if kl in ("-c", "--context"):
+                val = toks[k + 1].wert.strip().lower() if k + 1 < len(toks) else ""
+                if val not in _DOCKER_LOKALE_KONTEXTE:
+                    ist_lokal = False
+                k += 2
+                continue
+            if kl.startswith("--context="):
+                if w.split("=", 1)[1].strip().lower() not in _DOCKER_LOKALE_KONTEXTE:
+                    ist_lokal = False
+                k += 1
+                continue
+            k += 2 if kl in extra_mit_wert else 1
+        return k
+
     if cmd_base == "docker":
-        while i < len(args) and args[i].wert.startswith("-"):
-            kl = args[i].wert.lower()
-            i += 2 if kl in ("-h", "--host", "-c", "--context", "--config", "-l", "--log-level") else 1
+        i = _scan_docker_opts(args, frozenset({"--config", "-l", "--log-level"}))
         if i >= len(args):
             return False
         sub = args[i].wert.lower()
@@ -2019,19 +2141,15 @@ def _docker_glied_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _Hoo
         rest = args
 
     if sub == "compose":
-        j = 0
-        while j < len(rest) and rest[j].wert.startswith("-"):
-            kl = rest[j].wert.lower()
-            j += (
-                2
-                if kl in ("-f", "--file", "-p", "--project-name", "--env-file", "--profile", "--project-directory")
-                else 1
-            )
+        j = _scan_docker_opts(
+            rest,
+            frozenset({"-f", "--file", "-p", "--project-name", "--env-file", "--profile", "--project-directory"}),
+        )
         if j >= len(rest):
             return False
         c_sub = rest[j].wert.lower()
         c_flags = [t.wert.lower() for t in rest[j + 1 :]]
-        if not kontext.lokal and c_sub in ("up", "down", "restart", "stop", "rm", "kill", "start"):
+        if not ist_lokal and c_sub in ("up", "down", "restart", "stop", "rm", "kill", "start"):
             return True
         return c_sub == "down" and any(f in ("-v", "--volumes") for f in c_flags)
 
@@ -2042,7 +2160,7 @@ def _docker_glied_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _Hoo
         return True
     if sub == "system" and sub2 == "prune":
         return True
-    if not kontext.lokal and sub in (
+    if not ist_lokal and sub in (
         "restart",
         "stop",
         "rm",
@@ -2112,6 +2230,10 @@ def _rsync_glied_gesperrt(
             return True
         pos.append(tok)
         i += 1
+    if len(pos) >= 2 and _PFAD.search(pos[-1].wert.lower()):
+        return True
+    if not kontext.lokal and any(_PFAD.search(t.wert.lower()) for t in pos):
+        return True
     if not hat_delete:
         return False
     if not pos:
@@ -2126,17 +2248,30 @@ def _rsync_glied_gesperrt(
     return not _rm_pfad_erlaubt(ziel.wert, einzelzitat=ziel.einzelzitat, kontext=kontext, cwd_override=akt_cwd)
 
 
+def _pruefe_argv(tokens: list[_ShellToken], kontext: _HookKontext) -> bool:
+    """Prüft eine bereits zerlegte Token-Liste (``xargs``, ``subprocess.run([...])``) ohne Shell-Neu-Zerlegung."""
+    if not tokens:
+        return False
+    zeile_nr, _ = _hook_glieder_pruefen("", kontext, glieder_vorgabe=[_ShellGlied(tokens=tokens)])
+    return zeile_nr is not None
+
+
 def _inline_code_gefaehrlich(code: str, kontext: _HookKontext) -> bool:
-    """Prüft Inline-Code (``python -c``, ``node -e``, Heredoc) auf Löschen, ``.env``-Schreiben und gefährliche Subprozesse."""
-    if _INLINE_GEFAHR.search(code):
+    """Prüft Inline-Code (``python -c``, ``node -e``, Heredoc) auf fremdes Löschen, ``.env``-Schreiben und gefährliche Subprozesse."""
+    if not kontext.lokal and _PFAD.search(code):
         return True
-    if _INLINE_DATEI_SCHREIB.search(code) and _PFAD.search(code):
+    if (_INLINE_OPEN_SCHREIB.search(code) or _INLINE_SCHREIB_FUNKTION.search(code)) and _PFAD.search(code):
         return True
+    for muster in (_INLINE_LOESCH_CALL, _INLINE_PATH_LOESCH):
+        for m in muster.finditer(code):
+            pfad = m.group(1) or m.group(2)
+            if pfad and not _rm_pfad_erlaubt(pfad, einzelzitat=True, kontext=kontext):
+                return True
     if _INLINE_EXEC_HINWEIS.search(code):
-        # Einfache Argv-Listen (``['git', 'push', ...]``) und direkte Befehls-Strings prüfen.
+        # Einfache Argv-Listen (``['git', 'push', ...]``) direkt als Token-Glied prüfen (nie per Space zusammenkleben).
         for m_liste in re.finditer(r"\[([^\[\]]+)\]", code):
             teile = [m.group(1) or m.group(2) for m in re.finditer(r"'([^']*)'|\"([^\"]*)\"", m_liste.group(1))]
-            if teile and _befehl_zeile(" ".join(teile), kontext=kontext) is not None:
+            if teile and _pruefe_argv([_ShellToken(t, einzelzitat=True) for t in teile], kontext):
                 return True
         for m_str in re.finditer(
             r"(?:system|popen|execsync|exec|run|call|check_call|check_output)\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")",
@@ -2172,12 +2307,20 @@ def _ps_io_glied_gesperrt(
     return bool(_PFAD.search(innen))
 
 
-def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | None, bool]:
+def _hook_glieder_pruefen(
+    befehl: str,
+    kontext: _HookKontext,
+    *,
+    glieder_vorgabe: list[_ShellGlied] | None = None,
+) -> tuple[int | None, bool]:
     """Strukturelle Shell-Prüfung im Hook-Modus: Normalisierer (Wrapper → Glieder → Handlung je Glied)."""
-    try:
-        glieder, eingebettet = _zerlege_shell(befehl, powershell=kontext.powershell)
-    except _ShellUnlesbar:
-        return None, False
+    if glieder_vorgabe is not None:
+        glieder, eingebettet = glieder_vorgabe, []
+    else:
+        try:
+            glieder, eingebettet = _zerlege_shell(befehl, powershell=kontext.powershell)
+        except _ShellUnlesbar:
+            return None, False
 
     for innen in eingebettet:
         if innen.strip() and _befehl_zeile(innen, kontext=kontext) is not None:
@@ -2402,13 +2545,17 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
                             return zeile_nr, True
                         for pfad, einzel in kandidaten:
                             if glied_unbekannt or not _rm_pfad_erlaubt(
-                                pfad, einzelzitat=einzel, kontext=kontext, cwd_override=glied_cwd
+                                pfad,
+                                einzelzitat=einzel,
+                                kontext=kontext,
+                                cwd_override=glied_cwd,
+                                wurzel_erlaubt=(v_base == "find"),
                             ):
                                 return zeile_nr, True
                     else:
                         return zeile_nr, True
                 else:
-                    if _befehl_zeile(" ".join(t.wert for t in args[xj:]), kontext=_sub_kontext(glied_cwd)) is not None:
+                    if _pruefe_argv(args[xj:], _sub_kontext(glied_cwd)):
                         return zeile_nr, True
             continue
 
@@ -2418,9 +2565,41 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
                 return zeile_nr, True
             continue
 
-        # 7. Löschbefehle (rm, unlink, shred, rmdir, del, erase, rd, Remove-Item, ri)
+        # 7. Löschbefehle (rm, unlink, shred, rmdir, del, erase, rd, Remove-Item, ri — inkl. PS-Pipe)
         if cmd_base in _LOESCH_BEFEHLE:
             pfade = _loesch_pfade_aus_args(cmd_base, args, powershell=kontext.powershell)
+            wurzel_ok = False
+            if not pfade and glied.nach_pipe and glied_idx > 0:
+                src_idx = glied_idx - 1
+                while src_idx > 0 and glieder[src_idx].nach_pipe:
+                    s_tok = glieder[src_idx].tokens
+                    s_i = _befehl_anfang(s_tok)
+                    if s_i < len(s_tok):
+                        s_b = _basisname(s_tok[s_i].wert.lstrip("\\")).lower().removesuffix(".exe")
+                        if s_b in _PS_FILTER_BEFEHLE:
+                            src_idx -= 1
+                            continue
+                    break
+                vor = glieder[src_idx]
+                v_idx = _befehl_anfang(vor.tokens)
+                if v_idx >= len(vor.tokens):
+                    return zeile_nr, True
+                v_base = _basisname(vor.tokens[v_idx].wert.lstrip("\\")).lower().removesuffix(".exe")
+                v_args = [
+                    _ShellToken(_ersetze_lokale_vars(t.wert, lokale_vars), "$" in t.wert, False)
+                    if not t.einzelzitat and lokale_vars and "$" in t.wert
+                    else t
+                    for t in vor.tokens[v_idx + 1 :]
+                ]
+                if v_base in _PS_LIST_BEFEHLE:
+                    pfade = _loesch_pfade_aus_args("remove-item", v_args, powershell=True) or [(".", False)]
+                    wurzel_ok = v_base not in ("get-item", "gi")
+                elif v_base in ("echo", "write-output"):
+                    pfade = [(t.wert, t.einzelzitat) for t in v_args if not t.wert.startswith("-")]
+                    if not pfade:
+                        return zeile_nr, True
+                else:
+                    return zeile_nr, True
             if not pfade:
                 continue
             for pfad, einzel in pfade:
@@ -2430,7 +2609,13 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
                     and not re.match(r"^[A-Za-z]:", pfad)
                 ):
                     return zeile_nr, True
-                if not _rm_pfad_erlaubt(pfad, einzelzitat=einzel, kontext=kontext, cwd_override=glied_cwd):
+                if not _rm_pfad_erlaubt(
+                    pfad,
+                    einzelzitat=einzel,
+                    kontext=kontext,
+                    cwd_override=glied_cwd,
+                    wurzel_erlaubt=wurzel_ok,
+                ):
                     return zeile_nr, True
             continue
 
@@ -2479,7 +2664,11 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
             if hat_loesch:
                 for pfad, einzel in such_pfade:
                     if glied_unbekannt or not _rm_pfad_erlaubt(
-                        pfad, einzelzitat=einzel, kontext=kontext, cwd_override=glied_cwd
+                        pfad,
+                        einzelzitat=einzel,
+                        kontext=kontext,
+                        cwd_override=glied_cwd,
+                        wurzel_erlaubt=True,
                     ):
                         return zeile_nr, True
             continue
@@ -2506,11 +2695,12 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
 
         # 12. Container & Dienste (docker, docker-compose, systemctl, service, crontab)
         if cmd_base in ("docker", "docker-compose"):
-            if _docker_glied_gesperrt(cmd_base, args, kontext):
+            eff_env = {**lokale_vars, **env_vars} if (lokale_vars or env_vars) else None
+            if _docker_glied_gesperrt(cmd_base, args, kontext, eff_env):
                 return zeile_nr, True
             continue
         if cmd_base == "systemctl":
-            sub_sc = next((t.wert.lower() for t in args if not t.wert.startswith("-")), "")
+            sub_sc, _ = _naechster_unterbefehl(args, _CLI_OPT_MIT_WERT["systemctl"])
             verboten_sc = (
                 {"restart", "reload", "stop", "disable", "mask"}
                 if kontext.lokal
@@ -2530,7 +2720,7 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
                 return zeile_nr, True
             continue
 
-        # 13. Deploy-, Cloud-, Konto- und Zahlungs-CLIs
+        # 13. Deploy-, Cloud-, Konto- und Zahlungs-CLIs (Programm + Unterbefehl)
         if cmd_base in (
             "stripe",
             "paypal",
@@ -2544,45 +2734,39 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
             "deluser",
         ):
             return zeile_nr, True
-        pos_args = [t.wert.lower() for t in args if not t.wert.startswith("-")]
+        cli_opt = _CLI_OPT_MIT_WERT.get(cmd_base, frozenset())
+        sub1, rest1 = _naechster_unterbefehl(args, cli_opt)
+        sub2, _ = _naechster_unterbefehl(rest1, cli_opt)
         if cmd_base in ("npm", "pnpm", "yarn"):
-            sub1 = pos_args[0] if pos_args else ""
-            sub2 = pos_args[1] if len(pos_args) >= 2 else ""
             if sub1 in ("deploy", "release", "publish") or (sub1 == "run" and sub2 in ("deploy", "release", "publish")):
                 return zeile_nr, True
         elif cmd_base in ("vercel", "netlify", "fly", "flyctl"):
-            if pos_args and pos_args[0] == "deploy":
+            if sub1 == "deploy":
                 return zeile_nr, True
-        elif cmd_base == "twine" and pos_args and pos_args[0] == "upload":
+        elif cmd_base == "twine" and sub1 == "upload":
             return zeile_nr, True
-        elif cmd_base in ("poetry", "uv", "cargo") and pos_args and pos_args[0] == "publish":
+        elif cmd_base in ("poetry", "uv", "cargo") and sub1 == "publish":
             return zeile_nr, True
-        elif cmd_base == "wrangler" and pos_args and pos_args[0] in ("deploy", "publish"):
+        elif cmd_base == "wrangler" and sub1 in ("deploy", "publish"):
             return zeile_nr, True
-        elif cmd_base == "helm" and pos_args and pos_args[0] in ("upgrade", "install", "uninstall"):
+        elif cmd_base == "helm" and sub1 in ("upgrade", "install", "uninstall"):
             return zeile_nr, True
-        elif cmd_base == "kubectl" and pos_args and pos_args[0] in ("apply", "delete", "rollout"):
+        elif cmd_base == "kubectl" and sub1 in ("apply", "delete", "rollout"):
             return zeile_nr, True
-        elif cmd_base == "terraform" and pos_args and pos_args[0] in ("apply", "destroy"):
+        elif cmd_base == "terraform" and sub1 in ("apply", "destroy"):
             return zeile_nr, True
-        elif cmd_base == "bw" and pos_args:
+        elif cmd_base == "bw" and sub1:
             return zeile_nr, True
-        elif (
-            cmd_base == "op"
-            and pos_args
-            and pos_args[0] in ("read", "item", "signin", "inject", "account", "user", "vault", "document")
-        ):
+        elif cmd_base == "op" and sub1 in ("read", "item", "signin", "inject", "account", "user", "vault", "document"):
             return zeile_nr, True
-        elif cmd_base == "aws" and pos_args:
-            if pos_args[0] in ("iam", "secretsmanager", "sts", "organizations") or (
-                pos_args[0] == "s3" and len(pos_args) >= 2 and pos_args[1] == "rm"
-            ):
+        elif cmd_base == "aws" and sub1:
+            if sub1 in ("iam", "secretsmanager", "sts", "organizations") or (sub1 == "s3" and sub2 == "rm"):
                 return zeile_nr, True
-        elif cmd_base == "gcloud" and pos_args and pos_args[0] in ("auth", "iam"):
+        elif cmd_base == "gcloud" and sub1 in ("auth", "iam"):
             return zeile_nr, True
-        elif cmd_base == "az" and pos_args and pos_args[0] in ("ad", "keyvault"):
+        elif cmd_base == "az" and sub1 in ("ad", "keyvault"):
             return zeile_nr, True
-        elif cmd_base == "vault" and pos_args and pos_args[0] in ("kv", "write", "delete", "auth"):
+        elif cmd_base == "vault" and sub1 in ("kv", "write", "delete", "auth"):
             return zeile_nr, True
 
         if cmd_base in _DEPLOY_PROD_BEFEHLE and any(t.wert.lower() in ("--prod", "--production") for t in args):
@@ -2615,8 +2799,8 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
             if any(_inline_code_gefaehrlich(c, sub_ctx) for c in code_stuecke):
                 return zeile_nr, True
 
-        # 15. Deploy-Skripte (nur als ausgeführter Befehl oder Runner-Ziel, nie bei git add / ruff / cat / commit)
-        if _ist_deploy_skript_arg(cmd_clean):
+        # 15. Deploy-Skripte (nur als expliziter Skript-Aufruf oder Runner-Ziel, Wortgrenzen)
+        if _ist_deploy_skript_arg(cmd_clean, nur_skriptpfad=True):
             return zeile_nr, True
         if cmd_base in _DEPLOY_RUNNER or ist_py:
             for k, tok in enumerate(args):
@@ -2634,6 +2818,14 @@ def _hook_glieder_pruefen(befehl: str, kontext: _HookKontext) -> tuple[int | Non
         # 16. Geheimnis-Dateien schreiben (und auf fremdem Host auch lesen) + PowerShell [IO.File]::…
         if _ps_io_glied_gesperrt(cmd_roh, glied_cwd, glied_unbekannt, kontext):
             return zeile_nr, True
+        if cmd_base == "dd":
+            for tok in args:
+                kl = tok.wert.lower()
+                if kl.startswith("of=") and _PFAD.search(kl[3:]):
+                    return zeile_nr, True
+                if not kontext.lokal and kl.startswith("if=") and _PFAD.search(kl[3:]):
+                    return zeile_nr, True
+            continue
         if cmd_base in _SCHREIB_BEFEHLE_PFAD:
             for tok in args:
                 w = tok.wert

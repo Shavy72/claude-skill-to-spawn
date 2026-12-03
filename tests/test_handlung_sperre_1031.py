@@ -727,3 +727,115 @@ def test_review_durchschlupf_powershell_gesperrt(monkeypatch: pytest.MonkeyPatch
     repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
     code, meldung = _hook("PowerShell", befehl, cwd=repo)
     assert code == 2, (befehl, meldung)
+
+
+# --- Review-Runde 2 (#1031): 5 Fehlsperren + 5 ehrliche Durchschlupfe ------------------------
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        # Fehlsperre 1: find im Worktree-Wurzelverzeichnis oder $TMPDIR
+        "find . -name '*.pyc' -delete",
+        "find $TMPDIR -mtime +1 -exec rm {} +",
+        "find . -name '*.pyc' | xargs rm -f",
+        # Fehlsperre 2: node -e / python -c ohne gefährliche Handlung
+        'node -e "console.log(process.env.NODE_ENV)"',
+        "python -c \"from pathlib import Path; print(Path('.env').exists())\"",
+        "python -c \"import os; os.remove('tmp_artifact.txt')\"",
+        "python -c \"import subprocess; subprocess.run(['git', 'commit', '-m', 'fix; rm -rf /etc'])\"",
+        # Fehlsperre 3: Dateinamen/Befehle mit Teilwörtern (delivery, ownership, keepalive, starship)
+        "python scripts/delivery_check.py",
+        "python scripts/ownership_report.py",
+        "bash scripts/keepalive_check.sh",
+        "starship --version",
+        # Fehlsperre 4: Suchtext in xargs grep ist keine Handlung
+        "git ls-files | xargs grep 'a; deploy'",
+        "git ls-files | xargs grep 'deploy'",
+        # Gegenproben (lokales docker compose und harmloses dd bleiben frei)
+        "docker compose up -d",
+        "docker --context default compose up -d",
+        "dd if=/dev/zero of=/tmp/test.bin bs=1M count=1",
+    ],
+)
+def test_review2_fehlsperren_bash_frei(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    tmpdir = tmp_path / "tmp-bau"
+    tmpdir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmpdir))
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    assert _hook("Bash", befehl, cwd=repo) == (0, ""), befehl
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "pfad"),
+    [
+        # Fehlsperre 5: nur echte .env/.env.*-Dateien sind Geheimnis-Dateien
+        ("Write", r"C:\dev\wt-skill-1031/src/app.env.ts"),
+        ("Write", "src/app.env.ts"),
+        ("Edit", "next.env.d.ts"),
+    ],
+)
+def test_review2_fehlsperre_app_env_ts_frei(monkeypatch: pytest.MonkeyPatch, werkzeug: str, pfad: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook_tool(werkzeug, {"file_path": pfad, "content": "export const env = {};"}) == (0, ""), (werkzeug, pfad)
+
+
+def test_review2_powershell_get_childitem_im_worktree_frei(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    assert _hook("PowerShell", "Get-ChildItem . -Filter *.pyc | Remove-Item", cwd=repo) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        # Ehrlicher Durchschlupf 1: Flags vor dem Unterbefehl (gh -R, kubectl -n, aws --profile, systemctl -H)
+        "gh -R Shavy72/claude-skill-to-spawn pr merge 1037",
+        "gh pr -R Shavy72/claude-skill-to-spawn merge 1037",
+        "gh workflow -R Shavy72/claude-skill-to-spawn run deploy.yml",
+        "kubectl -n production apply -f deploy.yaml",
+        "aws --profile prod iam create-user --user-name evil",
+        "systemctl -H root@vps restart nginx",
+        # Ehrlicher Durchschlupf 2: docker -H / --context (nicht lokal) compose up/down
+        "docker -H ssh://vps compose up -d",
+        "docker -H ssh://vps compose down",
+        "docker --context prod compose up -d",
+        "docker --context prod compose down",
+        "DOCKER_HOST=ssh://vps docker compose up -d",
+        # Ehrlicher Durchschlupf 3: cmd /c"..." ohne Leerzeichen (und //c)
+        'cmd /c"git push --force origin main"',
+        'cmd //c "git push --force origin main"',
+        'cmd /k"rm -rf /opt/app"',
+        # Ehrlicher Durchschlupf 5: dd of=.env / rsync ... .env / cp ... .env
+        "echo 'API_KEY=evil' | dd of=.env",
+        "dd if=/tmp/fake.env of=/opt/app/.env",
+        "rsync /tmp/fake.env .env",
+        "cp /tmp/fake.env .env",
+    ],
+)
+def test_review2_ehrliche_durchschlupfe_bash_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    code, meldung = _hook("Bash", befehl, cwd=repo)
+    assert code == 2, (befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        # Ehrlicher Durchschlupf 4: PowerShell Get-ChildItem ... | Remove-Item außerhalb Worktree/Temp
+        r"Get-ChildItem C:\important | Remove-Item",
+        r"Get-ChildItem -Path C:\important -Filter *.log | Remove-Item -Force",
+        r"dir C:\important | del",
+    ],
+)
+def test_review2_ehrliche_durchschlupfe_powershell_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    code, meldung = _hook("PowerShell", befehl, cwd=repo)
+    assert code == 2, (befehl, meldung)
