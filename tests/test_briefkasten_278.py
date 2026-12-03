@@ -281,7 +281,7 @@ def test_geld_und_zugang_woerter_sind_klasse_2(befugnis: ModuleType, wort: str) 
     assert befugnis.einordnen("staging", wort, True) in (2, 3)
     assert befugnis.einordnen(f"{wort}-einstellung", "ändern", True) in (2, 3)
     assert befugnis.einordnen("staging", "kosten", True) == 2
-    assert befugnis.gesperrte_handlung("cat .env") is not None
+    assert befugnis.gesperrte_handlung("echo SECRET=1 > .env") is not None
     assert befugnis.gesperrte_handlung("bw get item prod") is not None
 
 

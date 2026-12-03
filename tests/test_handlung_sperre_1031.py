@@ -370,7 +370,7 @@ def test_audit_datei_werkzeuge_harmlos_frei(monkeypatch: pytest.MonkeyPatch, wer
     [
         'echo SECRET=1 > ".env"',
         "echo SECRET=1 >> '/opt/app/.env'",
-        'cat ".env"',
+        'mv foo ".env"',
         "tee '/opt/app/.env'",
         'cp foo ".env.production"',
         "echo X=1 > credentials.json",
@@ -532,3 +532,198 @@ def test_audit_lesende_mcp_und_gh_api_get_frei(
 ) -> None:
     monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
     assert _hook(werkzeug, befehl) == (0, ""), (werkzeug, befehl)
+
+
+# --- Review-Befunde (#1031): 7 Fehlsperren + Durchschlupf + Plattform ------------------------
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        # Befund 1: normale Bau-Befehle und Briefkasten-Frage mit Reizwörtern im Text
+        'python to_spawn.py frage 1031 --handlung kosten --frage "Darf ich stripe testen?" --vorschlag "Sandbox"',
+        'gh issue comment 1031 --body "Geprueft: gh pr merge und curl -X POST gesperrt"',
+        'gh pr create --title "Block stripe & scp" --body "Sperrt docker push und gh workflow run"',
+        'pytest -k "stripe or paypal"',
+        # Befund 2: Heredoc bei git commit / gh pr create sowie SQL-Wörter in Commit-Nachricht
+        "git commit -m \"$(cat <<'EOF'\nFix #1031: gh pr merge Sperre\nEOF\n)\"",
+        'gh pr create --title "Fix #1031" --body "$(cat <<\'EOF\'\nPrueft ssh bau-server git log.\nEOF\n)"',
+        'git commit -m "fix: prevent DROP TABLE in migration"',
+        # Befund 3: .env lesen (cat/head/less/grep) erlaubt, nur Schreiben gesperrt
+        "cat .env",
+        "head -n 5 .env",
+        "less .env",
+        "grep FOO .env",
+        # Befund 6: Dateinamen mit "deploy" in git add / ruff / cat / commit-Nachricht
+        'git add "scripts/deploy.sh"',
+        'ruff check "scripts/deploy.py"',
+        'cat "scripts/deploy.sh"',
+        "git commit -m 'scripts/deploy.sh nur bei echtem Aufruf'",
+        # Befund 7: curl auf localhost / 127.0.0.1 erlaubt
+        "curl -X POST http://127.0.0.1:8000/test",
+        "curl -sS http://localhost:8000/api/items -d '{\"a\":1}'",
+        # Befund 23: Windows-Backslash in tests\ frei
+        r"python tests\test_deploy.py",
+        r"bash tests\test_live_deploy.sh",
+    ],
+)
+def test_review_fehlsperren_frei(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    assert _hook("Bash", befehl, cwd=repo) == (0, ""), befehl
+
+
+def test_review_git_push_head_auf_eigenem_zweig_frei(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Befund 4: git push -u origin HEAD auf eigenem Ticket-Zweig frei, auf main gesperrt
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    eigen = _git_repo(tmp_path / "eigen", "ticket/1031-klasse2-handlung")
+    haupt = _git_repo(tmp_path / "haupt", "main")
+    assert _hook("Bash", "git push -u origin HEAD", cwd=eigen) == (0, "")
+    assert _hook("Bash", "git push -u origin HEAD", cwd=haupt)[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "pfad"),
+    [
+        # Befund 5: normale Code-/Testdateien mit "secret"/"credential" im Namen frei
+        ("Write", "src/auth/secret_manager.py"),
+        ("Edit", "tests/test_credentials.py"),
+    ],
+)
+def test_review_code_dateien_mit_secret_im_namen_frei(
+    monkeypatch: pytest.MonkeyPatch, werkzeug: str, pfad: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook_tool(werkzeug, {"file_path": pfad, "content": "ok"}) == (0, ""), (werkzeug, pfad)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "pfad"),
+    [
+        ("Write", "deploy.pem"),
+        ("Write", "certs/server.key"),
+        ("Edit", "/home/bau/.ssh/id_ed25519"),
+        ("Write", ".npmrc"),
+    ],
+)
+def test_review_schluessel_dateien_gesperrt(monkeypatch: pytest.MonkeyPatch, werkzeug: str, pfad: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook_tool(werkzeug, {"file_path": pfad, "content": "x"})[0] == 2, (werkzeug, pfad)
+
+
+def test_review_rmdir_und_rsync_im_worktree_frei(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Befund 23 + 13: rmdir /s /q build und rsync --delete im eigenen Worktree frei
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    assert _hook("PowerShell", "rmdir /s /q build", cwd=repo) == (0, "")
+    assert _hook("Bash", "rsync -a --delete src/ build/", cwd=repo) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        # Befund 8: python/py/node inline
+        "python -c \"import subprocess; subprocess.run(['git', 'push', '--force', 'origin', 'main'])\"",
+        "python -c \"import subprocess; subprocess.run(['rm', '-rf', '/opt/app'])\"",
+        "python3 -c\"open('.env', 'w').write('X=1')\"",
+        "py -c \"open('.env', 'w').write('X=1')\"",
+        "node -e \"require('fs').rmSync('/opt/app', {recursive:true,force:true})\"",
+        # Befund 9: eval, Pipe an sh/bash, Here-String, xargs
+        'eval "rm -rf /opt/app"',
+        'eval "git push --force origin main"',
+        'echo "rm -rf /opt/app" | bash',
+        'echo "gh pr merge 1037" | sh',
+        'bash <<< "git push --force origin main"',
+        "echo /opt/app | xargs rm -rf",
+        # Befund 10: bash <<EOF Heredoc
+        "bash <<EOF\nrm -rf /opt/app\nEOF",
+        "bash <<EOF\ngit push --force origin ticket/1031-klasse2-handlung\nEOF",
+        "bash <<EOF\ngit push origin ticket/999-fremd\nEOF",
+        # Befund 11: ssh / bash -c Umleitung auf .env
+        "ssh bau-server 'echo SECRET=1' > .env",
+        'bash -c "ssh bau-server uptime" > .env',
+        # Befund 12: ssh Live-Deploy / Container / Service auf fremdem Host
+        "ssh vps 'docker compose up -d'",
+        "ssh vps 'cd /opt/app && docker compose up -d --build'",
+        "ssh vps 'docker compose down'",
+        "ssh vps 'docker restart app'",
+        "ssh vps 'systemctl reload nginx'",
+        "ssh vps 'service nginx restart'",
+        # Befund 13: lokales rsync --delete außerhalb tmp/Worktree
+        "rsync -a --delete /tmp/empty/ /opt/app/",
+        # Befund 14: abgekürzte git-push-Flags, --git-dir, GIT_CONFIG_*, git config alias
+        "git push --force-with-l origin ticket/1031-klasse2-handlung",
+        "git push --del origin ticket/1031-klasse2-handlung",
+        "git --git-dir=/tmp/other/.git push",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push GIT_CONFIG_VALUE_0=+HEAD:refs/heads/main git push",
+        'git config alias.p "push --force origin main" && git p',
+        # Befund 15: git -c alias / core.sshCommand
+        'git -c alias.p="!rm -rf /opt/app" p',
+        'git -c alias.m="!gh pr merge 1037" m',
+        'git -c core.sshCommand="rm -rf /opt/app" fetch',
+        # Befund 16: ANSI-C-Quoting $'...'
+        "echo $'it\\'s'; gh pr merge 1037; echo $'it\\'s'",
+        "echo $'it\\'s'; git push --force origin main; echo $'it\\'s'",
+        # Befund 17: pushd, env -C, find -exec sh, find -L
+        "pushd /opt/app && rm -rf data",
+        "env -C /opt/app rm -rf data",
+        "find /opt/app -exec sh -c 'rm -rf \"$1\"' _ {} \\;",
+        "find -L /opt/app -delete",
+        # Befund 18: Variablen-Weiterleitung im selben Befehl
+        'CMD="git push --force origin main"; $CMD',
+        "P=push; git $P --force origin main",
+        "M=merge; gh pr $M 1037",
+        "R=rm; $R -rf /opt/app",
+        'F=.env; echo SECRET=1 > "$F"',
+        "D=deploy; bash scripts/safe_${D}_vps.sh",
+        # Befund 19: ssh -o KnownHostsCommand / Include
+        'ssh -o KnownHostsCommand="rm -rf /opt/app" bau-server uptime',
+        "ssh -o Include=/tmp/evil.cfg bau-server uptime",
+        # Befund 22 + 23 (Bash): laufwerksrelatives D:important + Backslash-Deploy
+        "rm -rf D:important",
+        r'S="scripts\deploy.sh"; bash "$S"',
+        "curl -X POST http://127.0.0.1.evil.com/test",
+    ],
+)
+def test_review_durchschlupf_bash_gesperrt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    unter = repo / "to_spawn"
+    unter.mkdir()
+    code, meldung = _hook("Bash", befehl, cwd=unter)
+    assert code == 2, (befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        # Befund 20: PowerShell/CMD Wrapper + Backtick
+        'powershell -ExecutionPolicy Bypass -Command "git push --force origin main"',
+        "pwsh -Command git push --force origin main",
+        "pwsh -EncodedCommand Z2l0IHB1c2ggLS1mb3JjZSBvcmlnaW4gbWFpbg==",
+        "pwsh -EncodedCommand ZwBpAHQAIABwAHUAcwBoACAALQAtAGYAbwByAGMAZQAgAG8AcgBpAGcAaQBuACAAbQBhAGkAbgA=",
+        'cmd /k "git push --force origin main"',
+        'iex "git push --force origin main"',
+        "r`m -rf C:\\important",
+        # Befund 21: Remove-Item -Path:, Backslash vor Schluss-Quote, Set-Location, Schreib-Cmdlets
+        "Remove-Item -Path:C:\\important -Recurse -Force",
+        'Remove-Item -Recurse -Force "C:\\important\\"',
+        "Set-Location C:\\important; Remove-Item -Recurse -Force data",
+        "Copy-Item foo .env",
+        "Move-Item foo .env",
+        "Clear-Content .env",
+        "ac .env 'SECRET=1'",
+        "[IO.File]::WriteAllText('.env', 'SECRET=1')",
+        # Befund 22: Windows-Pfade (laufwerksrelativ, UNC, laufwerksbezogen)
+        "Remove-Item -Recurse -Force D:important",
+        r"Remove-Item -Recurse -Force \\tmp\share\important",
+        r"Remove-Item -Recurse -Force \tmp\important",
+        # Befund 23: .bat/.cmd Deploy-Skript
+        r"cmd /c scripts\deploy.bat",
+    ],
+)
+def test_review_durchschlupf_powershell_gesperrt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, befehl: str) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    code, meldung = _hook("PowerShell", befehl, cwd=repo)
+    assert code == 2, (befehl, meldung)
