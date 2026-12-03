@@ -312,3 +312,9 @@ def test_rm_rf_ausserhalb_temp_oder_worktree_gesperrt(monkeypatch: pytest.Monkey
     assert _hook("Bash", "rm -rf $TMPDIR/probe-1", cwd=wt)[0] == 2
     monkeypatch.setenv("TMPDIR", str(Path.home()))
     assert _hook("Bash", "rm -rf $TMPDIR/probe-1", cwd=wt)[0] == 2
+
+    # Auch wenn HOME selbst unter /tmp liegt (z. B. Test-Heim unter Linux), bleibt ~/tmp-bau/../projekt gesperrt.
+    monkeypatch.setenv("HOME", "/tmp/sim-heim")
+    monkeypatch.setenv("TMPDIR", "/srv/tmp-bau")
+    assert _hook("Bash", "rm -rf ~/tmp-bau/../projekt", cwd=wt)[0] == 2
+    assert _hook("Bash", "rm -rf ~/tmp-bau/probe-1", cwd=wt) == (0, "")

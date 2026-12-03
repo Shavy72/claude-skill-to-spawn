@@ -930,14 +930,20 @@ def _git_worktree_wurzel(cwd: Path | None) -> Path | None:
     return None
 
 
-def _erlaubte_rm_wurzeln(kontext: _HookKontext | None) -> list[str]:
-    heim_werte = _heim_kandidaten()
+def _heim_kanon() -> list[str]:
     heim_kanon: list[str] = []
-    for h in heim_werte:
+    for h in _heim_kandidaten():
         for real in (False, True):
             k = _kanon_pfad(h, real=real)
             if k and k not in heim_kanon:
                 heim_kanon.append(k)
+    return heim_kanon
+
+
+def _erlaubte_rm_wurzeln(kontext: _HookKontext | None, heim_kanon: list[str] | None = None) -> list[str]:
+    heim_werte = _heim_kandidaten()
+    if heim_kanon is None:
+        heim_kanon = _heim_kanon()
     rohe: list[str] = []
     for name in ("TMPDIR", "TEMP", "TMP", "TO_SPAWN_TEMP_ORDNER", "TO_SPAWN_LOG_REPO"):
         v = os.environ.get(name, "").strip()
@@ -1071,11 +1077,18 @@ def _rm_pfad_erlaubt(pfad: str, *, einzelzitat: bool, kontext: _HookKontext | No
     ziel_real = _kanon_pfad(aufgeloest, cwd, real=True)
     if ziel_lex is None:
         return False
-    wurzeln = _erlaubte_rm_wurzeln(kontext)
+    heim_kanon = _heim_kanon()
+    wurzeln = _erlaubte_rm_wurzeln(kontext, heim_kanon)
     wurzel_menge = {w.rstrip("/") for w in wurzeln}
     if ziel_lex.rstrip("/") in wurzel_menge or (ziel_real is not None and ziel_real.rstrip("/") in wurzel_menge):
         return False
-    if _RM_ERLAUBT.match(ziel_lex):
+    in_heim = any(
+        ziel_lex.rstrip("/") == h.rstrip("/")
+        or _ist_unterhalb(ziel_lex, h)
+        or (ziel_real is not None and (ziel_real.rstrip("/") == h.rstrip("/") or _ist_unterhalb(ziel_real, h)))
+        for h in heim_kanon
+    )
+    if not in_heim and _RM_ERLAUBT.match(ziel_lex):
         return True
     if any(_ist_unterhalb(ziel_lex, w) for w in wurzeln):
         # Symlink-Ausbruch abfangen, falls ein übergeordneter Teil existiert und nach außen zeigt.
