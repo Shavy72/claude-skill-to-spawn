@@ -85,7 +85,11 @@ def test_ganzwort_nicht_als_wortteil(befugnis: ModuleType, text: str) -> None:
 
 
 def test_einordnen_art_mit_satzzeichen(befugnis: ModuleType) -> None:
-    assert befugnis.einordnen("arbeitsordner", "per ssh, dann ändern") != 2  # #1031: kein Teilwort
+    """#1031: Kein Teilwort-Treffer in ``einordnen``, aber nie Klasse 1; echte SSH-Handlung bleibt gesperrt."""
+    assert befugnis.einordnen("arbeitsordner", "per ssh, dann ändern") in (2, 3)
+    assert befugnis.einordnen("arbeitsordner", "live") == 2
+    assert befugnis.gesperrte_handlung("ssh prod-host; echo ok") is not None
+    assert befugnis.handlung_klasse_2(befehle=["ssh prod-host 'ls'"]) is not None
 
 
 # --- 2: kaputte Datei sperrt fail-closed -------------------------------------

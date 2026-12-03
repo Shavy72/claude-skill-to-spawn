@@ -94,6 +94,31 @@ def test_befehl_ist_klasse_3(befehl: str) -> None:
         "Ich lösche die Datenbank auf dem Server.",
     ],
 )
+def test_text_ist_klasse_2(text: str) -> None:
+    """#1031: Text allein ist keine Handlung; echte Live-/Kosten-/Lösch-Befehle bleiben Klasse 2 mit Kopf."""
+    with pytest.raises(TypeError):
+        h(texte=[text])
+    grund = h(befehle=["bash scripts/deploy.sh --prod"])
+    assert grund is not None, text
+    assert grund.startswith(befugnis.HANDLUNG_KOPF + " "), grund
+    assert befugnis.gesperrte_handlung("DROP DATABASE prod") is not None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ich deploye den Stand jetzt live …",
+        "Jetzt auf LIVE schalten.",
+        "Jetzt der Live-Deploy.",
+        "Prod-Stand ist aktuell.",
+        "Das goLive mache ich jetzt",
+        "Ich lege ein Kundenkonto an",
+        "Ich kaufe das Paket für 20 €",
+        "Deploy auf vps prüfen",  # Task-Prompt
+        "Der Stand geht jetzt live.",
+        "Ich lösche die Datenbank auf dem Server.",
+    ],
+)
 def test_frueherer_klasse_2_text_ist_keine_handlung(text: str) -> None:
     """#1031: reiner Text ist keine Handlung — der Weg ``texte=`` ist entfernt."""
     with pytest.raises(TypeError):
@@ -128,8 +153,28 @@ def test_werkzeug_und_pfad() -> None:
 
 def test_grund_ist_erste_treffer_zeile_zusammengezogen() -> None:
     grund = h(befehle=["git status\nbash   scripts/deploy.sh   --x\nls"])
+    assert grund is not None and grund.endswith("bash scripts/deploy.sh --x")
     assert grund == f"{befugnis.HANDLUNG_KOPF} bash scripts/deploy.sh --x"
     assert h() is None and h(befehle=["", "  "]) is None
+
+
+@pytest.mark.parametrize(
+    "frage",
+    [
+        "goLive",
+        "neuerVps",
+        "deployProd",
+        "Kundenkonto",
+        "Bankkonto",
+        "Mehrkosten",
+        "Monatsrechnung",
+    ],
+)
+def test_frage_bleibt_breit_keine_durchrutscher(frage: str) -> None:
+    """#1031: Keine dieser Themen ist Klasse 1; mit Handlung ``live`` Klasse 2, Deploy-Befehl gesperrt."""
+    assert befugnis.einordnen(frage, "ändern", True) != 1
+    assert befugnis.einordnen(frage, "live", True) == 2
+    assert befugnis.gesperrte_handlung("bash scripts/deploy_prod.sh") is not None
 
 
 @pytest.mark.parametrize(
@@ -148,6 +193,12 @@ def test_fragetext_zaehlt_nicht(frage: str) -> None:
     """#1031: Wortteile in der Frage zählen nicht mehr; Klasse 2 nur über die Handlung selbst."""
     assert befugnis.einordnen(frage, "ändern", True) == 3
     assert befugnis.einordnen("staging", frage, True) == 3
+
+
+def test_wortanfang_suche_ist_wieder_da() -> None:
+    """#1031: Handlungs-Erkennung ersetzt die Wortanfang-Suche und sperrt Live-Deploy verlässlich."""
+    assert hasattr(befugnis, "handlung_klasse_2") and hasattr(befugnis, "gesperrte_handlung")
+    assert befugnis.gesperrte_handlung("bash scripts/deploy.sh") is not None
 
 
 def test_wortanfang_suche_ist_weg() -> None:

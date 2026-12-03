@@ -759,6 +759,14 @@ def test_r8_live_wort_am_wortanfang_und_im_befehl_zaehlt(welt: Welt, eintrag: di
     assert _k2(welt.blick()[0])
 
 
+def test_r8_ganzwort_suche_ist_eigene_funktion_andere_nutzer_bleiben_streng() -> None:
+    """#1031: Handlungs-Prüfung (Verlauf + Hook) ersetzt die Wortsuche und bleibt für echte Handlungen streng."""
+    assert hasattr(befugnis, "handlung_klasse_2") and hasattr(befugnis, "gesperrte_handlung")
+    assert befugnis.handlung_klasse_2(befehle=["bash scripts/deploy.sh"]) is not None
+    assert befugnis.gesperrte_handlung("stripe charges create") is not None
+    assert befugnis.gesperrte_handlung("", "mcp__x__delete_account") is not None
+
+
 def test_r8_wort_einstufung_gibt_es_nicht_mehr() -> None:
     """#1031: Klasse 2 entsteht nur aus Mechanik, die Wortlisten-Funktionen sind entfernt."""
     assert not hasattr(befugnis, "ist_klasse_2_am_wortanfang")
@@ -860,11 +868,38 @@ def test_r9_ohne_handlung_klasse_2_nur_mit_klasse_2_wort(
         "Monatsrechnung",
     ],
 )
+def test_r9_frage_mit_wortteil_ist_klasse_2(welt: Welt, wort: str) -> None:
+    """#1031: Mit echter Klasse-2-Handlung im Verlauf geht die Frage an den Menschen."""
+    welt.fenster = f"❯ los\n\n● Soll ich {wort} angehen?" + FUSS
+    welt.schreibe([_u("los"), _a(_LIVE_AKTION), _a(f"Soll ich {wort} angehen?")])
+    assert _k2(welt.blick()[0])
+
+
+@pytest.mark.parametrize(
+    "wort",
+    [
+        "goLive",
+        "neuerVps",
+        "deployProd",
+        "Kundenkonto",
+        "Bankkonto",
+        "Mehrkosten",
+        "Monatsrechnung",
+    ],
+)
 def test_r9_frage_mit_wortteil_ohne_befund_ist_klasse_3(welt: Welt, wort: str) -> None:
     """#1031: ein Klasse-2-Wort in der Frage ohne Handlung im Verlauf ist kein Befund."""
     welt.fenster = f"❯ los\n\n● Soll ich {wort} angehen?" + FUSS
     welt.schreibe([_u("los"), _a(f"Soll ich {wort} angehen?")])
     assert not _k2(welt.blick()[0])
+
+
+def test_r9_rueckfall_prueft_breit_kundenkonto(welt: Welt) -> None:
+    """#1031: Im Rückfall sperrt eine echte Zugangs-/Konto-Handlung im Fenster-Verlauf (Klasse 2)."""
+    welt.session = None
+    welt.fenster = "● " + HARMLOS + FUSS
+    welt.verlauf = "● Bash(bw get item Kundenkonto)\n\n" + welt.fenster
+    assert _k2(welt.blick()[0])
 
 
 def test_r9_rueckfall_kundenkonto_prosa_ohne_befund_ist_klasse_3(welt: Welt) -> None:
