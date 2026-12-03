@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from to_spawn import config, prozessbaum, speicher, sperre, starter
+from to_spawn import bau_log, config, manifest, prozessbaum, speicher, sperre, starter
 
 log = logging.getLogger("to_spawn.parkhaus")
 
@@ -263,9 +263,7 @@ def bedarf_merken(art: str, spitze_mib: int) -> None:
         datei = basis / _BEDARF
         daten = _bedarf_lesen(datei)
         daten[art] = [*daten.get(art, []), spitze_mib][-LETZTE_MESSUNGEN:]
-        zwischen = datei.with_name(f"{_BEDARF}.{os.getpid()}.tmp")
-        zwischen.write_text(json.dumps(daten, ensure_ascii=False), encoding="utf-8")
-        os.replace(zwischen, datei)
+        manifest.schreibe_atomar(datei, dict(daten))
 
 
 def _meta_pfad(basis: Path, nr: int) -> Path:
@@ -273,24 +271,31 @@ def _meta_pfad(basis: Path, nr: int) -> Path:
 
 
 def _meta_schreiben(basis: Path, nummern: Sequence[int], art: str) -> None:
-    """Schreibt Halter-Metadaten in die Begleitdateien der gehaltenen Plätze (nur unter gehaltener Sperre)."""
+    """Schreibt Halter-Metadaten atomar in die Begleitdateien der gehaltenen Plätze (nur unter gehaltener Sperre)."""
     try:
         cwd = os.getcwd()
     except OSError:
         cwd = ""
-    inhalt = json.dumps(
-        {
-            "pid": os.getpid(),
-            "art": art,
-            "einheiten": len(nummern),
-            "seit": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "cwd": cwd,
-        },
-        ensure_ascii=False,
-    )
+    pid = os.getpid()
+    daten: dict[str, Any] = {
+        "pid": pid,
+        "art": art,
+        "einheiten": len(nummern),
+        "seit": bau_log.jetzt(),
+        "cwd": cwd,
+    }
+    start = prozessbaum.startzeit(pid)
+    if start is not None:
+        daten["startzeit"] = start
     for nr in nummern:
-        with contextlib.suppress(OSError):
-            _meta_pfad(basis, nr).write_text(inhalt, encoding="utf-8")
+        pfad = _meta_pfad(basis, nr)
+        try:
+            manifest.schreibe_atomar(pfad, daten)
+        except OSError as fehler:
+            log.warning("Parkhaus-Metadaten %s nicht geschrieben: %s", pfad, fehler)
+            # Verwaiste Begleitdatei eines Vorhalters entfernen, damit sie nicht dem neuen Halter zugerechnet wird.
+            with contextlib.suppress(OSError):
+                pfad.unlink(missing_ok=True)
 
 
 def _meta_entfernen(basis: Path, nummern: Sequence[int]) -> None:
@@ -301,7 +306,7 @@ def _meta_entfernen(basis: Path, nummern: Sequence[int]) -> None:
 
 
 def _meta_lesen(datei: Path) -> tuple[int, str, str, str] | None:
-    """Liest ``(pid, art, seit, cwd)`` aus einer Begleitdatei; fehlend/kaputt ⇒ ``None``."""
+    """Liest ``(pid, art, seit, cwd)`` aus einer Begleitdatei; fehlend/kaputt/toter Halter ⇒ ``None``."""
     try:
         daten = json.loads(datei.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -310,6 +315,10 @@ def _meta_lesen(datei: Path) -> tuple[int, str, str, str] | None:
         return None
     pid = daten.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    start = daten.get("startzeit")
+    erwartet_start = start if isinstance(start, int) and not isinstance(start, bool) else None
+    if not prozessbaum.aktiv(pid, erwartet_start=erwartet_start):
         return None
     art = str(daten.get("art") or "?")
     seit = str(daten.get("seit") or "")

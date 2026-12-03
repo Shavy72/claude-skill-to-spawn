@@ -12,11 +12,12 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-from to_spawn import parkhaus, prozessbaum
+from to_spawn import manifest, parkhaus, prozessbaum, sperre
 
 WURZEL = Path(__file__).resolve().parents[1]
 SKRIPT = WURZEL / "to_spawn.py"
@@ -97,6 +98,14 @@ def _warte_auf(bedingung, frist_s: float = 20.0, hinweis: str = "Bedingung nicht
         time.sleep(0.05)
 
 
+def _ist_gesperrt(pfad: Path) -> bool:
+    """Nicht-blockierende Probe über ``sperre.halte``: ``True`` nur, wenn ein anderer Prozess sperrt."""
+    if not pfad.is_file():
+        return False
+    with sperre.halte(pfad) as frei:
+        return not frei
+
+
 def _hart_toeten(pid: int) -> None:
     hart = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
     for p in reversed(prozessbaum.baum(pid)):
@@ -154,6 +163,9 @@ def test_kapazitaet_und_stand_mit_halter_und_totem_halter(tmp_path: Path, maschi
         assert eintrag.einheiten == 2
         assert len(eintrag.plaetze) == 2
         assert eintrag.seit
+        assert "T" in eintrag.seit, f"seit muss ISO-8601 sein, nicht {eintrag.seit!r}"
+        seit_dt = datetime.fromisoformat(eintrag.seit)
+        assert seit_dt.tzinfo is not None and seit_dt.utcoffset() is not None, eintrag.seit
         assert "parkhaus: 2 von 4 Einheiten belegt" in str(belegt)
         assert str(halter.pid) in str(belegt)
 
@@ -183,12 +195,12 @@ def test_gate_ueberholt_wartende_nicht_gate_ohne_ueberladen(tmp_path: Path, masc
     proc_c: subprocess.Popen[str] | None = None
     try:
         _warte_auf(bereit_a.exists, hinweis="Halter A hat Platz nicht belegt")
+        eingang = Path(maschine_4["TO_SPAWN_PARKHAUS_ORDNER"]) / "eingang.lock"
+        assert not _ist_gesperrt(eingang), "Eingang muss nach A-Belegung wieder frei sein"
         # Normaler Lauf B stellt sich zuerst an.
         proc_b = _starte_py(maschine_4, _LAEUFER_SKRIPT, "voll", str(start_b), str(aus_b), "0.5")
         _warte_auf(start_b.exists, hinweis="Wartender B nicht gestartet")
-        eingang = Path(maschine_4["TO_SPAWN_PARKHAUS_ORDNER"]) / "eingang.lock"
-        _warte_auf(eingang.exists, hinweis="B wartet noch nicht am Eingang")
-        time.sleep(0.4)
+        _warte_auf(lambda: _ist_gesperrt(eingang), hinweis="B wartet noch nicht am Eingang")
 
         # Gate C startet NACH B und muss dennoch vor B dran kommen.
         proc_c = _starte_py(maschine_4, _LAEUFER_SKRIPT, "gate", str(start_c), str(aus_c), "0.5")
@@ -232,6 +244,8 @@ def test_gate_wird_nicht_von_kleinem_browser_ausgehungert(tmp_path: Path, maschi
         # Browser B passt eigentlich in die 2 freien Einheiten, muss aber dem wartenden Gate den Vortritt lassen.
         proc_b = _starte_py(maschine_4, _LAEUFER_SKRIPT, "browser", str(start_b), str(aus_b), "0.2")
         _warte_auf(start_b.exists, hinweis="Browser B nicht gestartet")
+        eingang = Path(maschine_4["TO_SPAWN_PARKHAUS_ORDNER"]) / "eingang.lock"
+        _warte_auf(lambda: _ist_gesperrt(eingang), hinweis="Browser B wartet noch nicht am Eingang")
         time.sleep(0.6)
         assert not aus_b.exists(), "Browser B hat sich am wartenden Gate vorbeigedrängelt"
 
@@ -391,3 +405,62 @@ def test_haelt_vorfahren_pruefung_ignoriert_fremde_umgebung(
     finally:
         weiter.write_text("go", encoding="utf-8")
         _beende_sauber(halter)
+
+
+def test_meta_atomar_und_verwaiste_meta_nie_neuem_halter_zugerechnet(
+    tmp_path: Path, maschine_4: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_meta_schreiben`` und ``bedarf_merken`` nutzen ``manifest.schreibe_atomar``; verwaiste Meta zählt nie mit."""
+    ordner = Path(maschine_4["TO_SPAWN_PARKHAUS_ORDNER"])
+    aufrufe: list[Path] = []
+    echt_schreibe = manifest.schreibe_atomar
+
+    def mitschreiben(datei: Path, daten: dict[str, object]) -> None:
+        aufrufe.append(datei)
+        echt_schreibe(datei, daten)
+
+    monkeypatch.setattr(manifest, "schreibe_atomar", mitschreiben)
+    parkhaus.bedarf_merken("browser", 2048)
+    assert ordner / "bedarf.json" in aufrufe
+
+    aufrufe.clear()
+    with parkhaus.platz("browser"):
+        assert any(p.name.startswith("platz-") and p.suffix == ".json" for p in aufrufe), aufrufe
+        assert not list(ordner.glob("*.tmp"))
+
+    # Echten Halter hart töten → seine Begleit-JSONs bleiben verwaist auf Platte liegen.
+    bereit = tmp_path / "tot.bereit"
+    weiter = tmp_path / "tot.weiter"
+    aus = tmp_path / "tot.json"
+    toter = _starte_py(maschine_4, _HALTER_SKRIPT, "browser", str(bereit), str(weiter), str(aus))
+    try:
+        _warte_auf(bereit.exists, hinweis="Halter hat Platz nicht belegt")
+        tote_pid = toter.pid
+        _hart_toeten(tote_pid)
+        toter.wait(timeout=15)
+    finally:
+        _beende_sauber(toter)
+
+    verwaist = sorted(ordner.glob("platz-*.json"))
+    assert verwaist, "harter Tod sollte mindestens eine verwaiste Begleitdatei hinterlassen"
+    verwaist_inhalt = verwaist[0].read_text(encoding="utf-8")
+
+    # Fall 1: Scheitert _meta_schreiben beim neuen Halter (z. B. I/O-/Lesekonflikt), wird die
+    # verwaiste Datei weggeräumt und nie dem neuen Halter zugerechnet.
+    def scheitere(datei: Path, daten: dict[str, object]) -> None:
+        raise OSError("simulierter Lesekonflikt")
+
+    monkeypatch.setattr(manifest, "schreibe_atomar", scheitere)
+    with parkhaus.platz("browser"):
+        assert not any(ordner.glob("platz-*.json")), "verwaiste Begleitdatei muss bei Schreibfehler weggeräumt werden"
+        belegt = parkhaus.stand()
+        assert belegt.belegt == 2
+        assert all(h.pid != tote_pid for h in belegt.halter), belegt
+        assert all(h.pid is None for h in belegt.halter), belegt
+
+        # Fall 2: Selbst wenn die verwaiste Datei eines toten Halters nicht gelöscht werden konnte
+        # (oder vor Abschluss von _meta_schreiben gelesen wird), verwirft stand() die tote PID.
+        verwaist[0].write_text(verwaist_inhalt, encoding="utf-8")
+        belegt_trotz_rest = parkhaus.stand()
+        assert belegt_trotz_rest.belegt == 2
+        assert all(h.pid != tote_pid for h in belegt_trotz_rest.halter), belegt_trotz_rest
