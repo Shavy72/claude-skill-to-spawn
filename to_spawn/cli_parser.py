@@ -26,6 +26,7 @@ from to_spawn import (
     leitstand,
     nest,
     ort_wahl,
+    parkhaus,
     regel_pruefung,
     respawn,
     ssh_beobachten,
@@ -448,6 +449,11 @@ def baue_parser() -> _Parser:
     p_speicher.add_argument(
         "--sitzung", default=None, help="Obergrenze nur für diese tmux-Sitzung zählen, z. B. spec-12 (#409)"
     )
+
+    # Parkhaus (#1035): teuren Befehl nur mit freiem Platz starten — Exit = Exit des Befehls, 127 nicht startbar.
+    p_platz = unter.add_parser("platz", help="Befehl im Parkhaus-Platz ausführen: platz <art> -- <befehl…>")
+    p_platz.add_argument("art", choices=list(parkhaus.ARTEN))
+    p_platz.add_argument("befehl_zeile", nargs=argparse.REMAINDER, help="Befehl nach --")
 
     # Startklar-Prüfung (#450): venv, Schlüssel, Aufseher-Werkzeuge — Exit 0 ok / 1 rot.
     p_startklar = unter.add_parser("startklar", help="Aufseher-Ordner vor dem Spec-Start prüfen (Exit 0/1)")
