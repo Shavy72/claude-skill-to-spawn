@@ -182,6 +182,7 @@ def pruefen(
             push_zeit=push_zeit,
             weg=weg,
         )
+    effektive_push_zeit = protokoll.loese_push_zeit(push_zeit, repo, ziel_sha)
     # ponytail: geprüft wird der Arbeitsbaum, darum muss ziel ausgecheckt sein;
     # Upgrade: eigener Worktree je ziel, wenn die Schlange fremde Stände prüft (3b-6).
     if ziel_sha != kopf:
@@ -193,7 +194,7 @@ def pruefen(
             start,
             art,
             warnung,
-            push_zeit=push_zeit,
+            push_zeit=effektive_push_zeit,
             weg=weg,
         )
     offen = _ungespeichert(repo)
@@ -206,7 +207,7 @@ def pruefen(
             start,
             art,
             warnung,
-            push_zeit=push_zeit,
+            push_zeit=effektive_push_zeit,
             weg=weg,
         )
     schluessel = cache.schluessel(repo, basis_sha, ziel_sha)
@@ -231,7 +232,7 @@ def pruefen(
             fehler_kurz="",
             gesamt_s=time.monotonic() - start,
             cache_treffer=True,
-            push_zeit=push_zeit,
+            push_zeit=effektive_push_zeit,
             weg=weg,
         )
         _schreibe(repo, zeile, art, warnung)
@@ -265,7 +266,7 @@ def pruefen(
             gesamt_s=time.monotonic() - start,
             rote_tests=gemerkte_rote,
             schluessel=schluessel,
-            push_zeit=push_zeit,
+            push_zeit=effektive_push_zeit,
             weg=weg,
         )
         _schreibe(repo, zeile, art, warnung)
@@ -291,7 +292,7 @@ def pruefen(
                 werkzeug=[],
                 fehler_kurz=grund,
                 gesamt_s=time.monotonic() - start,
-                push_zeit=push_zeit,
+                push_zeit=effektive_push_zeit,
                 weg=weg,
             )
             zeile["ort"] = wahl.ort
@@ -319,7 +320,7 @@ def pruefen(
             start,
             art,
             warnung,
-            push_zeit=push_zeit,
+            push_zeit=effektive_push_zeit,
             weg=weg,
         )
     exit_code, fehler_kurz = leiter.ergebnis(liste)
@@ -353,7 +354,7 @@ def pruefen(
             for test in stufe.rote_tests
         ],
         schluessel=schluessel,
-        push_zeit=push_zeit,
+        push_zeit=effektive_push_zeit,
         weg=weg,
     )
     zeile["ort"] = ort_genutzt

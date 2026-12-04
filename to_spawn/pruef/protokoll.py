@@ -11,11 +11,15 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from to_spawn import konsole
+
 log = logging.getLogger("to_spawn.pruef")
 
 #: Ort im geprüften Repo; der Ordner bekommt ein eigenes ``.gitignore``, damit nichts mitcommittet wird.
 ORDNER = Path(".to-spawn") / "pruef"
 DATEI = "protokoll.jsonl"
+#: Alternativer Dateiname im Schlangen-Ordner der Deploy-Schlange (#982).
+FAHRTENBUCH_DATEI = "fahrtenbuch.jsonl"
 #: Liste aller Wackler mit Datum, eine Zeile je Test (3b-4).
 WACKLER_DATEI = "wackler.jsonl"
 #: Quarantäne-Ledger für wiederkehrende Wackler (Stufe 3, #798).
@@ -52,6 +56,43 @@ def normalisiere_zeitstempel(wert: str | datetime | None) -> str | None:
     """Normiert einen Zeitstempel auf ISO-8601 in UTC (Sekundengenauigkeit); ungültig → ``None``."""
     dt = parse_zeitstempel(wert)
     return dt.isoformat(timespec="seconds") if dt is not None else None
+
+
+def commit_zeit(repo: Path, ref: str) -> str | None:
+    """Liest die Committer-Zeit (ISO-8601 UTC) von ``ref`` (auch annotierte Tags) als Rückfall für ``push_zeit`` (#982)."""
+    ziel = ref.strip()
+    if not ziel:
+        return None
+    try:
+        erg = konsole.lauf_daten(["git", "log", "-1", "--format=%cI", f"{ziel}^{{commit}}"], cwd=repo, check=False)
+    except OSError:
+        return None
+    if erg is None or erg.returncode != 0:
+        return None
+    return normalisiere_zeitstempel(erg.stdout.strip())
+
+
+def loese_push_zeit(
+    push_zeit: str | datetime | None,
+    repo: Path,
+    ref: str,
+) -> str | None:
+    """Bestimmt die wirksame ``push_zeit`` (ISO-8601 UTC): expliziter Wert vor Commit-Zeit-Rückfall (#982).
+
+    Fehlende oder leere/Whitespace-Angaben greifen auf :func:`commit_zeit` zurück;
+    ein nicht-leerer, ungültiger Wert wird nicht still überschrieben (``None``).
+    """
+    if isinstance(push_zeit, datetime):
+        return normalisiere_zeitstempel(push_zeit)
+    if push_zeit is not None and str(push_zeit).strip():
+        return normalisiere_zeitstempel(push_zeit)
+    return commit_zeit(repo, ref)
+
+
+def _nicht_negative_zahl(wert: Any) -> float | None:
+    if isinstance(wert, (int, float)) and not isinstance(wert, bool) and math.isfinite(wert) and wert >= 0:
+        return float(wert)
+    return None
 
 
 def dauer_push_zu_urteil_s(
@@ -213,8 +254,16 @@ def schreibe(repo: Path, daten: dict[str, Any]) -> None:
 
 
 def _protokoll_pfad(quelle: Path) -> Path:
-    """Löst Repo-Ordner oder direkten JSONL-Pfad auf die Protokoll-Datei auf."""
-    return quelle if quelle.is_file() or quelle.suffix == ".jsonl" else quelle / ORDNER / DATEI
+    """Löst Repo-Ordner, Schlangen-Ordner (``fahrtenbuch.jsonl``) oder JSONL-Pfad auf."""
+    if quelle.is_file() or quelle.suffix == ".jsonl":
+        return quelle
+    standard = quelle / ORDNER / DATEI
+    if standard.is_file():
+        return standard
+    fahrtenbuch = quelle / FAHRTENBUCH_DATEI
+    if fahrtenbuch.is_file():
+        return fahrtenbuch
+    return standard
 
 
 def lies_alle(quelle: Path) -> list[dict[str, Any]]:
@@ -258,12 +307,14 @@ def _eintrag_urteil_dt(daten: dict[str, Any]) -> datetime | None:
 
 
 def _eintrag_weg(daten: dict[str, Any]) -> str:
-    """Ermittelt den Weg (``staging``/``lokal``/…) aus Protokoll- oder Fahrtenbuch-Zeile."""
+    """Ermittelt den Weg (``staging``/``live``/``lokal``/…) aus Protokoll- oder Fahrtenbuch-Zeile."""
     weg = str(daten.get("weg") or "").strip().lower()
     if weg:
         return weg
     ergebnis = str(daten.get("ergebnis") or "").strip().lower()
-    if ergebnis == "staging" or ergebnis.startswith("staging-"):
+    if ergebnis in ("live", "teil-live") or ergebnis.startswith("live-"):
+        return "live"
+    if ergebnis == "staging" or ergebnis.startswith(("staging-", "ticket-")):
         return "staging"
     return ""
 
@@ -290,10 +341,21 @@ def _ist_vorpruefung_gruen(daten: dict[str, Any]) -> bool:
 
 
 def _eintrag_push_zu_urteil_s(daten: dict[str, Any]) -> float | None:
-    roh = daten.get("push_zu_urteil_s")
-    if isinstance(roh, (int, float)) and not isinstance(roh, bool) and math.isfinite(roh) and roh >= 0:
-        return round(float(roh), 2)
+    """Liest die echte Push→Urteil-Dauer aus ``push_zu_urteil_s`` oder ``push_zeit``/``urteil_zeit``.
+
+    ``warte_bis_master_s`` aus Alt-Fahrtenbüchern wird bewusst nicht als Push→Urteil gewertet:
+    es zählt erst ab erstem Sichten im Poll-Takt und existiert nur bei ``ticket-gruen`` (#982).
+    """
+    direkt = _nicht_negative_zahl(daten.get("push_zu_urteil_s"))
+    if direkt is not None:
+        return round(direkt, 2)
     return dauer_push_zu_urteil_s(daten.get("push_zeit"), daten.get("urteil_zeit") or daten.get("zeit"))
+
+
+def _eintrag_warte_s(daten: dict[str, Any]) -> float | None:
+    """Liest ausschließlich echt gemessenes ``warte_s`` (nie aus ``warte_bis_master_s - gate_s``)."""
+    direkt = _nicht_negative_zahl(daten.get("warte_s"))
+    return round(direkt, 3) if direkt is not None else None
 
 
 @dataclass(frozen=True)
@@ -397,14 +459,9 @@ def auswerten_m9_m13(
         pzu = _eintrag_push_zu_urteil_s(daten)
         if pzu is not None:
             dauern.append(pzu)
-        warte_roh = daten.get("warte_s")
-        if (
-            isinstance(warte_roh, (int, float))
-            and not isinstance(warte_roh, bool)
-            and math.isfinite(warte_roh)
-            and warte_roh >= 0
-        ):
-            warten.append(float(warte_roh))
+        warte_wert = _eintrag_warte_s(daten)
+        if warte_wert is not None:
+            warten.append(warte_wert)
         if urteil_dt is not None:
             tag_str = urteil_dt.date().isoformat()
             pro_tag.setdefault(tag_str, []).append(daten)

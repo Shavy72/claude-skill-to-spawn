@@ -65,6 +65,17 @@ def _zeitgrenze_arg(roh: str) -> float:
     return wert
 
 
+def _warte_max_arg(roh: str) -> float:
+    """Parst ``--warte-max`` als endliche Sekundenzahl >= 0 (#1038)."""
+    try:
+        wert = float(roh)
+    except ValueError as fehler:
+        raise argparse.ArgumentTypeError(f"warte-max muss eine Zahl >= 0 sein, nicht {roh!r}") from fehler
+    if not math.isfinite(wert) or wert < 0:
+        raise argparse.ArgumentTypeError(f"warte-max muss endlich und >= 0 sein, nicht {roh!r}")
+    return wert
+
+
 class _Parser(argparse.ArgumentParser):
     """argparse, dessen Exit-Code bei falschen Argumenten der Unterbefehl festlegt (#505).
 
@@ -190,7 +201,7 @@ def baue_parser() -> _Parser:
         "--protokoll",
         type=Path,
         default=None,
-        help="direkter Pfad zu einer protokoll.jsonl (überschreibt --repo)",
+        help="direkter Pfad zu protokoll.jsonl, fahrtenbuch.jsonl oder Schlangen-Ordner (überschreibt --repo)",
     )
     p_ausw.add_argument(
         "--tage",
@@ -201,7 +212,7 @@ def baue_parser() -> _Parser:
     )
     p_ausw.add_argument(
         "--weg",
-        choices=["alle", "staging", "lokal"],
+        choices=["alle", "staging", "live", "lokal"],
         default="alle",
         help="auf einen Weg filtern (Vorgabe: alle)",
     )
@@ -453,8 +464,18 @@ def baue_parser() -> _Parser:
         "--sitzung", default=None, help="Obergrenze nur für diese tmux-Sitzung zählen, z. B. spec-12 (#409)"
     )
 
-    # Parkhaus (#1035): teuren Befehl nur mit freiem Platz starten — Exit = Exit des Befehls, 127 nicht startbar.
-    p_platz = unter.add_parser("platz", help="Befehl im Parkhaus-Platz ausführen: platz <art> -- <befehl…>")
+    # Parkhaus (#1035, #1038): teuren Befehl nur mit freiem Platz starten — Exit = Exit des Befehls, 124 voll, 127 nicht startbar.
+    p_platz = unter.add_parser(
+        "platz",
+        help="Befehl im Parkhaus-Platz ausführen: platz [--warte-max SEK] <art> -- <befehl…>",
+    )
+    p_platz.add_argument(
+        "--warte-max",
+        type=_warte_max_arg,
+        default=None,
+        metavar="SEK",
+        help="höchstens so viele Sekunden warten (Exit 124 bei Ablauf, #1038)",
+    )
     p_platz.add_argument("art", choices=list(parkhaus.ARTEN))
     p_platz.add_argument("befehl_zeile", nargs=argparse.REMAINDER, help="Befehl nach --")
 
