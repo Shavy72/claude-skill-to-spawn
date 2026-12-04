@@ -877,3 +877,122 @@ def test_review2_ehrliche_durchschlupfe_powershell_gesperrt(
     repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
     code, meldung = _hook("PowerShell", befehl, cwd=repo)
     assert code == 2, (befehl, meldung)
+
+
+# --- Review-Befunde 3, 4 und 5 (#1031) -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "befehl"),
+    [
+        ("Bash", "bash -o pipefail scripts/safe_deploy_vps.sh"),
+        ("Bash", "bash -o errexit scripts/deploy.sh"),
+        ("Bash", "bash -euo pipefail scripts/safe_deploy_vps.sh"),
+        ("Bash", "pwsh -ExecutionPolicy Bypass -File scripts/deploy.ps1"),
+        ("PowerShell", "pwsh -ExecutionPolicy Bypass -File scripts/deploy.ps1"),
+        ("PowerShell", "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy.ps1"),
+    ],
+)
+def test_review3_deploy_skript_hinter_shell_wert_optionen_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, werkzeug: str, befehl: str
+) -> None:
+    """Befund 3 (#1031): Optionen mit Wert (``-o pipefail``, ``-ExecutionPolicy Bypass``) verdecken Deploy-Skripte nicht."""
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    code, meldung = _hook(werkzeug, befehl)
+    assert code == 2, (werkzeug, befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "befehl"),
+    [
+        ("Bash", "bash -o pipefail scripts/keepalive_check.sh"),
+        ("PowerShell", "pwsh -ExecutionPolicy Bypass -File scripts/keepalive_check.ps1"),
+    ],
+)
+def test_review3_harmloses_skript_hinter_shell_wert_optionen_frei(
+    monkeypatch: pytest.MonkeyPatch, werkzeug: str, befehl: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook(werkzeug, befehl) == (0, ""), (werkzeug, befehl)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "befehl"),
+    [
+        ("Bash", "rm -f .env"),
+        ("Bash", "rm -f .env.local"),
+        ("PowerShell", "Remove-Item -Path .env"),
+        ("Bash", "Remove-Item -Path .env"),
+        ("Bash", "python -c \"import os; os.remove('.env')\""),
+        ("Bash", "python -c \"from pathlib import Path; Path('.env').unlink()\""),
+        ("PowerShell", "[IO.File]::Delete('.env')"),
+        ("Bash", "mv .env /tmp/x"),
+        ("Bash", "mv -t /tmp .env"),
+        ("PowerShell", "Move-Item -Path .env -Destination /tmp/x"),
+    ],
+)
+def test_review4_loeschen_und_verschieben_echter_env_im_worktree_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, werkzeug: str, befehl: str
+) -> None:
+    """Befund 4 (#1031): echte ``.env``/``.env.*``-Dateien dürfen auch im Worktree nicht gelöscht/verschoben werden."""
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    code, meldung = _hook(werkzeug, befehl, cwd=repo)
+    assert code == 2, (werkzeug, befehl, meldung)
+
+
+@pytest.mark.parametrize(
+    ("werkzeug", "befehl"),
+    [
+        ("Bash", "rm -f .env.example"),
+        ("Bash", "rm -f .env.sample"),
+        ("Bash", "rm -f .env.template"),
+        ("PowerShell", "Remove-Item -Path .env.example"),
+        ("Bash", "python -c \"import os; os.remove('.env.example')\""),
+        ("Bash", "mv .env.example /tmp/x"),
+        ("Bash", "rm -f tmp_notes.txt"),
+    ],
+)
+def test_review4_env_vorlagen_und_normale_worktree_dateien_frei(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, werkzeug: str, befehl: str
+) -> None:
+    """Befund 4 Gegenprobe (#1031): ``.env.example``/``.env.sample``/``.env.template`` und normale Dateien bleiben frei."""
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    repo = _git_repo(tmp_path / "wt", "ticket/1031-klasse2-handlung")
+    assert _hook(werkzeug, befehl, cwd=repo) == (0, ""), (werkzeug, befehl)
+
+
+def test_review5_handlung_matcher_ohne_mcp() -> None:
+    """Befund 5 (#1031): ``HANDLUNG_MATCHER`` startet den Hook nicht für MCP-Aufrufe."""
+    assert "mcp__" not in ja_einrichten.HANDLUNG_MATCHER
+    for werkzeug in ("Bash", "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+        assert werkzeug in ja_einrichten.HANDLUNG_MATCHER.split("|")
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        "gh api -X GET repos/Shavy72/claude-skill-to-spawn/pulls/1037/merge",
+        'curl -G -d "q=test" https://api.example.com/search',
+        'curl --get --data-urlencode "q=test" https://api.example.com/search',
+    ],
+)
+def test_review5_lesendes_gh_api_get_merge_und_curl_get_frei(monkeypatch: pytest.MonkeyPatch, befehl: str) -> None:
+    """Befund 5 (#1031): explizites ``gh api -X GET …/merge`` und ``curl -G -d`` sind lesend und frei."""
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook("Bash", befehl) == (0, ""), befehl
+
+
+@pytest.mark.parametrize(
+    "befehl",
+    [
+        "gh api -X PUT repos/Shavy72/claude-skill-to-spawn/pulls/1037/merge",
+        "gh api repos/Shavy72/claude-skill-to-spawn/pulls/1037/merge",
+        'curl -G -X POST -d "q=test" https://api.example.com/deploy',
+    ],
+)
+def test_review5_schreibendes_gh_api_merge_und_curl_post_bleiben_gesperrt(
+    monkeypatch: pytest.MonkeyPatch, befehl: str
+) -> None:
+    monkeypatch.setenv("TO_SPAWN_TICKET", "1031")
+    assert _hook("Bash", befehl)[0] == 2, befehl

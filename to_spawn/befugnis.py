@@ -284,6 +284,7 @@ _GIT_CONFIG_EXEC_KEYS = frozenset(
 _PS_OPT_WERT_WRAPPER = frozenset(
     "-executionpolicy -ep -windowstyle -w -inputformat -if -outputformat -of -configurationname -settingsfile -custompipename".split()
 )
+_POSIX_SHELL_OPT_WERT = frozenset("-o +o -O +O --rcfile --init-file".split())
 _LOKALE_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#].*)?$", re.IGNORECASE)
 _PS_IO_AUFRUF = re.compile(
     r"^\[(?:system\.)?io\.(?:file|directory)\]::(write\w*|append\w*|create\w*|openwrite|copy|move|replace|delete)\b",
@@ -885,14 +886,60 @@ def _shell_wrapper_befehl(shell_base: str, args: list[_ShellToken]) -> tuple[str
         klein = w.lower()
         if klein == "-c" or (w.startswith("-") and not w.startswith("--") and "c" in w[1:]):
             return (args[i + 1].wert if i + 1 < len(args) else None), False, False, None
-        if w in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+        if _ist_posix_shell_opt_mit_wert(w):
             i += 2
             continue
-        if w.startswith("-"):
+        if w.startswith(("-", "+")) and len(w) > 1:
             i += 1
             continue
         break
     return None, False, False, None
+
+
+def _ist_posix_shell_opt_mit_wert(w: str) -> bool:
+    """True für POSIX-Shell-Optionen mit Folge-Argument (``-o pipefail``, ``-euo pipefail``, ``--rcfile``)."""
+    return w in _POSIX_SHELL_OPT_WERT or (
+        len(w) >= 2 and w[0] in ("-", "+") and not w.startswith("--") and any(ch in ("o", "O") for ch in w[1:])
+    )
+
+
+def _shell_skript_arg(shell_base: str, args: list[_ShellToken]) -> str | None:
+    """Erstes Skript-Argument einer Shell hinter Optionen inkl. Wert-Optionen (reused Tabellen, #1031)."""
+    if shell_base in ("pwsh", "powershell"):
+        i = 0
+        while i < len(args):
+            w = args[i].wert
+            if w == "--":
+                return args[i + 1].wert if i + 1 < len(args) else None
+            if w.startswith("-") or (w.startswith("/") and "/" not in w[1:] and "\\" not in w[1:]):
+                schalter, sep, val_in = w.partition(":")
+                klein = schalter.lower()
+                if klein.startswith("/"):
+                    klein = "-" + klein[1:]
+                if klein in ("-f", "-file"):
+                    if sep:
+                        return val_in or None
+                    return args[i + 1].wert if i + 1 < len(args) else None
+                if klein in _PS_OPT_WERT_WRAPPER or klein in ("-wd", "-workingdirectory"):
+                    i += 1 if sep else 2
+                    continue
+                i += 1
+                continue
+            return w
+        return None
+    i = 0
+    while i < len(args):
+        w = args[i].wert
+        if w == "--":
+            return args[i + 1].wert if i + 1 < len(args) else None
+        if _ist_posix_shell_opt_mit_wert(w):
+            i += 2
+            continue
+        if w.startswith(("-", "+")) and len(w) > 1:
+            i += 1
+            continue
+        return w
+    return None
 
 
 def _fern_befehl_klar(fern_cmd: str) -> bool:
@@ -1182,6 +1229,8 @@ def _rm_pfad_erlaubt(
     cwd_override: str | None = None,
     wurzel_erlaubt: bool = False,
 ) -> bool:
+    if _ist_env_datei(pfad) or _ist_env_datei(pfad.rstrip("/\\")):
+        return False
     if not einzelzitat and ("$(" in pfad or "`" in pfad):
         return False
     cwd_text = (
@@ -1256,6 +1305,8 @@ def _rm_pfad_erlaubt(
     ziel_lex = _kanon_pfad(aufgeloest, cwd, real=False)
     ziel_real = _kanon_pfad(aufgeloest, cwd, real=True)
     if ziel_lex is None:
+        return False
+    if _ist_env_datei(ziel_lex) or (ziel_real is not None and _ist_env_datei(ziel_real)):
         return False
 
     def _in_wurzel(ziel: str, w: str) -> bool:
@@ -1352,9 +1403,8 @@ _CURL_MIT_WERT_LANG = frozenset(
     " --write-out --dump-header --retry --retry-delay --retry-max-time --proxy --resolve --cacert"
     " --cert --key --max-redirs --config --range --interface --unix-socket".split()
 )
-_CURL_SCHREIB_LANG = frozenset(
-    "--form --upload-file --json --data --data-raw --data-binary --data-urlencode --data-ascii".split()
-)
+_CURL_DATEN_LANG = frozenset("--data --data-raw --data-binary --data-urlencode --data-ascii".split())
+_CURL_SCHREIB_LANG = frozenset("--form --upload-file --json".split())
 _RSYNC_MIT_WERT = frozenset(
     "-e --rsh --exclude --include --filter -f --log-file --out-format --port --bwlimit --chmod --chown"
     " --compare-dest --copy-dest --link-dest --files-from --exclude-from --include-from --partial-dir"
@@ -1381,6 +1431,12 @@ _INLINE_LOESCH_CALL = re.compile(
 )
 _INLINE_PATH_LOESCH = re.compile(
     r"\bPath\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")\s*\)\s*\.(?:unlink|rmdir)\s*\(", re.IGNORECASE
+)
+_INLINE_UMBENENNEN = re.compile(
+    r"(?:\bos\.(?:rename|replace)|\bshutil\.move|\bfs\.(?:promises\.)?rename(?:sync)?)"
+    r"\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")(?:[^)]*?(?:'([^']*)'|\"([^\"]*)\"))?"
+    r"|\bPath\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")\s*\)\s*\.(?:rename|replace)\s*\(\s*(?:'([^']*)'|\"([^\"]*)\")?",
+    re.IGNORECASE,
 )
 _INLINE_EXEC_HINWEIS = re.compile(
     r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|child_process|execsync|spawnsync)\b", re.IGNORECASE
@@ -1709,6 +1765,8 @@ def _ist_lokale_url(url: str) -> bool:
 def _curl_oder_wget_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _HookKontext) -> bool:
     """True für schreibendes ``curl``/``wget``, außer lokal gegen ``localhost``/``127.0.0.1``."""
     schreibt = False
+    hat_get = False
+    hat_daten = False
     urls: list[str] = []
     if cmd_base == "curl":
         i = 0
@@ -1736,14 +1794,37 @@ def _curl_oder_wget_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _H
                         schreibt = True
                     i += 2
                 continue
-            if w in ("-d", "-F", "-T") or kl in _CURL_SCHREIB_LANG:
+            if w == "-d" or kl in _CURL_DATEN_LANG:
+                hat_daten = True
+                i += 2
+                continue
+            if (w.startswith("-d") and not w.startswith("--")) or kl.startswith(
+                tuple(f"{s}=" for s in _CURL_DATEN_LANG)
+            ):
+                hat_daten = True
+                i += 1
+                continue
+            if w in ("-F", "-T") or kl in _CURL_SCHREIB_LANG:
                 schreibt = True
                 i += 2
                 continue
-            if (w.startswith(("-d", "-F", "-T")) and not w.startswith("--")) or kl.startswith(
+            if (w.startswith(("-F", "-T")) and not w.startswith("--")) or kl.startswith(
                 tuple(f"{s}=" for s in _CURL_SCHREIB_LANG)
             ):
                 schreibt = True
+                i += 1
+                continue
+            if (
+                w == "-G"
+                or kl == "--get"
+                or (
+                    w.startswith("-")
+                    and not w.startswith("--")
+                    and "G" in w[1:]
+                    and not any(c in "HuAomebcwDxKrzEXdFT" for c in w[1 : w.index("G")])
+                )
+            ):
+                hat_get = True
                 i += 1
                 continue
             if kl == "--url" and i + 1 < len(args):
@@ -1762,6 +1843,8 @@ def _curl_oder_wget_gesperrt(cmd_base: str, args: list[_ShellToken], kontext: _H
                 continue
             urls.append(w)
             i += 1
+        if hat_daten and not hat_get:
+            schreibt = True
     else:  # wget
         for tok in args:
             w = tok.wert
@@ -1848,10 +1931,13 @@ def _gh_glied_gesperrt(args: list[_ShellToken]) -> bool:
             if not w.startswith("-") and re.search(r"/merge/?$", kl):
                 ist_merge = True
             j += 1
+        if methode is not None:
+            if methode in ("post", "put", "delete", "patch"):
+                return True
+            if methode in ("get", "head"):
+                return False
         if ist_merge:
             return True
-        if methode is not None:
-            return methode in ("post", "put", "delete", "patch")
         return hat_feld
     sub2, _ = _naechster_unterbefehl(rest, _GH_OPT_MIT_WERT)
     if sub == "pr" and sub2 == "merge":
@@ -2036,6 +2122,9 @@ def _inline_code_gefaehrlich(code: str, kontext: _HookKontext) -> bool:
             pfad = m.group(1) or m.group(2)
             if pfad and not _rm_pfad_erlaubt(pfad, einzelzitat=True, kontext=kontext):
                 return True
+    for m in _INLINE_UMBENENNEN.finditer(code):
+        if any(g and _ist_env_datei(g) for g in m.groups()):
+            return True
     if _INLINE_EXEC_HINWEIS.search(code):
         # Einfache Argv-Listen (``['git', 'push', ...]``) direkt als Token-Glied prüfen (nie per Space zusammenkleben).
         for m_liste in re.finditer(r"\[([^\[\]]+)\]", code):
@@ -2077,7 +2166,8 @@ def _schreib_zielpfade(cmd_base: str, args: list[_ShellToken]) -> list[str]:
     """Extrahiert echte Zielpfade aus Schreib-Befehlen (nie ``-Value``, nie ``sed``-Ersetzungstext)."""
     if cmd_base in _PS_SCHREIB_CMDLETS or cmd_base in _PS_KOPIE_CMDLETS:
         ist_kopie = cmd_base in _PS_KOPIE_CMDLETS
-        pfad_opts = frozenset({"-destination", "-dest"}) if ist_kopie else _PS_PFAD_OPTS
+        ist_move = cmd_base in ("move-item", "mi")
+        pfad_opts = _PS_PFAD_OPTS if (ist_move or not ist_kopie) else frozenset({"-destination", "-dest"})
         zielpfade: list[str] = []
         pos: list[str] = []
         i = 0
@@ -2104,6 +2194,8 @@ def _schreib_zielpfade(cmd_base: str, args: list[_ShellToken]) -> list[str]:
                 continue
             pos.append(w)
             i += 1
+        if ist_move:
+            return zielpfade + pos
         if zielpfade:
             return zielpfade
         if not pos:
@@ -2140,6 +2232,8 @@ def _schreib_zielpfade(cmd_base: str, args: list[_ShellToken]) -> list[str]:
                 continue
             pos.append(w)
             i += 1
+        if cmd_base in ("mv", "move"):
+            return ziele + pos
         return ziele or ([pos[-1]] if len(pos) >= 2 else [])
     if cmd_base in ("chmod", "chown"):
         pos = [t.wert for t in args if not t.wert.startswith("-")]
@@ -2369,17 +2463,10 @@ def _hook_glieder_pruefen(
                         pipe_cmd = " ".join(pipe_args).strip()
                         if pipe_cmd and _befehl_zeile(pipe_cmd, kontext=sub_ctx) is not None:
                             return zeile_nr, True
-            # Deploy-Skript als Argument (``bash scripts/deploy.sh``, ``pwsh -File scripts/deploy.ps1``)
-            for tok in args:
-                w = tok.wert
-                if w.startswith("-"):
-                    schalter, sep, val_in = w.partition(":")
-                    if sep and schalter.lower() in ("-f", "-file") and _ist_deploy_skript_arg(val_in):
-                        return zeile_nr, True
-                    continue
-                if _ist_deploy_skript_arg(w):
-                    return zeile_nr, True
-                break
+            # Deploy-Skript als Argument (``bash -o pipefail scripts/deploy.sh``, ``pwsh -ExecutionPolicy Bypass -File …``)
+            skript_arg = _shell_skript_arg(cmd_base, args)
+            if skript_arg and _ist_deploy_skript_arg(skript_arg):
+                return zeile_nr, True
             continue
 
         # 5. xargs auspacken (``echo /opt/app | xargs rm -rf``, ``ls | xargs bash``)

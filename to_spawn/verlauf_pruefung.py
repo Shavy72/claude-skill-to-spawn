@@ -213,14 +213,37 @@ def _rueckfall(ziel: str, q: Quellen) -> Pruefung:
 
 #: Auswahl-Zeile eines Rechte-Dialogs („❯ 1. Yes“, „2. Yes, and don't ask again for git push commands“).
 _AUSWAHL_ZEILE = re.compile(r"^\W*\d+\.\s")
+#: Box-/Rahmen-/Bullet-Zeichen am Zeilenanfang oder -ende eines Rechte-Dialogs oder Terminal-Verlaufs (#1031).
+_RAHMEN_ZEICHEN = "│┃┌┐└┘├┤┬┴┼─━╌╍┄┅┈┉╭╮╰╯║═╔╗╚╝╠╣●⏺○◯⎿❯›"
+_RAHMEN_VORNE = re.compile(rf"^(?:[\s{re.escape(_RAHMEN_ZEICHEN)}]+|\$(?=\s+|$))+")
+_RAHMEN_HINTEN = re.compile(rf"[\s{re.escape(_RAHMEN_ZEICHEN)}]+$")
 #: Befehlszeile eines Rechte-Dialogs: „● Bash(git push …)“ → „git push …“.
-_DIALOG_BEFEHL = re.compile(r"^\W*(?:Bash|PowerShell)\((.*)\)\W*$")
+_DIALOG_BEFEHL = re.compile(r"^(?:Bash|PowerShell)\((.*)\)$")
+
+
+def _fenster_zeile_normalisieren(zeile: str) -> str:
+    """Entfernt ANSI-Farben sowie führende/abschließende Box-, Rahmen-, Bullet- und Prompt-Zeichen (#1031)."""
+    sauber = aufpasser.ohne_farben(zeile).strip()
+    sauber = _RAHMEN_VORNE.sub("", sauber)
+    sauber = aufpasser.STATUS_PRAEFIX.sub("", sauber)
+    sauber = _RAHMEN_VORNE.sub("", sauber)
+    sauber = _RAHMEN_HINTEN.sub("", sauber)
+    return sauber
 
 
 def fenster_befund(zeilen: list[str]) -> str | None:
-    """Mechanik-Befund aus Fenster-Zeilen: Auswahl-Zeilen sind kein Befehl, ``Bash(…)`` wird abgezogen
-    (sonst hängt „)“ am Zweignamen und der eigene ``ticket/``-Zweig gilt als fremd)."""
-    befehle = [_DIALOG_BEFEHL.sub(r"\1", z) for z in zeilen if not _AUSWAHL_ZEILE.match(z)]
+    """Mechanik-Befund aus Fenster-Zeilen: Rahmen-/Bullet-Zeichen werden abgestreift, Auswahl-Zeilen sind kein
+    Befehl, ``Bash(…)`` wird abgezogen (sonst hängt „)“ am Zweignamen und der eigene ``ticket/``-Zweig gilt als fremd)."""
+    befehle: list[str] = []
+    for roh in zeilen:
+        sauber = _fenster_zeile_normalisieren(roh)
+        if not sauber or _AUSWAHL_ZEILE.match(sauber):
+            continue
+        entpackt = _DIALOG_BEFEHL.sub(r"\1", sauber)
+        if entpackt != sauber:
+            entpackt = _fenster_zeile_normalisieren(entpackt)
+        if entpackt:
+            befehle.append(entpackt)
     return befugnis.handlung_klasse_2(befehle=befehle)
 
 

@@ -29,8 +29,8 @@ log = logging.getLogger("to_spawn.ja_einrichten")
 
 #: Bash-Werkzeug und (Windows) PowerShell-Werkzeug; beide tragen den Befehl in ``tool_input.command``.
 MATCHER = "Bash|PowerShell"
-#: Handlungs-Sperre prüft Shell-Befehle, Datei-Schreibwerkzeuge (.env/Geheimnisse) und MCP-Werkzeuge (#1031).
-HANDLUNG_MATCHER = "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*"
+#: Handlungs-Sperre prüft Shell-Befehle und Datei-Schreibwerkzeuge (.env/Geheimnisse) (#1031).
+HANDLUNG_MATCHER = "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit"
 CLI = Path(__file__).resolve().parent.parent / "to_spawn.py"
 
 

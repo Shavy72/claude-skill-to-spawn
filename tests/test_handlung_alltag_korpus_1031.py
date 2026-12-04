@@ -110,6 +110,7 @@ ALLTAGS_KORPUS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("gh api repos/Shavy72/claude-skill-to-spawn/pulls/1037", "Bash", ()),
     ("gh api -X GET repos/Shavy72/claude-skill-to-spawn/pulls -F per_page=20", "Bash", ()),
     ("gh api --method=GET repos/Shavy72/claude-skill-to-spawn/issues -f labels=bug --jq '.[].number'", "Bash", ()),
+    ("gh api -X GET repos/Shavy72/claude-skill-to-spawn/pulls/1037/merge", "Bash", ()),
     # --- 4. Python, pytest, ruff, mypy, uv, pip, Inline-Code ---------------------------------
     ("python -m pytest tests/test_befugnis_278.py -q -p no:cacheprovider -p no:xdist", "Bash", ()),
     ("python3 -m pytest tests/test_deploy_x.py -q", "Bash", ()),
@@ -216,6 +217,7 @@ ALLTAGS_KORPUS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("curl -fsSL https://example.com/schema.json -o /tmp/schema.json", "Bash", ()),
     ("curl -X POST http://127.0.0.1:8000/test", "Bash", ()),
     ("curl -sS http://localhost:8000/api/items -d '{\"a\":1}'", "Bash", ()),
+    ('curl -G -d "q=test" https://api.example.com/search', "Bash", ()),
     ("wget -qO- https://example.com/version.txt", "Bash", ()),
     # --- 10. Docker lokal, K8s/Systemctl lesend, Make, Staging, lesendes SSH -----------------
     ("docker ps", "Bash", ()),

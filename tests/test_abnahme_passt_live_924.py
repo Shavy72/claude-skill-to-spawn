@@ -488,3 +488,10 @@ def test_ohne_capo_teilabnahme_und_kritik_beantworten_live_frage_nicht(
     _leitstand_vorbereiten(welt, monkeypatch)
     assert briefkasten.lesen("903", fid, hauptbaum=welt["repo"]) == briefkasten.NUTZER
     assert _laeufe(zaehl) == 0 and _laeufe(live_zaehl) == 0
+
+
+def test_default_vorlage_nutzt_handlung_live_fuer_live_fragen_1031() -> None:
+    """#1031/#924: ``repo-scripts/_default.json`` nutzt ``--handlung live`` statt veraltetem ``--klasse 2``."""
+    vorlage = json.loads((SKILL / "repo-scripts" / "_default.json").read_text(encoding="utf-8"))["prompt_template"]
+    assert "to_spawn.py frage {N} --handlung live " in vorlage
+    assert "--klasse 2" not in vorlage

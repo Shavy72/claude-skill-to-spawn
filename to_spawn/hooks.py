@@ -2068,7 +2068,7 @@ _HANDLUNG_SCHREIB_WERKZEUGE = frozenset({"Write", "Edit", "MultiEdit", "Notebook
 def hook_handlung_sperre(strom: TextIO | None = None, fehler: TextIO | None = None) -> int:
     """PreToolUse-Hook: in einer Bau-Session (``TO_SPAWN_TICKET``) gesperrte Handlungen ablehnen (#1031).
 
-    Die Sperre sitzt an der Handlung (Befehl, Werkzeug-Name bzw. Geheimnis-Pfad bei Schreibwerkzeugen,
+    Die Sperre sitzt an der Handlung (Befehl bzw. Geheimnis-Pfad bei Schreibwerkzeugen,
     :func:`befugnis.gesperrte_handlung`), nie an Wörtern einer Frage. Exit 2 + Hinweis auf
     ``frage --handlung`` bei Treffer, sonst 0.
     Fail-open: ohne Bau-Session oder bei unlesbarer Eingabe läuft der Aufruf durch (geloggt) —

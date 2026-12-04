@@ -809,6 +809,14 @@ def frage_kurz(frage: str, grenze: int = FRAGE_MAX) -> str:
     return frage if len(frage) <= grenze else "…" + frage[len(frage) - grenze + 1 :]
 
 
+def _dialog_zeilen(text: str) -> list[str]:
+    """Zeilen seit der letzten Eingabezeile ohne Abschneiden an ``────`` (Rechte-Dialoge wie L233, #1031)."""
+    zeilen = aufpasser.ohne_statuszeile(text).splitlines()
+    eingaben = [i for i, z in enumerate(zeilen) if EINGABE_ZEILE.match(z)]
+    bereich = zeilen[eingaben[-1] + 1 :] if eingaben else zeilen
+    return ["" if aufpasser.ist_pane_rauschen(z) else z for z in bereich]
+
+
 def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str, str]:
     """(Frage, bis) im Fenster ``ziel`` (#372); ohne Ziel/lesbares Pane/Frage ``("", "")``.
 
@@ -827,7 +835,9 @@ def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str
     grund = pruefung.grund
     if grund is None and aufpasser.rueckfrage(text):
         # Rechte-Dialog: der Befehl steht im Fenster, im Transkript evtl. noch nicht (Mechanik, #1031).
-        grund = verlauf_pruefung.fenster_befund(unbeaufsichtigt(text))
+        grund = verlauf_pruefung.fenster_befund(unbeaufsichtigt(text)) or verlauf_pruefung.fenster_befund(
+            _dialog_zeilen(text)
+        )
     return mit_grund(frage, grund), pruefung.bis
 
 

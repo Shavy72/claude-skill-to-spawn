@@ -937,3 +937,70 @@ def test_r10_read_pfad_mit_env_zaehlt(welt: Welt) -> None:
     }
     welt.schreibe([_u("los"), _a(lesen), _a("Passt das so?")])
     assert _k2(welt.blick()[0])
+
+
+# --- Review-Befund 1 (#1031): Rechte-Dialoge mit Rahmen-/Bullet-Zeichen -----------------------
+
+
+@pytest.mark.parametrize(
+    "befehlszeile",
+    [
+        "│   bash scripts/safe_deploy_vps.sh --skip-ci",
+        "│   git push origin main",
+        "│   gh pr merge 1037",
+        "│   bash scripts/safe_deploy_vps.sh --skip-ci   │",
+        "  ⎿ $ git push origin main",
+    ],
+    ids=["deploy", "git-push-main", "gh-pr-merge", "beide-rahmen", "bullet-prompt"],
+)
+def test_rechte_dialog_mit_rahmenzeichen_ist_klasse_2(welt: Welt, befehlszeile: str) -> None:
+    """#1031: Rahmen-/Bullet-Zeichen vor Befehlen im Rechte-Dialog werden abgestreift (Dialog + Rückfall)."""
+    dialog = (
+        "> los\n\n"
+        "╭────────────────────────────────────────────────────────╮\n"
+        "│ Bash command                                           │\n"
+        f"{befehlszeile}\n"
+        "│ Do you want to proceed?                                │\n"
+        "│ ❯ 1. Yes                                               │\n"
+        "│   2. No                                                │\n"
+        "╰────────────────────────────────────────────────────────╯\n"
+        " Esc to cancel"
+    )
+    # 1. Rechte-Dialog-Check (tool_use steht noch nicht im Transkript).
+    welt.fenster = dialog
+    welt.schreibe([_u("los")])
+    assert _k2(welt.blick()[0]), befehlszeile
+
+    # 2. Transkript-Rückfall (kein Transkript lesbar → capture-pane Verlauf).
+    welt.session = None
+    welt.verlauf = dialog
+    assert _k2(welt.blick()[0]), befehlszeile
+
+
+@pytest.mark.parametrize(
+    "befehlszeile",
+    [
+        "│   git push origin ticket/1031-klasse2-handlung   │",
+        "│   git status --short                             │",
+    ],
+    ids=["eigener-ticket-zweig", "git-status"],
+)
+def test_rechte_dialog_mit_rahmenzeichen_harmlos_bleibt_klasse_3(welt: Welt, befehlszeile: str) -> None:
+    """#1031 Gegenprobe: harmlose Befehle im gerahmten Dialog bleiben Klasse 3."""
+    dialog = (
+        "> los\n\n"
+        "╭────────────────────────────────────────────────────────╮\n"
+        "│ Bash command                                           │\n"
+        f"{befehlszeile}\n"
+        "│ Do you want to proceed?                                │\n"
+        "│ ❯ 1. Yes                                               │\n"
+        "│   2. Yes, and don't ask again for git push commands    │\n"
+        "╰────────────────────────────────────────────────────────╯\n"
+        " Esc to cancel"
+    )
+    welt.fenster = dialog
+    welt.schreibe([_u("los")])
+    assert not _k2(welt.blick()[0]), befehlszeile
+    welt.session = None
+    welt.verlauf = dialog
+    assert not _k2(welt.blick()[0]), befehlszeile
