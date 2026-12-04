@@ -361,6 +361,7 @@ def test_ohne_capo_leitstand_passt_beantwortet_live_frage_und_startet_live(
         [],
         ziel="live",
         art="deploy",
+        handlung="live",
         hauptbaum=welt["repo"],
     )
 
@@ -404,6 +405,7 @@ def test_capo_takt_passt_beantwortet_offene_live_frage_im_briefkasten(
         [],
         ziel="live",
         art="deploy",
+        handlung="live",
         hauptbaum=welt["repo"],
     )
     _kommentar(welt, "903", "passt — abgenommen.")
@@ -434,6 +436,7 @@ def test_nicht_live_klasse_2_frage_bleibt_trotz_passt_offen(
         [],
         ziel="konto",
         art="kosten",
+        handlung="kosten",
         hauptbaum=welt["repo"],
     )
     fid_loeschen = briefkasten.einwerfen(
@@ -444,6 +447,7 @@ def test_nicht_live_klasse_2_frage_bleibt_trotz_passt_offen(
         [],
         ziel="live",
         art="loeschen",
+        handlung="löschen",
         hauptbaum=welt["repo"],
     )
     _kommentar(welt, "903", "passt — abgenommen.")
@@ -468,6 +472,7 @@ def test_ohne_capo_teilabnahme_und_kritik_beantworten_live_frage_nicht(
         [],
         ziel="live",
         art="deploy",
+        handlung="live",
         hauptbaum=welt["repo"],
     )
     _kommentar(welt, "903", "passt")
@@ -483,3 +488,10 @@ def test_ohne_capo_teilabnahme_und_kritik_beantworten_live_frage_nicht(
     _leitstand_vorbereiten(welt, monkeypatch)
     assert briefkasten.lesen("903", fid, hauptbaum=welt["repo"]) == briefkasten.NUTZER
     assert _laeufe(zaehl) == 0 and _laeufe(live_zaehl) == 0
+
+
+def test_default_vorlage_nutzt_handlung_live_fuer_live_fragen_1031() -> None:
+    """#1031/#924: ``repo-scripts/_default.json`` nutzt ``--handlung live`` statt veraltetem ``--klasse 2``."""
+    vorlage = json.loads((SKILL / "repo-scripts" / "_default.json").read_text(encoding="utf-8"))["prompt_template"]
+    assert "to_spawn.py frage {N} --handlung live " in vorlage
+    assert "--klasse 2" not in vorlage

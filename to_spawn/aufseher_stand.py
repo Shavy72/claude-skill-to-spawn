@@ -66,7 +66,6 @@ from to_spawn import (
     aufpasser,
     auswahl,
     bau_log,
-    befugnis,
     briefkasten,
     capo,
     config,
@@ -756,26 +755,9 @@ def unbeaufsichtigt(text: str) -> list[str]:
 
 
 def _grund_kurz(zeile: str, grenze: int) -> str:
-    """Klasse-2-Zeile auf höchstens ``grenze`` Zeichen um das Klasse-2-Wort herum."""
-    if len(zeile) <= grenze:
-        return zeile
-    w = zeile.split()
-    a, b = 0, len(w)
-    while b - a > 1 and befugnis.ist_klasse_2(" ".join(w[a + 1 : b])):
-        a += 1
-    while b - a > 1 and befugnis.ist_klasse_2(" ".join(w[a : b - 1])):
-        b -= 1
-    # Kern (kleinstes Wortfenster mit Klasse-2-Wort) abwechselnd um Nachbarwörter erweitern.
-    while True:
-        weiter = False
-        if a > 0 and len(" ".join(w[a - 1 : b])) + 2 <= grenze:
-            a, weiter = a - 1, True
-        if b < len(w) and len(" ".join(w[a : b + 1])) + 2 <= grenze:
-            b, weiter = b + 1, True
-        if not weiter:
-            break
-    # ponytail: Kern allein über ``grenze`` bleibt ungekürzt, frage_kurz kann ihn dann anschneiden.
-    return ("…" if a else "") + " ".join(w[a:b]) + ("…" if b < len(w) else "")
+    """Befund-Zeile auf höchstens ``grenze`` Zeichen; der Anfang bleibt (dort steht
+    :data:`befugnis.HANDLUNG_KOPF`, an dem der Leiter den Befund erkennt), das Ende fällt weg."""
+    return zeile if len(zeile) <= grenze else zeile[: grenze - 1].rstrip() + "…"
 
 
 def frage_im_text(text: str) -> str:
@@ -805,12 +787,13 @@ def frage_im_text(text: str) -> str:
 
 
 def mit_grund(frage: str, grund: str | None) -> str:
-    """``frage`` mit der auslösenden Klasse-2-Zeile davor, wenn die Frage selbst keine trägt.
+    """``frage`` mit dem Mechanik-Befund (:mod:`verlauf_pruefung`) davor, sobald einer da ist.
 
-    Sonst schnitte :func:`frage_kurz` den Grund weg und der Briefkasten sähe Klasse 3.
+    Der Befund beginnt mit :data:`befugnis.HANDLUNG_KOPF`; der Leiter erkennt daran Klasse 2
+    (#1031: nie an Wörtern der Frage). Gekürzt wird nur die Frage, der Befund-Anfang bleibt.
     """
     grund_sauber = frage_normalisieren(grund) if grund else ""
-    if not frage or not grund_sauber or befugnis.ist_klasse_2(frage):
+    if not frage or not grund_sauber:
         return frage
     grund_kurz = _grund_kurz(grund_sauber, FRAGE_MAX // 2)
     rest = frage_kurz(frage, max(FRAGE_MAX - len(grund_kurz) - 3, FRAGE_MAX // 2))
@@ -826,12 +809,20 @@ def frage_kurz(frage: str, grenze: int = FRAGE_MAX) -> str:
     return frage if len(frage) <= grenze else "…" + frage[len(frage) - grenze + 1 :]
 
 
+def _dialog_zeilen(text: str) -> list[str]:
+    """Zeilen seit der letzten Eingabezeile ohne Abschneiden an ``────`` (Rechte-Dialoge wie L233, #1031)."""
+    zeilen = aufpasser.ohne_statuszeile(text).splitlines()
+    eingaben = [i for i, z in enumerate(zeilen) if EINGABE_ZEILE.match(z)]
+    bereich = zeilen[eingaben[-1] + 1 :] if eingaben else zeilen
+    return ["" if aufpasser.ist_pane_rauschen(z) else z for z in bereich]
+
+
 def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str, str]:
     """(Frage, bis) im Fenster ``ziel`` (#372); ohne Ziel/lesbares Pane/Frage ``("", "")``.
 
     Die Frage kommt aus dem sichtbaren Fenster (:func:`frage_im_text`), die Klasse aus dem
-    Transkript seit ``stelle`` (:func:`verlauf_pruefung.pruefen`): trägt die Session dort ein
-    Klasse-2-Wort, steht die Zeile vor der Frage (:func:`mit_grund`). ``bis`` ist die Stelle,
+    Transkript seit ``stelle`` (:func:`verlauf_pruefung.pruefen`): liegt dort ein Mechanik-Befund,
+    steht er vor der Frage (:func:`mit_grund`). ``bis`` ist die Stelle,
     die der Aufrufer merkt, sobald er die Frage weitergegeben hat.
     """
     if not ziel:
@@ -841,7 +832,13 @@ def fenster_blick(ziel: str | None, q: Quellen, stelle: str | None) -> tuple[str
     if not frage:
         return "", ""
     pruefung = verlauf_pruefung.pruefen(ziel, q, stelle)
-    return mit_grund(frage, pruefung.grund), pruefung.bis
+    grund = pruefung.grund
+    if grund is None and aufpasser.rueckfrage(text):
+        # Rechte-Dialog: der Befehl steht im Fenster, im Transkript evtl. noch nicht (Mechanik, #1031).
+        grund = verlauf_pruefung.fenster_befund(unbeaufsichtigt(text)) or verlauf_pruefung.fenster_befund(
+            _dialog_zeilen(text)
+        )
+    return mit_grund(frage, grund), pruefung.bis
 
 
 class TicketBlick(NamedTuple):

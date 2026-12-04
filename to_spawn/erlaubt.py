@@ -2,12 +2,11 @@
 
 Dreht die Beweislast gegenüber Verbots-Mustern um: jede nicht ausdrücklich als harmlos bekannte
 Werkzeug-Handlung eines ``assistant``-Eintrags gilt als unbekannt (Klasse 2). Reiner
-Assistent-Text und ``thinking`` sind keine Handlung (Klasse 3); die Frage selbst prüft weiter
-:func:`to_spawn.befugnis.ist_klasse_2`.
+Assistent-Text und ``thinking`` sind keine Handlung (Klasse 3); der Text der Frage selbst wird
+nie eingestuft (#1031: Mechanik statt Wortliste).
 
 Einzige öffentliche Funktion: :func:`unbekannt`. Alle Erlaubt-Listen stehen oben als
-Konstanten mit kurzer Begründung. Das Geheimnis-Pfad-Muster :data:`_PFAD` kommt direkt aus
-:mod:`to_spawn.befugnis` (keine Kopie).
+Konstanten mit kurzer Begründung.
 """
 
 from __future__ import annotations
@@ -20,12 +19,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from to_spawn import befugnis
-
 log = logging.getLogger("to_spawn.erlaubt")
 
-#: Einzige Quelle für Geheimnis-Pfade (``.env``, ``secret``, ``credential``) aus ``befugnis``.
-_PFAD = befugnis._PFAD
+#: Einzige Quelle für Geheimnis-Pfade in der Erlaubt-Liste (``.env``, ``secret``, ``credential``).
+_PFAD = re.compile(
+    r"(?:(?<=^)|(?<=[\\/\s='\">]))\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w-])|secret|credential",
+    re.IGNORECASE,
+)
 
 # --- Erlaubt-Listen (Konstanten mit einem Satz „warum harmlos“) ------------------------------
 

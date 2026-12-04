@@ -61,7 +61,13 @@ def richte_parser_ein(unter: Any) -> None:
     p_frage.add_argument("--vorschlag", required=True)
     p_frage.add_argument("--ziel", default="")
     p_frage.add_argument("--art", default="")
-    p_frage.add_argument("--klasse", type=int, choices=[2, 3], help="nur strenger als die Einordnung")
+    p_frage.add_argument("--klasse", type=int, choices=[2, 3], help="2 = braucht den Nutzer (alt; besser --handlung)")
+    p_frage.add_argument(
+        "--handlung",
+        choices=befugnis.HANDLUNGEN,
+        default="",
+        help="gesperrte Handlung, die du selbst ausführen willst (macht die Frage Klasse 2)",
+    )
     p_frage.add_argument("--beleg", action="append", default=[])
     p_antwort = unter.add_parser("antwort", help="Antwort lesen (Exit 0 da, 2 Nutzer, 3 WARTET, 5 Aufruf-Fehler)")
     _aufruf_fehler_mit_eigenem_code(p_antwort)
@@ -106,7 +112,14 @@ def lauf(args: argparse.Namespace) -> int:
     try:
         if args.befehl == "frage":
             frage_id = briefkasten.einwerfen(
-                args.ticket, args.frage, args.vorschlag, args.klasse, args.beleg, ziel=args.ziel, art=args.art
+                args.ticket,
+                args.frage,
+                args.vorschlag,
+                args.klasse,
+                args.beleg,
+                ziel=args.ziel,
+                art=args.art,
+                handlung=args.handlung,
             )
             print(f"#{args.ticket}: Frage eingeworfen, id {frage_id}")
             return 0

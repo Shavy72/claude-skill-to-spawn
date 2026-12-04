@@ -46,7 +46,7 @@ def test_punkt_5_nennt_cloud_review_als_nein_ohne_frage() -> None:
     assert MERKMAL_ULTRA in punkt_5, punkt_5
     assert MERKMAL_NEIN in punkt_5, punkt_5
     # Keine Briefkasten-Frage für dieses Extra: die Ausnahme steht nach dem Briefkasten-Befehl.
-    assert punkt_5.index(MERKMAL_NEIN) > punkt_5.index("--klasse 2"), punkt_5
+    assert punkt_5.index(MERKMAL_NEIN) > punkt_5.index("--handlung"), punkt_5
 
 
 def test_start_text_der_bau_session_traegt_ultra_regel(monkeypatch: pytest.MonkeyPatch) -> None:

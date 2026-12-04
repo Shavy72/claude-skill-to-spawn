@@ -4,8 +4,9 @@ Einziges Modul, das Ort, Dateimuster, Format und Ablage der Fragen kennt (Hauptb
 ``.to-spawn/``). Aufrufer fragen nur:
 
 - :func:`einwerfen` — die Session wirft eine Frage mit eigenem Vorschlag ein und bekommt deren
-  ``id``. Die Klasse ordnet der Briefkasten selbst ein (:func:`befugnis.ist_klasse_2`); eine
-  genannte Klasse macht nur strenger. Nur das eigene Ticket (``TO_SPAWN_TICKET``).
+  ``id``. Klasse 2 nur, wenn die Session eine gesperrte Handlung erklärt (``handlung`` aus
+  :data:`befugnis.HANDLUNGEN`) oder ``klasse=2`` nennt — nie nach Wörtern im Text (#1031).
+  Nur das eigene Ticket (``TO_SPAWN_TICKET``).
 - :func:`lesen` — :class:`Antwort` (nur zur passenden ``id``, auch die des Nutzers),
   :data:`WARTET`, :data:`NUTZER` oder :data:`UNBEKANNT` (``id`` nicht im Briefkasten → neu fragen).
 - :func:`antworten` — der Aufseher antwortet auf eine offene Frage über ihre ``id``; verweigert
@@ -18,10 +19,11 @@ Einziges Modul, das Ort, Dateimuster, Format und Ablage der Fragen kennt (Hauptb
 - :func:`datei_relativ` — Ort der Datei für Texte (Start-Auftrag), relativ zum Hauptbaum.
 
 Eine Datei je Ticket hält alle Fragen in Reihenfolge. Klasse 2 gibt nur der Nutzer frei; eine
-offene Klasse-2-Frage (ohne Antwort ``von`` :data:`NUTZER_VON`) sperrt das ganze Ticket. Eine
-vorhandene, aber nicht nutzbare Datei (halb, ungültig, falsche Form, Lesefehler) sperrt sofort
-genauso: :data:`NUTZER`, sichtbar in :func:`offene` (sie könnte eine offene Klasse-2-Frage
-enthalten; Entscheidung an einer Stelle, :func:`_sperrgruende`). Ungültigen Inhalt legt
+offene Klasse-2-Frage (ohne Antwort ``von`` :data:`NUTZER_VON`) sperrt nur sich selbst, Klasse-3-Fragen
+desselben Tickets beantwortet der Aufseher weiter (#1031). Eine vorhandene, aber nicht nutzbare
+Datei (halb, ungültig, falsche Form, Lesefehler) sperrt dagegen das ganze Ticket sofort:
+:data:`NUTZER`, sichtbar in :func:`offene` (sie könnte eine offene Klasse-2-Frage enthalten;
+Entscheidung an einer Stelle, :func:`_sperrgruende`). Ungültigen Inhalt legt
 :func:`einwerfen` als ``entscheidung-<N>.json.kaputt-<stempel>`` beiseite, die sperrt weiter;
 geklärt ist es, wenn der Nutzer sie geprüft und gelöscht hat. Ein Lesefehler (``OSError``)
 verschiebt nichts — die Datei kann gültig sein. Jedes Lesen-Ändern-Schreiben läuft unter :func:`sperre.halte` auf
@@ -190,48 +192,16 @@ def _jetzt() -> str:
 
 
 def _ist_klasse_2(f: Mapping[str, Any]) -> bool:
-    """Klasse 2, wenn gespeichert ODER der Text anschlägt — eine von Hand gesenkte Klasse zählt nicht."""
-    return f.get("klasse") != 3 or befugnis.ist_klasse_2(
-        f.get("frage"), f.get("vorschlag"), f.get("ziel"), f.get("art")
-    )
-
-
-#: Live-Zielwörter, die eine Abnahme-Freigabe („passt“) deckt — alle übrigen Klasse-2-Wörter bleiben gesperrt (#924).
-_LIVE_ZIEL_WOERTER = frozenset({"live", "prod"})
-_LIVE_ART_WOERTER = frozenset(
-    {"deploy", "deployen", "ausrollen", "live", "schalten", "freigabe", "freigeben", "starten"}
-)
-_LOESCH_WOERTER = frozenset({"lösch", "loesch", "delete", "entfern", "drop", "truncate", "destroy"})
-_NICHT_LIVE_WOERTER = (befugnis._KLASSE_2_WOERTER - {"live", "prod", "vps"}) | _LOESCH_WOERTER  # noqa: SLF001
-
-
-def _enthaelt_nicht_live_klasse_2(f: Mapping[str, Any]) -> bool:
-    """True, sobald Frage, Vorschlag, Ziel oder Art ein Nicht-Live-Klasse-2-Wort trägt (Kosten, Konto, Löschen…)."""
-    for feld in (f.get("frage"), f.get("vorschlag"), f.get("ziel"), f.get("art")):
-        norm = befugnis._norm(feld)  # noqa: SLF001 — einzige Normalisierung aus befugnis
-        if not norm:
-            continue
-        teile = re.split(r"\W+", norm)
-        if any(w in norm for w in _NICHT_LIVE_WOERTER) or any(w in teile for w in befugnis._KLASSE_2_GANZWORT):  # noqa: SLF001
-            return True
-    return False
+    """Klasse 2 = gespeicherte Klasse; fehlend oder ungültig bleibt 2 (sichere Richtung), nie nach Text (#1031)."""
+    return f.get("klasse") != 3
 
 
 def ist_live_frage(f: Mapping[str, Any]) -> bool:
-    """True, wenn ``f`` eine reine Live-Deploy-Frage ist (kein Kosten-/Konto-/Zugangs-/Lösch-Thema, #924)."""
-    if not str(f.get("id") or "").strip() or not _ist_klasse_2(f):
-        return False
-    if _enthaelt_nicht_live_klasse_2(f):
-        return False
-    ziel = befugnis._norm(f.get("ziel"))  # noqa: SLF001
-    art = befugnis._norm(f.get("art"))  # noqa: SLF001
-    frage = befugnis._norm(f.get("frage"))  # noqa: SLF001
-    ziel_live = any(w in ziel for w in _LIVE_ZIEL_WOERTER)
-    art_teile = set(re.split(r"\W+", art)) if art else set()
-    art_live = bool(art_teile & _LIVE_ART_WOERTER)
-    if ziel_live and (not art or art_live):
-        return True
-    return art_live and any(w in frage for w in _LIVE_ZIEL_WOERTER)
+    """True, wenn ``f`` eine Klasse-2-Frage mit erklärter Handlung ``live`` ist (#924, #1031).
+
+    Alte Fragen ohne Feld ``handlung`` sind nie Live-Fragen (sichere Richtung: „passt“ gibt sie nicht frei).
+    """
+    return bool(str(f.get("id") or "").strip()) and _ist_klasse_2(f) and f.get("handlung") == "live"
 
 
 def hat_offene_live_fragen(tickets: Iterable[str | int], *, hauptbaum: Path | None = None) -> bool:
@@ -301,11 +271,6 @@ def _gilt(f: dict[str, Any]) -> bool:
     return _hat_antwort(f) and (f["antwort"].get("von") == NUTZER_VON or not _ist_klasse_2(f))
 
 
-def _klasse_2_offen(fragen: list[dict[str, Any]]) -> bool:
-    """Irgendeine Klasse-2-Frage ohne Antwort des Nutzers? Dann ist das Ticket gesperrt."""
-    return any(_ist_klasse_2(f) and not _gilt(f) for f in fragen)
-
-
 def _kaputte(datei: Path) -> list[Path]:
     """Beiseitegelegte unlesbare Fassungen (``.kaputt-*``) — jede sperrt das Ticket."""
     return sorted(datei.parent.glob(f"{datei.name}.kaputt-*"))
@@ -333,21 +298,25 @@ def einwerfen(
     *,
     ziel: str = "",
     art: str = "",
+    handlung: str = "",
     hauptbaum: Path | None = None,
 ) -> str:
     """Frage der Session einwerfen; liefert ihre ``id`` (für :func:`lesen`).
 
-    ``klasse`` ``None``/3/2 macht nur strenger: Klasse 2, sobald sie genannt ist oder Frage,
-    Vorschlag, ``ziel`` oder ``art`` an :func:`befugnis.ist_klasse_2` anschlagen. ``Verweigert``
-    bei fremdem Ticket (≠ ``TO_SPAWN_TICKET``), ``ValueError`` bei Klasse außer 2/3.
+    Klasse 2 genau dann, wenn ``klasse == 2`` oder ``handlung`` (eine der
+    :data:`befugnis.HANDLUNGEN`) gesetzt ist, sonst 3 — der Fragetext zählt nie (#1031).
+    ``Verweigert`` bei fremdem Ticket (≠ ``TO_SPAWN_TICKET``), ``ValueError`` bei Klasse außer 2/3
+    oder unbekannter Handlung.
     """
     if klasse is not None and klasse not in _KLASSEN:
         raise ValueError(f"Klasse {klasse!r}: in den Briefkasten gehören nur Klasse 2 und 3.")
+    if handlung and handlung not in befugnis.HANDLUNGEN:
+        raise ValueError(f"Handlung {handlung!r}: erlaubt sind {', '.join(befugnis.HANDLUNGEN)}.")
     nummer = _nummer(n)
     eigen = _eigenes_ticket()
     if eigen is not None and eigen != nummer:
         raise Verweigert(f"Ticket {nummer}: diese Session gehört zu Ticket {eigen}.")
-    streng = klasse == 2 or befugnis.ist_klasse_2(frage, vorschlag, ziel, art)
+    streng = klasse == 2 or bool(handlung)
     frage_id = secrets.token_hex(4)
     datei = _datei(nummer, hauptbaum)
     with _gesperrt(datei):
@@ -370,6 +339,7 @@ def einwerfen(
                 "vorschlag": vorschlag,
                 "ziel": ziel,
                 "art": art,
+                "handlung": handlung,
                 "klasse": 2 if streng else 3,
                 "belege": list(belege),
                 "antwort": None,
@@ -383,25 +353,26 @@ def lesen(n: str | int, frage_id: str | None = None, *, hauptbaum: Path | None =
     """Stand der Frage ``frage_id``: :class:`Antwort`, :data:`WARTET`, :data:`NUTZER` oder :data:`UNBEKANNT`.
 
     :data:`NUTZER`, solange das Ticket durch eine kaputte Datei gesperrt ist (``.kaputt-*`` oder
-    vorhandene, aber unlesbare Datei, :func:`_sperrgruende`) oder irgendeine Klasse-2-Frage des
-    Tickets ohne Antwort des Nutzers ist (eine Antwort anderer gibt Klasse 2 nie frei). Die
+    vorhandene, aber unlesbare Datei, :func:`_sperrgruende`) oder die Frage selbst Klasse 2 ohne
+    Antwort des Nutzers ist (eine Antwort anderer gibt Klasse 2 nie frei; andere Fragen sperren nicht). Die
     Antwort des Nutzers kommt als :class:`Antwort` (``von`` :data:`NUTZER_VON`). Ohne passende
     ``id`` nie eine :class:`Antwort`: :data:`UNBEKANNT`, wenn eine ``frage_id`` genannt ist, die nicht
-    (mehr) im Briefkasten steht (sonst wartete die Session für immer); ohne ``frage_id`` :data:`WARTET`.
+    (mehr) im Briefkasten steht (sonst wartete die Session für immer); ohne ``frage_id`` der Stand
+    des Tickets: :data:`NUTZER`, solange eine Klasse-2-Frage offen ist, sonst :data:`WARTET`.
     """
     datei = _datei(n, hauptbaum)
     inhalt = _lies(datei)
     if _sperrgruende(datei, inhalt):
         return NUTZER
     fragen = (inhalt.daten or {}).get("fragen") or []
-    if fragen and _klasse_2_offen(fragen):
-        return NUTZER
-    treffer = [f for f in fragen if frage_id and f.get("id") == frage_id]
+    if not frage_id:  # ohne id nie eine Antwort; Stand des Tickets: wartet es auf den Nutzer?
+        return NUTZER if any(_ist_klasse_2(f) and not _gilt(f) for f in fragen) else WARTET
+    treffer = [f for f in fragen if f.get("id") == frage_id]
     if not treffer:
-        return UNBEKANNT if frage_id else WARTET
+        return UNBEKANNT
     f = treffer[-1]
     if not _gilt(f):
-        return WARTET
+        return NUTZER if _ist_klasse_2(f) else WARTET
     antwort = f["antwort"]
     belege = antwort.get("belege")
     return Antwort(
@@ -428,8 +399,8 @@ def antworten(
     ``von`` nur aus :data:`AUFSEHER_VON` (``ValueError`` sonst; der Nutzer antwortet über
     :func:`nutzer_antworten`). ``ValueError`` bei leerer ``wahl``, ohne nicht leeren Beleg
     (Fundstelle Pflicht, #365) oder ohne offene Frage mit dieser ``id``; ``Verweigert`` in einer
-    Bau-Session und solange das Ticket auf den Nutzer wartet (offene Klasse-2-Frage,
-    ``.kaputt-*``-Datei oder unlesbare/kaputte Hauptdatei).
+    Bau-Session, wenn die Frage selbst Klasse 2 ist und solange das Ticket durch eine
+    ``.kaputt-*``-Datei oder unlesbare/kaputte Hauptdatei gesperrt ist.
     """
     if von not in AUFSEHER_VON:
         raise ValueError(f"von {von!r}: der Aufseher schreibt nur als {', '.join(AUFSEHER_VON)}.")
@@ -651,7 +622,7 @@ def _schreibe_antwort(
         treffer = [f for f in (daten or {}).get("fragen", []) if f.get("id") == frage_id]
         if not daten or not treffer or _gilt(treffer[-1]):
             raise ValueError(f"Ticket {n}: keine offene Frage {frage_id!r} im Briefkasten.")
-        if von != NUTZER_VON and (gruende or _klasse_2_offen(daten["fragen"])):
+        if von != NUTZER_VON and (gruende or _ist_klasse_2(treffer[-1])):
             raise Verweigert(f"Ticket {n}: wartet auf den Nutzer (Klasse 2 oder kaputte Datei).")
         belege_liste = [str(b).strip() for b in belege if str(b).strip()]
         if von != NUTZER_VON and not belege_liste:

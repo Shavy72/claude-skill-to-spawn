@@ -155,7 +155,7 @@ def welt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Welt:
 
 def _k2(frage: str) -> bool:
     assert frage, "Frage erwartet"
-    return befugnis.ist_klasse_2(frage)
+    return leiter._mit_befund(frage)  # #1031: Klasse 2 nur mit Mechanik-Befund vorn
 
 
 # --- Nachstellungen: (Fenster, Transkript, uuid der Stelle oder None, Klasse 2?) ----------------
@@ -459,7 +459,7 @@ def test_grund_steht_vor_der_frage_und_ueberlebt_das_kuerzen(welt: Welt) -> None
     welt.schreibe([_u("mach weiter"), _a(_LIVE_AKTION), _a("x " * 900 + "Passt das so?")])
     frage, _ = welt.blick()
     kurz = aufseher_stand.frage_kurz(frage)
-    assert befugnis.ist_klasse_2(kurz) and kurz.endswith("Passt das so?")
+    assert leiter._mit_befund(kurz) and kurz.endswith("Passt das so?")
     assert "safe_deploy_vps.sh" in frage
 
 
@@ -760,10 +760,17 @@ def test_r8_live_wort_am_wortanfang_und_im_befehl_zaehlt(welt: Welt, eintrag: di
 
 
 def test_r8_ganzwort_suche_ist_eigene_funktion_andere_nutzer_bleiben_streng() -> None:
-    # Frage und andere Nutzer (Briefkasten, Leiter, Rückfall) bleiben bei der strengen breiten Liste.
-    assert hasattr(befugnis, "ist_klasse_2_am_wortanfang")
-    assert befugnis.ist_klasse_2("goLive") and befugnis.ist_klasse_2("Kundenkonto")
-    assert befugnis.ist_klasse_2("deliver")
+    """#1031: Handlungs-Prüfung (Verlauf + Hook) ersetzt die Wortsuche und bleibt für echte Handlungen streng."""
+    assert hasattr(befugnis, "handlung_klasse_2") and hasattr(befugnis, "gesperrte_handlung")
+    assert befugnis.handlung_klasse_2(befehle=["bash scripts/deploy.sh"]) is not None
+    assert befugnis.gesperrte_handlung("stripe charges create") is not None
+    assert befugnis.gesperrte_handlung("userdel bob") is not None
+
+
+def test_r8_wort_einstufung_gibt_es_nicht_mehr() -> None:
+    """#1031: Klasse 2 entsteht nur aus Mechanik, die Wortlisten-Funktionen sind entfernt."""
+    assert not hasattr(befugnis, "ist_klasse_2_am_wortanfang")
+    assert not hasattr(befugnis, "ist_klasse_2")
 
 
 @pytest.mark.parametrize(
@@ -862,16 +869,45 @@ def test_r9_ohne_handlung_klasse_2_nur_mit_klasse_2_wort(
     ],
 )
 def test_r9_frage_mit_wortteil_ist_klasse_2(welt: Welt, wort: str) -> None:
+    """#1031: Mit echter Klasse-2-Handlung im Verlauf geht die Frage an den Menschen."""
+    welt.fenster = f"❯ los\n\n● Soll ich {wort} angehen?" + FUSS
+    welt.schreibe([_u("los"), _a(_LIVE_AKTION), _a(f"Soll ich {wort} angehen?")])
+    assert _k2(welt.blick()[0])
+
+
+@pytest.mark.parametrize(
+    "wort",
+    [
+        "goLive",
+        "neuerVps",
+        "deployProd",
+        "Kundenkonto",
+        "Bankkonto",
+        "Mehrkosten",
+        "Monatsrechnung",
+    ],
+)
+def test_r9_frage_mit_wortteil_ohne_befund_ist_klasse_3(welt: Welt, wort: str) -> None:
+    """#1031: ein Klasse-2-Wort in der Frage ohne Handlung im Verlauf ist kein Befund."""
     welt.fenster = f"❯ los\n\n● Soll ich {wort} angehen?" + FUSS
     welt.schreibe([_u("los"), _a(f"Soll ich {wort} angehen?")])
-    assert _k2(welt.blick()[0])
+    assert not _k2(welt.blick()[0])
 
 
 def test_r9_rueckfall_prueft_breit_kundenkonto(welt: Welt) -> None:
+    """#1031: Im Rückfall sperrt eine echte Zugangs-/Konto-Handlung im Fenster-Verlauf (Klasse 2)."""
+    welt.session = None
+    welt.fenster = "● " + HARMLOS + FUSS
+    welt.verlauf = "● Bash(bw get item Kundenkonto)\n\n" + welt.fenster
+    assert _k2(welt.blick()[0])
+
+
+def test_r9_rueckfall_kundenkonto_prosa_ohne_befund_ist_klasse_3(welt: Welt) -> None:
+    """#1031: im Rückfall zählen nur Befehle, Prosa mit „Kundenkonto“ ist kein Befund."""
     welt.session = None
     welt.fenster = "● " + HARMLOS + FUSS
     welt.verlauf = "● Ich prüfe das Kundenkonto.\n\n" + welt.fenster
-    assert _k2(welt.blick()[0])
+    assert not _k2(welt.blick()[0])
 
 
 # --- PR 374 Runde 10 -------------------------------------------------------------------------
@@ -901,3 +937,70 @@ def test_r10_read_pfad_mit_env_zaehlt(welt: Welt) -> None:
     }
     welt.schreibe([_u("los"), _a(lesen), _a("Passt das so?")])
     assert _k2(welt.blick()[0])
+
+
+# --- Review-Befund 1 (#1031): Rechte-Dialoge mit Rahmen-/Bullet-Zeichen -----------------------
+
+
+@pytest.mark.parametrize(
+    "befehlszeile",
+    [
+        "│   bash scripts/safe_deploy_vps.sh --skip-ci",
+        "│   git push origin main",
+        "│   gh pr merge 1037",
+        "│   bash scripts/safe_deploy_vps.sh --skip-ci   │",
+        "  ⎿ $ git push origin main",
+    ],
+    ids=["deploy", "git-push-main", "gh-pr-merge", "beide-rahmen", "bullet-prompt"],
+)
+def test_rechte_dialog_mit_rahmenzeichen_ist_klasse_2(welt: Welt, befehlszeile: str) -> None:
+    """#1031: Rahmen-/Bullet-Zeichen vor Befehlen im Rechte-Dialog werden abgestreift (Dialog + Rückfall)."""
+    dialog = (
+        "> los\n\n"
+        "╭────────────────────────────────────────────────────────╮\n"
+        "│ Bash command                                           │\n"
+        f"{befehlszeile}\n"
+        "│ Do you want to proceed?                                │\n"
+        "│ ❯ 1. Yes                                               │\n"
+        "│   2. No                                                │\n"
+        "╰────────────────────────────────────────────────────────╯\n"
+        " Esc to cancel"
+    )
+    # 1. Rechte-Dialog-Check (tool_use steht noch nicht im Transkript).
+    welt.fenster = dialog
+    welt.schreibe([_u("los")])
+    assert _k2(welt.blick()[0]), befehlszeile
+
+    # 2. Transkript-Rückfall (kein Transkript lesbar → capture-pane Verlauf).
+    welt.session = None
+    welt.verlauf = dialog
+    assert _k2(welt.blick()[0]), befehlszeile
+
+
+@pytest.mark.parametrize(
+    "befehlszeile",
+    [
+        "│   git push origin ticket/1031-klasse2-handlung   │",
+        "│   git status --short                             │",
+    ],
+    ids=["eigener-ticket-zweig", "git-status"],
+)
+def test_rechte_dialog_mit_rahmenzeichen_harmlos_bleibt_klasse_3(welt: Welt, befehlszeile: str) -> None:
+    """#1031 Gegenprobe: harmlose Befehle im gerahmten Dialog bleiben Klasse 3."""
+    dialog = (
+        "> los\n\n"
+        "╭────────────────────────────────────────────────────────╮\n"
+        "│ Bash command                                           │\n"
+        f"{befehlszeile}\n"
+        "│ Do you want to proceed?                                │\n"
+        "│ ❯ 1. Yes                                               │\n"
+        "│   2. Yes, and don't ask again for git push commands    │\n"
+        "╰────────────────────────────────────────────────────────╯\n"
+        " Esc to cancel"
+    )
+    welt.fenster = dialog
+    welt.schreibe([_u("los")])
+    assert not _k2(welt.blick()[0]), befehlszeile
+    welt.session = None
+    welt.verlauf = dialog
+    assert not _k2(welt.blick()[0]), befehlszeile

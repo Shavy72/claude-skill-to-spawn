@@ -262,9 +262,14 @@ def test_deploy_ausser_staging_nie_klasse_1(befugnis: ModuleType, ziel: str) -> 
     assert befugnis.einordnen(ziel, "deploy", True) != 1
 
 
-@pytest.mark.parametrize("ziel", ["staging-live", "live", "produktion", "vps"])
+@pytest.mark.parametrize("ziel", ["live", "produktion", "production", "prod", "vps"])
 def test_deploy_live_bleibt_klasse_2(befugnis: ModuleType, ziel: str) -> None:
     assert befugnis.einordnen(ziel, "deploy", True) == 2
+
+
+def test_live_als_wortteil_ist_nicht_klasse_2(befugnis: ModuleType) -> None:
+    """#1031: Klasse 2 nur bei exaktem Ziel, kein Teilwort — „staging-live“ ist Zweifel (3)."""
+    assert befugnis.einordnen("staging-live", "deploy", True) == 3
 
 
 @pytest.mark.parametrize(
@@ -272,8 +277,28 @@ def test_deploy_live_bleibt_klasse_2(befugnis: ModuleType, ziel: str) -> None:
     ["gebühr", "euro", "lizenz", "bestellung", "preis", "tarif", "vertrag", "bitwarden", ".env", "oauth", "2fa", "dns"],
 )
 def test_geld_und_zugang_woerter_sind_klasse_2(befugnis: ModuleType, wort: str) -> None:
-    assert befugnis.einordnen("staging", wort, True) == 2
-    assert befugnis.einordnen(f"{wort}-einstellung", "ändern", True) == 2
+    """#1031: Geld-/Zugangs-Themen sind nie Klasse 1; explizite Handlung ist 2, echte Befehle sind gesperrt."""
+    assert befugnis.einordnen("staging", wort, True) in (2, 3)
+    assert befugnis.einordnen(f"{wort}-einstellung", "ändern", True) in (2, 3)
+    assert befugnis.einordnen("staging", "kosten", True) == 2
+    assert befugnis.gesperrte_handlung("echo SECRET=1 > .env") is not None
+    assert befugnis.gesperrte_handlung("bw get item prod") is not None
+
+
+@pytest.mark.parametrize(
+    "wort",
+    ["gebühr", "euro", "lizenz", "bestellung", "preis", "tarif", "vertrag", "bitwarden", ".env", "oauth", "2fa", "dns"],
+)
+def test_geld_und_zugang_woerter_sind_nicht_klasse_2(befugnis: ModuleType, wort: str) -> None:
+    """#1031: Wörter stufen nie ein; ohne Klasse-1-Regel bleibt es Klasse 3 (Aufseher)."""
+    assert befugnis.einordnen("staging", wort, True) == 3
+    assert befugnis.einordnen(f"{wort}-einstellung", "ändern", True) == 3
+
+
+@pytest.mark.parametrize("handlung", ["live", "kosten", "konto", "löschen"])
+def test_handlung_als_art_ist_klasse_2(befugnis: ModuleType, handlung: str) -> None:
+    assert befugnis.einordnen("staging", handlung, True) == 2
+    assert befugnis.einordnen(handlung, "ändern", True) == 2
 
 
 @pytest.mark.parametrize(
@@ -317,12 +342,47 @@ def _id(ausgabe: str) -> str:
 def test_einwurf_ordnet_klasse_2_selbst_ein(
     briefkasten: ModuleType, tmp_path: Path, frage: str, vorschlag: str, ziel: str, art: str
 ) -> None:
-    fid = briefkasten.einwerfen("7", frage, vorschlag, 3, [], ziel=ziel, art=art, hauptbaum=tmp_path)
+    """#1031: Mit erklärter Handlung ordnet der Briefkasten trotz ``klasse=3`` selbst als Klasse 2 ein."""
+    handlung = "kosten" if "Gebühr" in frage else "live"
+    fid = briefkasten.einwerfen("7", frage, vorschlag, 3, [], ziel=ziel, art=art, handlung=handlung, hauptbaum=tmp_path)
     assert briefkasten.lesen("7", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
     with pytest.raises(briefkasten.Verweigert):
-        briefkasten.antworten("7", fid, "ja", [], "passt", hauptbaum=tmp_path)
+        briefkasten.antworten("7", fid, "ja", ["Beleg"], "passt", hauptbaum=tmp_path)
     daten = json.loads((tmp_path / ".to-spawn" / "entscheidung-7.json").read_text(encoding="utf-8"))
     assert daten["fragen"][-1]["klasse"] == 2
+
+
+_TEXT_FAELLE = [
+    ("Live schalten?", "ja", "", "", "live"),
+    ("Gebühr für das Werkzeug zahlen?", "ja", "", "", "kosten"),
+    ("Ausrollen?", "ja", "", "deploy --live", "live"),
+    ("Ausrollen?", "ja", "staging;live", "deploy", "live"),
+]
+
+
+@pytest.mark.parametrize(("frage", "vorschlag", "ziel", "art", "handlung"), _TEXT_FAELLE)
+def test_einwurf_mit_handlung_ist_klasse_2(
+    briefkasten: ModuleType, tmp_path: Path, frage: str, vorschlag: str, ziel: str, art: str, handlung: str
+) -> None:
+    """#1031: Klasse 2 entsteht nur über die erklärte Handlung, auch wenn ``klasse`` 3 genannt ist."""
+    fid = briefkasten.einwerfen("7", frage, vorschlag, 3, [], ziel=ziel, art=art, handlung=handlung, hauptbaum=tmp_path)
+    assert briefkasten.lesen("7", fid, hauptbaum=tmp_path) == briefkasten.NUTZER
+    with pytest.raises(briefkasten.Verweigert):
+        briefkasten.antworten("7", fid, "ja", ["Beleg"], "passt", hauptbaum=tmp_path)
+    daten = json.loads((tmp_path / ".to-spawn" / "entscheidung-7.json").read_text(encoding="utf-8"))
+    assert daten["fragen"][-1]["klasse"] == 2
+    assert daten["fragen"][-1]["handlung"] == handlung
+
+
+@pytest.mark.parametrize(("frage", "vorschlag", "ziel", "art", "handlung"), _TEXT_FAELLE)
+def test_einwurf_ohne_handlung_ordnet_nie_nach_text(
+    briefkasten: ModuleType, tmp_path: Path, frage: str, vorschlag: str, ziel: str, art: str, handlung: str
+) -> None:
+    """#1031: dieselben Texte ohne erklärte Handlung bleiben Klasse 3 — der Aufseher antwortet."""
+    fid = briefkasten.einwerfen("7", frage, vorschlag, None, [], ziel=ziel, art=art, hauptbaum=tmp_path)
+    assert briefkasten.lesen("7", fid, hauptbaum=tmp_path) == briefkasten.WARTET
+    briefkasten.antworten("7", fid, "ja", ["Beleg"], "passt", hauptbaum=tmp_path)
+    assert briefkasten.lesen("7", fid, hauptbaum=tmp_path).wahl == "ja"
 
 
 def test_klasse_vorgabe_macht_nur_strenger(briefkasten: ModuleType, tmp_path: Path) -> None:
@@ -331,7 +391,16 @@ def test_klasse_vorgabe_macht_nur_strenger(briefkasten: ModuleType, tmp_path: Pa
 
 
 def test_cli_frage_ohne_klasse_live_ist_nutzer(tmp_path: Path) -> None:
-    eingeworfen = _cli(tmp_path, "frage", "7", "--frage", "Live schalten?", "--vorschlag", "ja")
+    """#1031: ``frage`` ohne ``--klasse``, mit ``--handlung live`` landet beim Nutzer."""
+    eingeworfen = _cli(tmp_path, "frage", "7", "--frage", "Live schalten?", "--vorschlag", "ja", "--handlung", "live")
+    assert eingeworfen.returncode == 0, eingeworfen.stderr
+    fid = _id(eingeworfen.stdout)
+    assert _cli(tmp_path, "antworten", "7", "--id", fid, "--wahl", "ja", "--grund", "x").returncode == 2
+    assert _cli(tmp_path, "antwort", "7", "--id", fid).returncode == 2
+
+
+def test_cli_frage_handlung_live_ist_nutzer(tmp_path: Path) -> None:
+    eingeworfen = _cli(tmp_path, "frage", "7", "--frage", "Live schalten?", "--vorschlag", "ja", "--handlung", "live")
     assert eingeworfen.returncode == 0, eingeworfen.stderr
     fid = _id(eingeworfen.stdout)
     assert _cli(tmp_path, "antworten", "7", "--id", fid, "--wahl", "ja", "--grund", "x").returncode == 2
@@ -420,11 +489,25 @@ def test_zwei_schreiber_verlieren_nichts(
 
 
 def test_offene_klasse_2_sperrt_trotz_klasse_3_danach(briefkasten: ModuleType, tmp_path: Path) -> None:
-    briefkasten.einwerfen("7", "Live schalten?", "nein", 2, [], hauptbaum=tmp_path)
-    q3 = briefkasten.einwerfen("7", "Ordner?", "neu", 3, [], hauptbaum=tmp_path)
-    assert briefkasten.lesen("7", q3, hauptbaum=tmp_path) == briefkasten.NUTZER
+    """#1031: Eine spätere Klasse-3-Frage hebt die Sperre der offenen Klasse-2-Frage (und Ticket-Stand) nicht auf."""
+    q2 = briefkasten.einwerfen("7", "Live schalten?", "nein", 2, [], hauptbaum=tmp_path)
+    briefkasten.einwerfen("7", "Ordner?", "neu", 3, [], hauptbaum=tmp_path)
+    assert briefkasten.lesen("7", hauptbaum=tmp_path) == briefkasten.NUTZER
+    assert briefkasten.lesen("7", q2, hauptbaum=tmp_path) == briefkasten.NUTZER
     with pytest.raises(briefkasten.Verweigert):
-        briefkasten.antworten("7", q3, "neu", [], "passt", hauptbaum=tmp_path)
+        briefkasten.antworten("7", q2, "ja", ["Beleg"], "passt", hauptbaum=tmp_path)
+
+
+def test_offene_klasse_2_sperrt_klasse_3_danach_nicht(briefkasten: ModuleType, tmp_path: Path) -> None:
+    """#1031: eine offene Klasse-2-Frage sperrt nur sich selbst, nicht das ganze Ticket."""
+    q2 = briefkasten.einwerfen("7", "Live schalten?", "nein", 2, [], hauptbaum=tmp_path)
+    q3 = briefkasten.einwerfen("7", "Ordner?", "neu", 3, [], hauptbaum=tmp_path)
+    assert briefkasten.lesen("7", q3, hauptbaum=tmp_path) == briefkasten.WARTET
+    briefkasten.antworten("7", q3, "neu", ["Beleg"], "passt", hauptbaum=tmp_path)
+    assert briefkasten.lesen("7", q3, hauptbaum=tmp_path).wahl == "neu"
+    assert briefkasten.lesen("7", q2, hauptbaum=tmp_path) == briefkasten.NUTZER
+    with pytest.raises(briefkasten.Verweigert):
+        briefkasten.antworten("7", q2, "ja", ["Beleg"], "passt", hauptbaum=tmp_path)
 
 
 def test_klasse_2_nach_nutzer_antwort_gibt_klasse_3_frei(briefkasten: ModuleType, tmp_path: Path) -> None:
@@ -448,10 +531,10 @@ def test_leere_wahl_verweigert(briefkasten: ModuleType, tmp_path: Path, wahl: st
 
 
 def test_liste_zeigt_klasse_2_nie_als_aufseher_antwort(briefkasten: ModuleType, tmp_path: Path) -> None:
-    fid = briefkasten.einwerfen("7", "Live schalten?", "ja", 3, [], hauptbaum=tmp_path)
+    fid = briefkasten.einwerfen("7", "Live schalten?", "ja", 3, [], handlung="live", hauptbaum=tmp_path)
     datei = tmp_path / ".to-spawn" / "entscheidung-7.json"
     daten = json.loads(datei.read_text(encoding="utf-8"))
-    daten["fragen"][-1]["klasse"] = 3  # von Hand zurückgestuft
+    del daten["fragen"][-1]["klasse"]  # von Hand entfernt: fehlende Klasse bleibt 2 (#1031)
     daten["fragen"][-1]["antwort"] = {"wahl": "ja", "von": "aufseher", "grund": "x", "belege": []}
     datei.write_text(json.dumps(daten), encoding="utf-8")
     assert briefkasten.liste(["7"], hauptbaum=tmp_path) == []

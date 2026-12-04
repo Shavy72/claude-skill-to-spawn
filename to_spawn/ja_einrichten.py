@@ -3,6 +3,8 @@
 * :func:`sperre_eintragen` — PreToolUse-Hook ``hook-ja-sperre`` (Bash) einfügen: JSON einlesen, mergen,
   atomar schreiben, vorher Sicherungskopie ``settings.json.bak-<Stempel>``; idempotent, fremde
   Einträge bleiben unangetastet; kaputtes JSON wird nie überschrieben (``ValueError``).
+* :func:`handlung_sperre_eintragen` — PreToolUse-Hook ``hook-handlung-sperre`` (#1031) genauso; er
+  wirkt nur in Bau-Sessions (``TO_SPAWN_TICKET``) und sperrt Live/Kosten/Konto/Löschen an der Handlung.
 * :func:`befehl_anlegen` — ``~/.claude/bin/ja`` (+ ``ja.cmd``): dünne Hülle um ``to_spawn.py ja``.
 
 Wer das Ja geben darf, entscheidet allein ``briefkasten`` (:func:`briefkasten.menschen_nachweis`).
@@ -18,14 +20,17 @@ import shlex
 import shutil
 import sys
 from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 
-from to_spawn import briefkasten
+from to_spawn import briefkasten, hooks
 
 log = logging.getLogger("to_spawn.ja_einrichten")
 
 #: Bash-Werkzeug und (Windows) PowerShell-Werkzeug; beide tragen den Befehl in ``tool_input.command``.
 MATCHER = "Bash|PowerShell"
+#: Handlungs-Sperre prüft Shell-Befehle und Datei-Schreibwerkzeuge (.env/Geheimnisse) (#1031).
+HANDLUNG_MATCHER = "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit"
 CLI = Path(__file__).resolve().parent.parent / "to_spawn.py"
 
 
@@ -34,8 +39,32 @@ def _ist_sperre(hook: object) -> bool:
     return isinstance(hook, dict) and briefkasten.ist_sperre_befehl(hook.get("command"))
 
 
+def _ist_handlung_sperre(hook: object) -> bool:
+    """Hook-Eintrag der Handlungs-Sperre, auch tot oder alt (ersetzen statt verdoppeln)."""
+    befehl = hook.get("command") if isinstance(hook, dict) else None
+    return isinstance(befehl, str) and hooks.HANDLUNG_SPERRE_HOOK in befehl and "to_spawn.py" in befehl
+
+
 def sperre_eintragen(claude_dir: Path, python: str, cli: Path = CLI, zeit: str | None = None) -> bool:
     """Hook eintragen. True = geschrieben, False = stand schon drin."""
+    return _eintragen(claude_dir, python, cli, briefkasten.JA_SPERRE_HOOK, _ist_sperre, MATCHER, zeit)
+
+
+def handlung_sperre_eintragen(claude_dir: Path, python: str, cli: Path = CLI, zeit: str | None = None) -> bool:
+    """Handlungs-Sperre (#1031) eintragen. True = geschrieben, False = stand schon drin."""
+    return _eintragen(claude_dir, python, cli, hooks.HANDLUNG_SPERRE_HOOK, _ist_handlung_sperre, HANDLUNG_MATCHER, zeit)
+
+
+def _eintragen(
+    claude_dir: Path,
+    python: str,
+    cli: Path,
+    name: str,
+    ist_eigen: Callable[[object], bool],
+    matcher: str,
+    zeit: str | None,
+) -> bool:
+    """Genau einen PreToolUse-Eintrag ``<python> <cli> <name>`` sicherstellen (idempotent)."""
     datei = claude_dir / "settings.json"
     daten: dict = {}
     if datei.exists():
@@ -73,8 +102,8 @@ def sperre_eintragen(claude_dir: Path, python: str, cli: Path = CLI, zeit: str |
                     datei,
                     nr,
                 )
-    befehl = " ".join(shlex.quote(t) for t in (Path(python).as_posix(), cli.as_posix(), briefkasten.JA_SPERRE_HOOK))
-    neuer_block = {"matcher": MATCHER, "hooks": [{"type": "command", "command": befehl}]}
+    befehl = " ".join(shlex.quote(t) for t in (Path(python).as_posix(), cli.as_posix(), name))
+    neuer_block = {"matcher": matcher, "hooks": [{"type": "command", "command": befehl}]}
     vorher = json.dumps(blocks)
     # Genau ein Eintrag der Sperre: jeder bestehende (auch toter oder auf den Klon zeigende) wird entfernt,
     # der erste Platz bekommt den Soll-Eintrag; fremde Hooks/Blöcke und ihre Reihenfolge bleiben.
@@ -82,11 +111,11 @@ def sperre_eintragen(claude_dir: Path, python: str, cli: Path = CLI, zeit: str |
     gesetzt = False
     for block in blocks:
         hooks_liste = block.get("hooks", []) if isinstance(block, dict) else []
-        eigene = [h for h in hooks_liste if _ist_sperre(h)]
+        eigene = [h for h in hooks_liste if ist_eigen(h)]
         if not eigene:
             ergebnis.append(block)
             continue
-        fremde = [h for h in hooks_liste if not _ist_sperre(h)]
+        fremde = [h for h in hooks_liste if not ist_eigen(h)]
         if fremde:
             ergebnis.append({**block, "hooks": fremde})
         if not gesetzt:
@@ -100,7 +129,9 @@ def sperre_eintragen(claude_dir: Path, python: str, cli: Path = CLI, zeit: str |
     claude_dir.mkdir(parents=True, exist_ok=True)
     if datei.exists():
         stempel = zeit or datetime.now().strftime("%Y%m%d-%H%M%S")
-        shutil.copy2(datei, datei.with_name(f"settings.json.bak-{stempel}"))
+        sicherung = datei.with_name(f"settings.json.bak-{stempel}")
+        if not sicherung.exists():  # zwei Einträge in einer Sekunde: die ältere Sicherung bleibt
+            shutil.copy2(datei, sicherung)
     tmp = datei.with_name("settings.json.neu")
     tmp.write_text(json.dumps(daten, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, datei)
@@ -137,6 +168,12 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Ja-Sperre nicht eingetragen: %s", fehler)
         return 1
     log.info("Ja-Sperre: %s", "eingetragen" if neu else "stand schon drin")
+    try:
+        neu = handlung_sperre_eintragen(args.claude_dir, args.python, args.cli)
+    except (OSError, ValueError) as fehler:
+        log.error("Handlungs-Sperre nicht eingetragen: %s", fehler)
+        return 1
+    log.info("Handlungs-Sperre: %s", "eingetragen" if neu else "stand schon drin")
     for pfad in befehl_anlegen(args.claude_dir, args.python, args.cli):
         log.info("Befehl: %s", pfad)
     return 0
