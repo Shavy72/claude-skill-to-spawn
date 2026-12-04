@@ -293,39 +293,63 @@ def ist_session_programm(arg: str, *, windows: bool = _WINDOWS) -> bool:
     return prozessbaum.programm_name(arg, windows=windows) in SESSION_PROZESSNAMEN
 
 
+def _ist_agy_kopf(kopf: prozessbaum.BefehlsKopf, *, windows: bool = _WINDOWS) -> bool:
+    """Erkennt ``agy`` anhand des Ausführungs-Kopfs (ohne Prompt- oder Daten-Argumente)."""
+    if not kopf.programm or kopf.ist_shell_wrapper:
+        return False
+    if kopf.programm == "agy":
+        return True
+    if not kopf.skript:
+        return False
+    pfad_art = PureWindowsPath if windows else Path
+    pfad = pfad_art(kopf.skript)
+    name = pfad.name.lower() if windows else pfad.name
+    if name in prozessbaum.NIE_SESSION:
+        return False
+    if prozessbaum.programm_name(kopf.skript, windows=windows) == "agy" or name in (
+        "agy",
+        "agy.exe",
+        "agy.cmd",
+        "agy.bat",
+        "agy.py",
+    ):
+        return True
+    teile = tuple(p.lower() for p in pfad.parts) if windows else pfad.parts
+    return "antigravity-cli" in teile
+
+
 def ist_session_zeile(zeile: str, *, windows: bool = _WINDOWS) -> bool:
     """Ist diese Kommandozeile eine laufende ``claude``- oder ``agy``-Session (kein Wrapper/Launcher)?"""
-    if prozessbaum.ist_session_zeile(zeile, windows=windows):
-        return True
-    teile = [t.strip('"') for t in zeile.split()] if windows else zeile.split()
-    if not teile or any(marke in zeile for marke in prozessbaum.NIE_SESSION):
-        return False
-    programm = prozessbaum.programm_name(teile[0], windows=windows)
-    if programm in prozessbaum.WRAPPER_NAMEN and "-c" in teile[1:3]:
-        return False
-    if programm == "agy":
-        return True
-    if windows and programm in ("cmd", "node"):
-        for teil in teile[1:5]:
-            if teil.startswith(("-", "/")):
-                continue
-            if prozessbaum.programm_name(teil, windows=True) == "agy":
-                return True
-            if "antigravity-cli" in PureWindowsPath(teil).parts:
-                return True
-    return False
+    kopf = prozessbaum.befehlskopf(zeile, windows=windows)
+    return prozessbaum.ist_claude_kopf(kopf, windows=windows) or _ist_agy_kopf(kopf, windows=windows)
 
 
 def ist_session_pid(pid: int) -> bool:
     """Ist ``pid`` ein laufender ``claude``- oder ``agy``-Session-Prozess?
 
     Prüft zuerst :func:`prozessbaum.ist_claude` (bewahrt alle Claude-Regeln inkl. npm-Node-Hülle
-    und bestehende Test-Nähte) und erkennt zusätzlich ``agy`` über ``argv[0]``.
+    und bestehende Test-Nähte) und erkennt zusätzlich ``agy`` über den Ausführungs-Kopf.
+    Unter Windows wird primär die rohe Kernel-Kommandozeile (:func:`prozessbaum.kommandozeile`)
+    wie in :func:`ist_session_zeile` ausgewertet; fehlt sie, folgt der Rückfall auf
+    :func:`prozessbaum.argv`.
     """
     if prozessbaum.ist_claude(pid):
         return True
+    ist_win = prozessbaum.ist_windows()
+    if ist_win:
+        zeile = prozessbaum.kommandozeile(pid)
+        if zeile:
+            kopf = prozessbaum.befehlskopf(zeile, windows=True)
+            return prozessbaum.ist_claude_kopf(kopf, windows=True) or _ist_agy_kopf(kopf, windows=True)
     argv = prozessbaum.argv(pid)
-    return bool(argv) and ist_session_programm(argv[0])
+    if not argv:
+        return False
+    kopf = prozessbaum.befehlskopf_aus_argv(argv, windows=ist_win)
+    return (
+        ist_session_programm(argv[0], windows=ist_win)
+        or prozessbaum.ist_claude_kopf(kopf, windows=ist_win)
+        or _ist_agy_kopf(kopf, windows=ist_win)
+    )
 
 
 def session_laeuft(pane_pid: int) -> bool:
