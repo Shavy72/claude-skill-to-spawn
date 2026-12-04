@@ -444,3 +444,47 @@ def test_hausmeister_rundgang_ruft_auto_install_nur_bei_voll_lauf(
     hausmeister.aufraeumen_alles(loeschen=True)
     assert len(aufrufe) == 1
     assert aufrufe[0] == log_datei
+
+
+def test_skill_klon_aus_maschine_json_ohne_klon_parameter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ohne explizites ``klon=`` liest ``_skill_klon`` den Pfad über ``config.maschine()`` aus ``maschine.json``."""
+    from to_spawn import auto_install
+
+    u = _setup_auto_install_umgebung(tmp_path, monkeypatch, check_runs=_gruene_ci())
+
+    stempel_pfad = u["installiert"] / skill_stand.STEMPEL
+    stempel = json.loads(stempel_pfad.read_text(encoding="utf-8"))
+    stempel["klon"] = str(tmp_path / "veralteter-klon-fehlt")
+    stempel_pfad.write_text(json.dumps(stempel, indent=2) + "\n", encoding="utf-8")
+
+    maschine_datei = tmp_path / "maschine.json"
+    maschine_datei.write_text(
+        json.dumps(
+            {
+                "repos": [
+                    {
+                        "slug": "Shavy72/claude-skill-to-spawn",
+                        "pfad": str(u["klon"]),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TO_SPAWN_MASCHINE", str(maschine_datei))
+
+    assert auto_install._skill_klon(u["installiert"]) == u["klon"]
+
+    erg = auto_install.pruefen_und_installieren(
+        skill=u["installiert"],
+        log_datei=u["log_datei"],
+        profil=u["profil"],
+        prozesse={1: (0, "init", 1)},
+        tmux_sitzungen=[],
+        eigene_pids={1},
+    )
+    assert erg.ausgang == "installiert", f"erwartet installiert, bekam: {erg}"
+    assert _stempel_commit(u["installiert"]) == u["sha_neu"]
