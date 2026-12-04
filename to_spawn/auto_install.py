@@ -125,7 +125,7 @@ def aktive_laeufe(
 def _skill_klon(skill: Path) -> Path | None:
     """Dauerhafter Skill-Klon nach #707-Reihenfolge: Maschinen-Liste vor ``STAND.json``."""
     try:
-        repos = config.maschine_laden().get("repos", [])
+        repos = config.maschine().get("repos", [])
     except (OSError, ValueError):
         repos = []
     if isinstance(repos, list):
