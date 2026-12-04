@@ -320,9 +320,8 @@ def _ist_agy_kopf(kopf: prozessbaum.BefehlsKopf, *, windows: bool = _WINDOWS) ->
 
 def ist_session_zeile(zeile: str, *, windows: bool = _WINDOWS) -> bool:
     """Ist diese Kommandozeile eine laufende ``claude``- oder ``agy``-Session (kein Wrapper/Launcher)?"""
-    if prozessbaum.ist_session_zeile(zeile, windows=windows):
-        return True
-    return _ist_agy_kopf(prozessbaum.befehlskopf(zeile, windows=windows), windows=windows)
+    kopf = prozessbaum.befehlskopf(zeile, windows=windows)
+    return prozessbaum.ist_claude_kopf(kopf, windows=windows) or _ist_agy_kopf(kopf, windows=windows)
 
 
 def ist_session_pid(pid: int) -> bool:
@@ -330,13 +329,27 @@ def ist_session_pid(pid: int) -> bool:
 
     Prüft zuerst :func:`prozessbaum.ist_claude` (bewahrt alle Claude-Regeln inkl. npm-Node-Hülle
     und bestehende Test-Nähte) und erkennt zusätzlich ``agy`` über den Ausführungs-Kopf.
+    Unter Windows wird primär die rohe Kernel-Kommandozeile (:func:`prozessbaum.kommandozeile`)
+    wie in :func:`ist_session_zeile` ausgewertet; fehlt sie, folgt der Rückfall auf
+    :func:`prozessbaum.argv`.
     """
     if prozessbaum.ist_claude(pid):
         return True
+    ist_win = prozessbaum.ist_windows()
+    if ist_win:
+        zeile = prozessbaum.kommandozeile(pid)
+        if zeile:
+            kopf = prozessbaum.befehlskopf(zeile, windows=True)
+            return prozessbaum.ist_claude_kopf(kopf, windows=True) or _ist_agy_kopf(kopf, windows=True)
     argv = prozessbaum.argv(pid)
     if not argv:
         return False
-    return ist_session_programm(argv[0]) or _ist_agy_kopf(prozessbaum.befehlskopf_aus_argv(argv))
+    kopf = prozessbaum.befehlskopf_aus_argv(argv, windows=ist_win)
+    return (
+        ist_session_programm(argv[0], windows=ist_win)
+        or prozessbaum.ist_claude_kopf(kopf, windows=ist_win)
+        or _ist_agy_kopf(kopf, windows=ist_win)
+    )
 
 
 def session_laeuft(pane_pid: int) -> bool:

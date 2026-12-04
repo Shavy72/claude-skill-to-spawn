@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -40,8 +41,32 @@ _ECHTER_PROMPT = (
         (f"/home/bau/.local/bin/claude --settings /tmp/s.json --no-chrome {_ECHTER_PROMPT}", False),
         (f"claude --model claude-opus-5-5 {_ECHTER_PROMPT}", False),
         (f"claude-code --model claude-opus-5-5 {_ECHTER_PROMPT}", False),
-        # Linux: env-Vorspann
+        # Linux: env-Vorspann, env -S, gebündelte Kurzflags, POSIX-Quote-Konkatenation
         (f"env FOO=1 -u CLAUDECODE /home/bau/.local/bin/claude --model x {_ECHTER_PROMPT}", False),
+        (f"env -iu CLAUDECODE /home/bau/.local/bin/claude --model x {_ECHTER_PROMPT}", False),
+        (f"env -iuCLAUDECODE /home/bau/.local/bin/claude --model x {_ECHTER_PROMPT}", False),
+        (f"env FOO='don'\"'\"'t stop' /home/bau/.local/bin/claude --model x {_ECHTER_PROMPT}", False),
+        ('env -S "FOO=1 /home/bau/.local/bin/claude --model x" bau.py', False),
+        ('env -S"FOO=1 /home/bau/.local/bin/claude --model x" bau.py', False),
+        ('env --split-string="FOO=1 claude --model x" bau.py', False),
+        ('env --split-string "FOO=1 claude --model x" bau.py', False),
+        (f'env -S "python3 -u" /tmp/bin/claude {_ECHTER_PROMPT}', False),
+        # Linux: systemd-run + choom + srt Präfix-Kette
+        (
+            "env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+            "systemd-run --user --scope --quiet --slice=bau-sessions.slice --unit=bau-203-1-1 -- "
+            f"choom -n 300 -- /home/bau/.local/bin/claude --settings /tmp/s.json {_ECHTER_PROMPT}",
+            False,
+        ),
+        (
+            "env XDG_RUNTIME_DIR=/run/user/1000 systemd-run --user --scope --quiet "
+            "--slice=bau-sessions.slice --unit=bau-203-1-1 -- choom -n 300 -- "
+            "/usr/local/bin/srt --settings /tmp/sb.json -- env TO_SPAWN_SANDBOX=1 "
+            f"/home/bau/.local/bin/claude {_ECHTER_PROMPT}",
+            False,
+        ),
+        (f"srt -s /tmp/sb.json -- /home/bau/.local/bin/claude {_ECHTER_PROMPT}", False),
+        (f"choom --adjust=300 /home/bau/.local/bin/claude {_ECHTER_PROMPT}", False),
         (
             f"env NODE_OPTIONS=--max-old-space-size=4096 node "
             f"/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js {_ECHTER_PROMPT}",
@@ -89,6 +114,26 @@ _ECHTER_PROMPT = (
             True,
         ),
         (
+            rf'C:\Windows\System32\cmd.exe /d /s /c "C:\Tools\npm\claude.cmd --settings "C:\Temp\s.json" "{_ECHTER_PROMPT}""',
+            True,
+        ),
+        (
+            rf'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\claude.cmd --settings "C:\Temp\s.json" "{_ECHTER_PROMPT}""',
+            True,
+        ),
+        (
+            r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\claude.cmd" --model x "mach A && B"',
+            True,
+        ),
+        (
+            r'C:\Program Files\nodejs\node.exe "C:\Users\u\node_modules\@anthropic-ai\claude-code\cli.js"',
+            True,
+        ),
+        (
+            rf'\\fileserver\Program Files\claude\claude.exe --model x "{_ECHTER_PROMPT}"',
+            True,
+        ),
+        (
             r'"C:\Program Files\nodejs\node.exe" '
             r'"C:\Users\x\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js" '
             rf'--settings "C:\Temp\s.json" "{_ECHTER_PROMPT}"',
@@ -113,9 +158,11 @@ def test_echte_claude_sessions_trotz_bau_py_im_prompt(zeile: str, windows: bool)
 @pytest.mark.parametrize(
     ("zeile", "windows"),
     [
-        # Linux: direktes agy, env, node antigravity-cli, python-Stand-in
+        # Linux: direktes agy, env, srt, node antigravity-cli, python-Stand-in
         (f"/usr/local/bin/agy -i {_ECHTER_PROMPT} --model gemini-4-neon-high", False),
         (f"env FOO=1 /usr/local/bin/agy -i {_ECHTER_PROMPT}", False),
+        (f"env -iC /tmp /usr/local/bin/agy -i {_ECHTER_PROMPT}", False),
+        (f"srt --settings /tmp/sb.json -- env TO_SPAWN_SANDBOX=1 /usr/local/bin/agy -i {_ECHTER_PROMPT}", False),
         (f"node /usr/lib/node_modules/@google/antigravity-cli/cli.js -i {_ECHTER_PROMPT}", False),
         (f"python3 /tmp/pytest-42/bin/agy -i {_ECHTER_PROMPT}", False),
         # Windows: agy.exe, cmd /c agy.cmd, doppelt gequotetes cmd /d /s /c, node antigravity-cli
@@ -128,7 +175,27 @@ def test_echte_claude_sessions_trotz_bau_py_im_prompt(zeile: str, windows: bool)
             True,
         ),
         (
+            rf'C:\Windows\System32\cmd.exe /cC:\Tools\npm\agy.cmd -i "{_ECHTER_PROMPT}"',
+            True,
+        ),
+        (
+            rf'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\agy.cmd -i" "{_ECHTER_PROMPT}"',
+            True,
+        ),
+        (
             rf'C:\Windows\System32\cmd.exe /d /s /c ""C:\Program Files\npm\agy.cmd" -i "{_ECHTER_PROMPT}""',
+            True,
+        ),
+        (
+            rf'C:\Windows\System32\cmd.exe /d /s /c "C:\Tools\npm\agy.cmd --settings "C:\Temp\s.json" -i "{_ECHTER_PROMPT}""',
+            True,
+        ),
+        (
+            r'C:\Windows\System32\cmd.exe /d /s /c ""C:\Tools\npm\agy.cmd" -i "mach A && B""',
+            True,
+        ),
+        (
+            r'C:\Program Files\nodejs\node.exe "C:\Users\u\node_modules\@google\antigravity-cli\cli.js" -i "bau.py"',
             True,
         ),
         (
@@ -154,20 +221,37 @@ def test_echte_agy_sessions_trotz_bau_py_im_prompt(zeile: str, windows: bool) ->
         ("python3 -Wdefault skripte/bau.py 203", False),
         ("python3 -uW ignore skripte/bau.py 203", False),
         ("env -u CLAUDECODE FOO=1 python3 skripte/bau.py 203", False),
+        ('env -S "python3 -u" skripte/bau.py 203', False),
+        ("systemd-run --user --scope -p MemoryMax=2G -- python3 skripte/bau.py 203", False),
+        (
+            "systemd-run --user --scope --quiet -p MemoryMax=2G -p MemorySwapMax=0 "
+            "-E FOO=1 --working-directory /tmp --send-sighup python3 skripte/bau.py 203",
+            False,
+        ),
         ("/home/bau/.claude/skills/to-spawn/skripte/bau.py 203", False),
         ("bash -lc 'python3 skripte/bau.py 203'", False),
         ("bash -l -c 'python3 skripte/bau.py 203'", False),
+        ("bash -euo pipefail -c 'python3 skripte/bau.py 203'", False),
+        ("bash --rcfile /tmp/rc -c 'python3 skripte/bau.py 203'", False),
         ("/bin/sh -c 'python3 ~/.claude/skills/to-spawn/skripte/bau.py 203'", False),
         ("zsh -c 'python3 skripte/bau.py 203'", False),
         (r'"C:\Python313\python.exe" C:\Users\x\.claude\skills\to-spawn\skripte\bau.py 203 --sofort', True),
+        (r"C:\Program Files\Python313\python.exe C:\skill\skripte\bau.py 203", True),
+        (r"C:\skill\skripte\bau.py C:\Tools\claude.exe", True),
         (r'"C:\Python313\PYTHON.EXE" C:\skill\skripte\BAU.PY 203', True),
         (r"py -3 C:\skill\skripte\bau.py 203", True),
         (r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoExit -Command "python C:\skill\skripte\bau.py 203"', True),
         (r'powershell.exe -ExecutionPolicy Bypass -Command "python skripte/bau.py 203"', True),
         (r'C:\Windows\System32\cmd.exe /c "python C:\skill\skripte\bau.py 203"', True),
         (r'C:\Windows\System32\cmd.exe /c "python C:\skill\skripte\bau.py"', True),
+        (r'C:\Windows\System32\cmd.exe /c "python -u" "C:\skill\skripte\bau.py" 203', True),
+        (r'C:\Windows\System32\cmd.exe /d /s /c "python "C:\skill\skripte\bau.py" 203"', True),
         (r"C:\Windows\System32\cmd.exe /c python C:\skill\skripte\bau.py 203", True),
         (r'C:\Windows\System32\cmd.exe /c "cd /d C:\repo && python skripte\bau.py 203"', True),
+        (r'C:\Windows\System32\cmd.exe /c "python pre.py && python skripte\bau.py 203"', True),
+        (r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\claude.cmd --version && python skripte\bau.py 203"', True),
+        (r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\agy.cmd --version & python skripte\bau.py 203"', True),
+        (r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\claude.cmd" && python skripte\bau.py 203', True),
     ],
 )
 def test_echte_bau_launcher_sind_keine_session_aber_launcher(zeile: str, windows: bool) -> None:
@@ -189,14 +273,22 @@ def test_echte_bau_launcher_sind_keine_session_aber_launcher(zeile: str, windows
         ("python3 -uc \"print('claude')\"", False),
         ("node -e \"console.log('claude')\"", False),
         ("node --eval=\"console.log('claude-code')\"", False),
+        ("node --test tests/claude.test.js", False),
         ("node /home/x/.claude/plugins/context-mode/start.mjs claude-code", False),
         ("python3 /tmp/skript.py /tmp/claude.py", False),
         ("pytest tests/test_claude_git_sperre.py", False),
+        ("choom -p 12345 -n 300", False),
+        ("choom -p 12345 claude", False),
+        ("choom --pid=12345 claude", False),
+        ("choom -n 300 --pid 12345 claude", False),
         ("bash -lc 'claude --model x'", False),
+        ("bash --init-file /tmp/init -lc 'claude --model x'", False),
         ("/bin/sh -c 'agy --help'", False),
         (r'pwsh -Command "claude --model x"', True),
         (r'pwsh -NoExit -Command "bau 997"', True),
         (r'C:\Windows\System32\cmd.exe /c "echo hi && C:\Tools\npm\claude.cmd"', True),
+        (r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\claude.cmd --version || echo fail"', True),
+        (r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\claude.cmd --version | findstr 1"', True),
         ('git commit -m "fix claude agy bau.py"', False),
         ("", False),
         ("   ", True),
@@ -268,12 +360,52 @@ def test_session_vorfahr_windows_findet_node_claude_trotz_bau_py_im_prompt(monke
 
 def test_bau_ticket_aus_zeile_ignoriert_bau_py_im_session_prompt() -> None:
     assert prozessbaum.bau_ticket_aus_zeile(r'"C:\Python313\python.exe" C:\skill\skripte\bau.py 203 --sofort') == 203
+    assert prozessbaum.bau_ticket_aus_zeile(r"C:\Program Files\Python313\python.exe C:\skill\skripte\bau.py 203") == 203
+    assert (
+        prozessbaum.bau_ticket_aus_zeile("systemd-run --user --scope -p MemoryMax=2G -- python3 skripte/bau.py 203")
+        == 203
+    )
     assert prozessbaum.bau_ticket_aus_zeile(r'"C:\Tools\claude.exe" --model x "Starte bau.py 203 neu"') is None
     assert prozessbaum.bau_ticket_aus_zeile(r'"C:\Tools\agy.exe" -i "Starte bau.py 203 neu"') is None
 
 
+def test_tokens_mit_spannen_linear_bei_vielen_backslashes() -> None:
+    """Guard gegen O(n²)-Backslash-Scan in ``_tokens_mit_spannen``."""
+    zeile = 'cmd /c "' + ("\\" * 8000) + 'a"'
+    offen = 'cmd /c "' + ("\\" * 8000)
+    t0 = time.perf_counter()
+    assert prozessbaum.ist_session_zeile(zeile, windows=True) is False
+    assert werkzeug.ist_session_zeile(zeile, windows=True) is False
+    assert prozessbaum.ist_session_zeile(offen, windows=True) is False
+    dauer = time.perf_counter() - t0
+    assert dauer < 0.2, f"Backslash-Scan dauerte {dauer:.3f}s (erwartet < 0.2s)"
+
+
+def test_befehlskopf_cmd_entpackt_kommandostring_auch_mit_folgetoken() -> None:
+    kopf = prozessbaum.befehlskopf(
+        r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\claude.cmd --model x" "prompt"',
+        windows=True,
+    )
+    assert kopf.programm == "claude"
+    assert prozessbaum.ist_claude_kopf(kopf, windows=True) is True
+
+    kopf_argv = prozessbaum.befehlskopf_aus_argv(
+        [r"C:\Windows\System32\cmd.exe", r"/cC:\Tools\npm\agy.cmd", "-i", _ECHTER_PROMPT],
+        windows=True,
+    )
+    assert kopf_argv.programm == "agy"
+
+
+def test_ist_wrapper_zeile_erkennt_gebuendelte_posix_flags_und_rcfile() -> None:
+    assert prozessbaum.ist_wrapper_zeile("bash -euo pipefail -c 'python3 skripte/bau.py 203'") is True
+    assert prozessbaum.ist_wrapper_zeile("bash --rcfile /tmp/rc -c 'python3 skripte/bau.py 203'") is True
+    assert prozessbaum.ist_wrapper_zeile("bash --init-file /tmp/init -lc 'claude --model x'") is True
+    assert prozessbaum.ist_wrapper_zeile("bash -euo pipefail skript.sh") is False
+
+
 def test_werkzeug_ist_session_pid_erkennt_agy_ueber_node_und_cmd(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(prozessbaum, "ist_claude", lambda _pid: False)
+    monkeypatch.setattr(prozessbaum, "_WINDOWS", False)
     monkeypatch.setattr(
         prozessbaum,
         "argv",
@@ -287,6 +419,46 @@ def test_werkzeug_ist_session_pid_erkennt_agy_ueber_node_und_cmd(monkeypatch: py
         lambda _pid: ["python3", "skripte/bau.py", "203"],
     )
     assert werkzeug.ist_session_pid(4242) is False
+
+
+def test_werkzeug_ist_session_pid_windows_rohzeile_und_argv_rueckfall(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unter Windows wertet ``werkzeug.ist_session_pid`` primär die rohe Kernel-Kommandozeile aus
+    (konsistent zu ``ist_session_zeile``) und fällt sonst sauber auf ``prozessbaum.argv`` zurück."""
+    monkeypatch.setattr(prozessbaum, "ist_claude", lambda _pid: False)
+    monkeypatch.setattr(prozessbaum, "_WINDOWS", True)
+
+    zeilen = {
+        1001: rf'C:\Windows\System32\cmd.exe /d /s /c ""C:\Program Files\npm\agy.cmd" -i "{_ECHTER_PROMPT}""',
+        1002: rf'C:\Windows\System32\cmd.exe /cC:\Tools\npm\agy.cmd -i "{_ECHTER_PROMPT}"',
+        1003: r'C:\Windows\System32\cmd.exe /c "C:\Tools\npm\agy.cmd --version && python skripte\bau.py 203"',
+        1004: r'C:\Program Files\nodejs\node.exe "C:\Users\u\node_modules\@google\antigravity-cli\cli.js"',
+    }
+    monkeypatch.setattr(prozessbaum, "kommandozeile", lambda pid: zeilen.get(pid, ""))
+    monkeypatch.setattr(prozessbaum, "argv", lambda _pid: [])
+    assert werkzeug.ist_session_pid(1001) is True
+    assert werkzeug.ist_session_pid(1002) is True
+    assert werkzeug.ist_session_pid(1003) is False
+    assert werkzeug.ist_session_pid(1004) is True
+
+    # Rückfall auf argv, wenn kommandozeile leer ist (z. B. Monkeypatch-Tests auf argv)
+    monkeypatch.setattr(prozessbaum, "kommandozeile", lambda _pid: "")
+    monkeypatch.setattr(
+        prozessbaum,
+        "argv",
+        lambda _pid: [r"C:\Windows\System32\cmd.exe", r"/cC:\Tools\npm\agy.cmd", "-i", _ECHTER_PROMPT],
+    )
+    assert werkzeug.ist_session_pid(2001) is True
+
+    monkeypatch.setattr(
+        prozessbaum,
+        "argv",
+        lambda _pid: [
+            r"C:\Windows\System32\cmd.exe",
+            "/c",
+            r"C:\Tools\npm\agy.cmd --version && python skripte\bau.py 203",
+        ],
+    )
+    assert werkzeug.ist_session_pid(2002) is False
 
 
 def test_session_vorfahr_echter_prozess_mit_bau_py_im_prompt(tmp_path: Path) -> None:
