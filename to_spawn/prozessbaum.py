@@ -586,6 +586,8 @@ def bau_ticket_aus_zeile(zeile: str) -> int | None:
     erstes = erstes_befehlswort(zeile)
     if programm_name(erstes, windows=True) in SHELL_WRAPPER_NAMEN:
         return None
+    if not _ist_direktes_bau_ziel(befehlskopf(zeile, windows=True), windows=True):
+        return None
     treffer = _BAU_SKRIPT_TICKET_RE.search(zeile)
     return int(treffer.group(1)) if treffer else None
 
@@ -793,6 +795,440 @@ def fensterlos() -> dict[str, Any]:
     return ohne_fenster()
 
 
+_POSIX_SHELL_NAMEN = frozenset({"sh", "bash", "dash", "zsh"})
+_PWSH_NAMEN = frozenset({"pwsh", "powershell"})
+_NODE_NAMEN = frozenset({"node", "nodejs"})
+_PYTHON_LAUFZEIT_RE = re.compile(r"^(?:pythonw?(?:\d+(?:\.\d+)*)?|pyw?)$")
+_PY_VERSION_FLAG_RE = re.compile(r"^-\d+(?:\.\d+)*(?:-\d+)?$")
+_PYTHON_WERT_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_NODE_STOPP_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-c", "--check", "-"})
+_NODE_WERT_FLAGS = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--env-file",
+        "--env-file-if-exists",
+        "-C",
+        "--conditions",
+        "--input-type",
+        "--redirect-warnings",
+        "--title",
+        "--icu-data-dir",
+        "--openssl-config",
+    }
+)
+_BUN_STOPP_FLAGS = frozenset({"-e", "--eval", "-p", "--print"})
+_BUN_WERT_FLAGS = frozenset({"-r", "--preload", "--env-file", "--cwd", "-c", "--config"})
+_BUN_STOPP_UNTERBEFEHLE = frozenset(
+    {"test", "install", "add", "remove", "build", "init", "x", "pm", "upgrade", "completions", "repl"}
+)
+_DENO_WERT_FLAGS = frozenset(
+    {"-c", "--config", "--import-map", "--env-file", "--lock", "--location", "--seed", "--v8-flags"}
+)
+_DENO_STOPP_UNTERBEFEHLE = frozenset(
+    {
+        "eval",
+        "test",
+        "fmt",
+        "lint",
+        "check",
+        "compile",
+        "doc",
+        "info",
+        "repl",
+        "bench",
+        "task",
+        "add",
+        "install",
+        "uninstall",
+        "upgrade",
+    }
+)
+_ENV_WERT_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_PWSH_COMMAND_FLAGS = frozenset({"-c", "-cmd", "-command", "-e", "-ec", "-enc", "-encodedcommand"})
+_PWSH_WERT_FLAGS = frozenset(
+    {
+        "-executionpolicy",
+        "-ep",
+        "-workingdirectory",
+        "-wd",
+        "-configurationname",
+        "-inputformat",
+        "-outputformat",
+        "-windowstyle",
+        "-custompipename",
+        "-settingsfile",
+    }
+)
+_PWSH_FILE_FLAGS = frozenset({"-f", "-file"})
+_BAU_WRAPPER_RE = re.compile(r"(?:^|[\s\"'`/\\=(])bau\.py(?:$|[\s\"'`;|&)])", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class BefehlsKopf:
+    """Ausgeführter Kopf einer Prozess-Kommandozeile (nur Programm + erstes Ziel-Skript, nie Prompt).
+
+    Trennt den Ausführungs-Kopf von Prompt- oder Daten-Argumenten dahinter, damit Begriffe wie
+    ``bau.py``, ``staffel_stop.py`` oder ``claude`` im Startprompt einer Session nie die
+    Prozess-Erkennung verfälschen.
+    """
+
+    programm: str
+    programm_pfad: str
+    skript: str = ""
+    ist_shell_wrapper: bool = False
+    wrapper_befehl: str = ""
+
+
+_LEERER_KOPF = BefehlsKopf(programm="", programm_pfad="")
+
+
+def _tokens_mit_spannen(zeile: str) -> Iterator[tuple[str, int, int]]:
+    """Liefert ``(token, start, ende)`` links-nach-rechts mit Respekt für Anführungszeichen.
+
+    Liest nur so weit wie der Aufrufer braucht (ein langer Prompt hinter ``claude`` wird nie
+    gescannt) und bricht bei unausgeglichenen Anführungszeichen (z. B. Apostroph im Prompt
+    unter Linux ``/proc/cmdline``) nie ab.
+    """
+    n = len(zeile)
+    i = 0
+    while i < n:
+        while i < n and zeile[i].isspace():
+            i += 1
+        if i >= n:
+            return
+        start = i
+        puffer: list[str] = []
+        while i < n and not zeile[i].isspace():
+            ch = zeile[i]
+            if ch == '"' or (ch == "'" and (i == start or (puffer and puffer[-1] == "="))):
+                zitat = ch
+                i += 1
+                while i < n:
+                    c = zeile[i]
+                    if c == "\\" and zitat == '"':
+                        k = i
+                        while k < n and zeile[k] == "\\":
+                            k += 1
+                        if k < n and zeile[k] == '"':
+                            anzahl = k - i
+                            puffer.append("\\" * (anzahl // 2))
+                            if anzahl % 2 == 1:
+                                puffer.append('"')
+                                i = k + 1
+                                continue
+                            i = k + 1
+                            break
+                    if c == zitat:
+                        i += 1
+                        break
+                    puffer.append(c)
+                    i += 1
+                continue
+            puffer.append(ch)
+            i += 1
+        yield "".join(puffer), start, i
+
+
+def _ist_kommandostring_statt_pfad(token: str, *, windows: bool) -> bool:
+    """True, wenn ein einzelnes gequotetes ``cmd /c``-Token ein Befehl mit Argumenten ist."""
+    if not any(ch.isspace() for ch in token):
+        return False
+    pfad_art = PureWindowsPath if windows else Path
+    pfad = pfad_art(token)
+    if any(ch.isspace() for ch in pfad.name):
+        return True
+    return not (pfad.is_absolute() or token.startswith((".\\", "..\\", "./", "../")))
+
+
+def _rest_text(zeile: str | None, argv: Sequence[str] | None, pos: int) -> str:
+    if zeile is not None:
+        return zeile[pos:].strip()
+    assert argv is not None
+    return " ".join(argv[pos:]).strip()
+
+
+def _dateiname(pfad_text: str, *, windows: bool) -> str:
+    if not pfad_text:
+        return ""
+    return PureWindowsPath(pfad_text).name.lower() if windows else Path(pfad_text).name
+
+
+def _ist_direktes_bau_ziel(kopf: BefehlsKopf, *, windows: bool) -> bool:
+    if kopf.ist_shell_wrapper:
+        return False
+    return (
+        _dateiname(kopf.programm_pfad, windows=windows) == "bau.py"
+        or _dateiname(kopf.skript, windows=windows) == "bau.py"
+    )
+
+
+def _ist_cmd_durchreich_ziel(kopf: BefehlsKopf, *, windows: bool) -> bool:
+    """Entscheidet, ob ``cmd /c <inner>`` direkt als sein inneres Ziel zählt statt als generischer Wrapper."""
+    if not kopf.programm or kopf.ist_shell_wrapper:
+        return False
+    if kopf.skript:
+        return True
+    prog_low = kopf.programm.lower()
+    if prog_low.startswith("claude") or prog_low == "agy":
+        return True
+    return _dateiname(kopf.programm_pfad, windows=windows) in NIE_SESSION
+
+
+def _python_skript(strom: Iterator[tuple[str, int, int]]) -> str:
+    for teil, _, _ in strom:
+        if teil == "-":
+            return ""
+        if teil in _PYTHON_WERT_FLAGS:
+            next(strom, None)
+            continue
+        if teil.startswith(("-W", "-X", "--")) or _PY_VERSION_FLAG_RE.match(teil):
+            continue
+        if teil.startswith("-"):
+            rest = teil[1:]
+            for idx, ch in enumerate(rest):
+                if ch in ("c", "m"):
+                    return ""
+                if ch in ("W", "X"):
+                    if idx == len(rest) - 1:
+                        next(strom, None)
+                    break
+            continue
+        return teil
+    return ""
+
+
+def _node_skript(strom: Iterator[tuple[str, int, int]]) -> str:
+    for teil, _, _ in strom:
+        if teil == "--":
+            naechstes = next(strom, None)
+            return naechstes[0] if naechstes is not None else ""
+        if teil in _NODE_STOPP_FLAGS or teil.startswith(("--eval=", "--print=")):
+            return ""
+        if teil in _NODE_WERT_FLAGS:
+            next(strom, None)
+            continue
+        if teil.startswith("-"):
+            if not teil.startswith("--") and any(ch in "epc" for ch in teil[1:]):
+                return ""
+            continue
+        return teil
+    return ""
+
+
+def _bun_skript(strom: Iterator[tuple[str, int, int]]) -> str:
+    erwarte_skript = False
+    for teil, _, _ in strom:
+        if teil == "--":
+            naechstes = next(strom, None)
+            return naechstes[0] if naechstes is not None else ""
+        if teil in _BUN_STOPP_FLAGS or teil.startswith(("--eval=", "--print=")):
+            return ""
+        if teil in _BUN_WERT_FLAGS:
+            next(strom, None)
+            continue
+        if teil.startswith("-"):
+            continue
+        if not erwarte_skript:
+            if teil == "run":
+                erwarte_skript = True
+                continue
+            if teil in _BUN_STOPP_UNTERBEFEHLE:
+                return ""
+        return teil
+    return ""
+
+
+def _deno_skript(strom: Iterator[tuple[str, int, int]]) -> str:
+    erwarte_skript = False
+    for teil, _, _ in strom:
+        if teil == "--":
+            naechstes = next(strom, None)
+            return naechstes[0] if naechstes is not None else ""
+        if teil in _DENO_WERT_FLAGS:
+            next(strom, None)
+            continue
+        if teil.startswith("-"):
+            continue
+        if not erwarte_skript:
+            if teil == "run":
+                erwarte_skript = True
+                continue
+            if teil in _DENO_STOPP_UNTERBEFEHLE:
+                return ""
+        return teil
+    return ""
+
+
+def _befehlskopf_impl(
+    zeile: str | None,
+    argv: Sequence[str] | None,
+    *,
+    windows: bool,
+    tiefe: int = 0,
+) -> BefehlsKopf:
+    strom: Iterator[tuple[str, int, int]] = (
+        _tokens_mit_spannen(zeile) if zeile is not None else ((tok, idx, idx + 1) for idx, tok in enumerate(argv or ()))
+    )
+    erstes = next(strom, None)
+    if erstes is None:
+        return _LEERER_KOPF
+    prog_pfad, _, _ = erstes
+    prog = programm_name(prog_pfad, windows=windows)
+    prog_low = prog.lower()
+
+    # ``env`` (z. B. ``env -u FOO BAR=1 claude ...``) bis zum eigentlichen Programm überspringen.
+    env_runden = 0
+    while prog_low == "env" and env_runden < 4:
+        env_runden += 1
+        flags_ende = False
+        gefunden = False
+        for teil, _, _ in strom:
+            if not flags_ende:
+                if teil == "--":
+                    flags_ende = True
+                    continue
+                if teil in _ENV_WERT_FLAGS:
+                    wert = next(strom, None)
+                    if wert is None:
+                        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad)
+                    if teil in ("-S", "--split-string") and tiefe < 3:
+                        return _befehlskopf_impl(wert[0], None, windows=windows, tiefe=tiefe + 1)
+                    continue
+                if teil.startswith("-"):
+                    continue
+            if "=" in teil and not teil.startswith((".", "/", "\\")):
+                continue
+            prog_pfad = teil
+            prog = programm_name(prog_pfad, windows=windows)
+            prog_low = prog.lower()
+            gefunden = True
+            break
+        if not gefunden:
+            return BefehlsKopf(programm=prog, programm_pfad=prog_pfad)
+
+    if prog_low in _POSIX_SHELL_NAMEN:
+        for teil, _, ende in strom:
+            if teil in ("--", "-", "+") or not teil.startswith(("-", "+")):
+                return BefehlsKopf(programm=prog, programm_pfad=prog_pfad)
+            if teil in ("-o", "+o"):
+                next(strom, None)
+                continue
+            if teil.startswith("-") and not teil.startswith("--") and "c" in teil[1:]:
+                return BefehlsKopf(
+                    programm=prog,
+                    programm_pfad=prog_pfad,
+                    ist_shell_wrapper=True,
+                    wrapper_befehl=_rest_text(zeile, argv, ende),
+                )
+        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad)
+
+    if prog_low in _PWSH_NAMEN:
+        for teil, start, ende in strom:
+            tl = teil.lower()
+            if tl in _PWSH_COMMAND_FLAGS:
+                return BefehlsKopf(
+                    programm=prog,
+                    programm_pfad=prog_pfad,
+                    ist_shell_wrapper=True,
+                    wrapper_befehl=_rest_text(zeile, argv, ende),
+                )
+            if tl in _PWSH_WERT_FLAGS:
+                next(strom, None)
+                continue
+            if tl in _PWSH_FILE_FLAGS:
+                naechstes = next(strom, None)
+                return BefehlsKopf(
+                    programm=prog,
+                    programm_pfad=prog_pfad,
+                    skript=naechstes[0] if naechstes is not None else "",
+                )
+            if teil.startswith("-"):
+                continue
+            return BefehlsKopf(
+                programm=prog,
+                programm_pfad=prog_pfad,
+                ist_shell_wrapper=True,
+                wrapper_befehl=_rest_text(zeile, argv, start),
+            )
+        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad)
+
+    if prog_low == "cmd":
+        for teil, start, ende in strom:
+            tl = teil.lower()
+            angeklebt = (
+                zeile is not None
+                and zeile[start : start + 2].lower() in ("/c", "/k", "/r")
+                and zeile[start + 2 : start + 3] in ('"', "'")
+            )
+            if tl in ("/c", "/k", "/r") or angeklebt:
+                rest_pos = start + 2 if angeklebt else ende
+                rest_text = _rest_text(zeile, argv, rest_pos)
+                if tiefe >= 3 or not rest_text:
+                    return BefehlsKopf(
+                        programm=prog,
+                        programm_pfad=prog_pfad,
+                        ist_shell_wrapper=True,
+                        wrapper_befehl=rest_text,
+                    )
+                if zeile is not None:
+                    innen_zeile = rest_text
+                    if len(innen_zeile) >= 4 and innen_zeile.startswith('""') and innen_zeile.endswith('"'):
+                        innen_zeile = innen_zeile[1:-1].strip()
+                    vorschau = _tokens_mit_spannen(innen_zeile)
+                    t1 = next(vorschau, None)
+                    t2 = next(vorschau, None)
+                    if t1 is not None and t2 is None and _ist_kommandostring_statt_pfad(t1[0], windows=windows):
+                        innen_zeile = t1[0]
+                    innen = _befehlskopf_impl(innen_zeile, None, windows=windows, tiefe=tiefe + 1)
+                else:
+                    assert argv is not None
+                    rest_argv = list(argv[rest_pos:])
+                    if len(rest_argv) == 1 and _ist_kommandostring_statt_pfad(rest_argv[0], windows=windows):
+                        innen = _befehlskopf_impl(rest_argv[0], None, windows=windows, tiefe=tiefe + 1)
+                    else:
+                        innen = _befehlskopf_impl(None, rest_argv, windows=windows, tiefe=tiefe + 1)
+                if _ist_cmd_durchreich_ziel(innen, windows=windows):
+                    return innen
+                return BefehlsKopf(
+                    programm=prog,
+                    programm_pfad=prog_pfad,
+                    ist_shell_wrapper=True,
+                    wrapper_befehl=rest_text,
+                )
+            if teil.startswith("/"):
+                continue
+            break
+        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad)
+
+    if _PYTHON_LAUFZEIT_RE.match(prog_low):
+        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad, skript=_python_skript(strom))
+    if prog_low in _NODE_NAMEN:
+        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad, skript=_node_skript(strom))
+    if prog_low == "bun":
+        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad, skript=_bun_skript(strom))
+    if prog_low == "deno":
+        return BefehlsKopf(programm=prog, programm_pfad=prog_pfad, skript=_deno_skript(strom))
+    return BefehlsKopf(programm=prog, programm_pfad=prog_pfad)
+
+
+def befehlskopf(zeile: str, *, windows: bool = _WINDOWS) -> BefehlsKopf:
+    """Bestimmt den Ausführungs-Kopf (Programm + erstes Ziel-Skript) einer Kommandozeile."""
+    if not zeile or not zeile.strip():
+        return _LEERER_KOPF
+    return _befehlskopf_impl(zeile, None, windows=windows)
+
+
+def befehlskopf_aus_argv(argv: Sequence[str], *, windows: bool = _WINDOWS) -> BefehlsKopf:
+    """Bestimmt den Ausführungs-Kopf aus einer bereits zerlegten ``argv``-Liste."""
+    if not argv:
+        return _LEERER_KOPF
+    return _befehlskopf_impl(None, argv, windows=windows)
+
+
 def ist_wrapper_zeile(zeile: str) -> bool:
     """Reicht diese Kommandozeile nur einen Befehl weiter (``sh -c '…'``, ``bash -lc '…'``)?
 
@@ -801,41 +1237,75 @@ def ist_wrapper_zeile(zeile: str) -> bool:
     eine Duplikat-Prüfung darf ihn nicht als zweiten ``bau.py`` zählen. Eine führende PID
     (Zeilenform von ``pgrep -af``) wird übersprungen.
     """
-    teile = zeile.split()
-    if teile and teile[0].isdigit():
-        teile = teile[1:]
-    return len(teile) >= 2 and programm_name(teile[0]) in WRAPPER_NAMEN and teile[1].startswith("-") and "c" in teile[1]
+    strom = _tokens_mit_spannen(zeile)
+    erstes = next(strom, None)
+    if erstes is None:
+        return False
+    prog_tok = erstes[0]
+    if prog_tok.isdigit():
+        naechstes = next(strom, None)
+        if naechstes is None:
+            return False
+        prog_tok = naechstes[0]
+    if programm_name(prog_tok) not in WRAPPER_NAMEN:
+        return False
+    for teil, _, _ in strom:
+        if teil in ("--", "-", "+") or not teil.startswith(("-", "+")):
+            return False
+        if teil in ("-o", "+o"):
+            next(strom, None)
+            continue
+        if teil.startswith("-") and not teil.startswith("--") and "c" in teil[1:]:
+            return True
+    return False
+
+
+def ist_bau_launcher_zeile(zeile: str, *, windows: bool = _WINDOWS) -> bool:
+    """Ist diese Kommandozeile der Bau-Launcher (``bau.py``) oder dessen Shell-Wrapper?
+
+    Erkennt ``python3 .../bau.py 203``, ``py -3 .../bau.py 203``, ``bash -lc '... bau.py ...'``,
+    ``sh -c '... bau.py ...'``, ``pwsh -Command '... bau.py ...'`` sowie ``cmd /c '... bau.py ...'`` —
+    aber nie eine ``claude``- oder ``agy``-Session, deren Startprompt ``bau.py`` erwähnt.
+    """
+    kopf = befehlskopf(zeile, windows=windows)
+    if not kopf.programm:
+        return False
+    if _ist_direktes_bau_ziel(kopf, windows=windows):
+        return True
+    return kopf.ist_shell_wrapper and _BAU_WRAPPER_RE.search(kopf.wrapper_befehl) is not None
 
 
 def ist_session_zeile(zeile: str, *, windows: bool = _WINDOWS) -> bool:
     """Ist diese Kommandozeile die Claude-Session selbst?
 
-    Ein Teilstring-Treffer auf „claude" genügt nicht: der direkte Vorfahr des
-    Hooks ist ``/bin/sh -c <hook-befehl>``, und dieser Befehl kann „claude" im
-    Pfad tragen (``~/.claude/…``). Getroffen wird nur ein Programm, das
-    ``claude`` heißt oder im Paket ``claude-code`` liegt. Unter Windows zählen
-    Anführungszeichen und Endungen nicht zum Namen (:func:`programm_name`). ``windows`` wählt
-    die Zeilenform; Standard ist das laufende System, Windows-Prozesslisten
-    (``_prozesse_windows``) übergeben ``True`` unabhängig davon.
+    Bewertet ausschließlich den Ausführungs-Kopf (:func:`befehlskopf`), nie Prompt- oder
+    Daten-Argumente dahinter: der Standard-Startprompt einer Bau-Session erwähnt wörtlich
+    ``bau.py`` und ``staffel_stop.py``, darf die laufende Session aber nicht verbergen.
+    Umgekehrt zählt ein Shell-Wrapper (``sh -c …``, ``bash -lc …``, ``pwsh -Command …``),
+    ein Launcher/Hook (:data:`NIE_SESSION`) oder ein Testlauf (``python3 -m pytest …``)
+    nie als Session. Unter Windows zählen Anführungszeichen und Endungen nicht zum Namen
+    (:func:`programm_name`). ``windows`` wählt die Zeilenform; Standard ist das laufende
+    System, Windows-Prozesslisten (``_prozesse_windows``) übergeben ``True`` unabhängig davon.
     """
-    teile = [t.strip('"') for t in zeile.split()] if windows else zeile.split()
-    if not teile:
+    kopf = befehlskopf(zeile, windows=windows)
+    if not kopf.programm or kopf.ist_shell_wrapper:
         return False
-    if any(marke in zeile for marke in NIE_SESSION):
+    if _dateiname(kopf.programm_pfad, windows=windows) in NIE_SESSION:
+        return False
+    prog_vergleich = kopf.programm.lower() if windows else kopf.programm
+    if prog_vergleich.startswith("claude"):
+        return True
+    if not kopf.skript:
         return False
     pfad_art = PureWindowsPath if windows else Path
-    programm = programm_name(teile[0], windows=windows)
-    if programm in WRAPPER_NAMEN and "-c" in teile[1:3]:
+    pfad = pfad_art(kopf.skript)
+    name = pfad.name.lower() if windows else pfad.name
+    if name in NIE_SESSION:
         return False
-    for teil in teile:
-        if teil.startswith("-"):
-            continue
-        pfad = pfad_art(teil)
-        if pfad.name.startswith("claude"):
-            return True
-        if "claude-code" in pfad.parts:
-            return True
-    return False
+    if name.startswith("claude"):
+        return True
+    teile = tuple(p.lower() for p in pfad.parts) if windows else pfad.parts
+    return "claude-code" in teile
 
 
 def _ppid_linux(pid: int) -> int | None:
@@ -1786,9 +2256,9 @@ def session_vorfahr(pid: int, *, grenze: int | None = None) -> int | None:
     for _, (aktuell, zeile) in zip(range(MAX_VORFAHREN), vorfahren):
         if aktuell <= 1 or (grenze is not None and aktuell == grenze):
             return None
-        if "bau.py" in zeile:
+        if ist_bau_launcher_zeile(zeile, windows=_WINDOWS):
             return None
-        if ist_session_zeile(zeile):
+        if ist_session_zeile(zeile, windows=_WINDOWS):
             return aktuell
     return None
 
