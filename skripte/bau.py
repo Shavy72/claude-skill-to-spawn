@@ -1079,8 +1079,8 @@ def main() -> int:
     ticket = str(args.ticket)
     # GitHub-Slug verbindlich (#257 F5): kein GitHub-Origin → Exit 2 mit Grund, kein Rückfall.
     global REPO, MANIFEST_DIR, GH_REPO, START_WARNUNG_TICKET
-    if args.repo:
-        REPO = Path(args.repo).expanduser().resolve()
+    if args.repo and args.repo.strip():
+        REPO = Path(args.repo.strip()).expanduser().resolve()
         MANIFEST_DIR = manifest_ordner(REPO)
     GH_REPO = gh_repo_ermitteln(REPO)
     if args.probesitz:

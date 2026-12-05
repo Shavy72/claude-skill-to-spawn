@@ -107,14 +107,24 @@ function _Norm-Pfad([string]$pfad) {
 
 function _Repo-Aus-Zeile([string]$cmd) {
     if (-not $cmd) { return $null }
-    if ($cmd -match '--repo(?:\s+|=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+))') {
+    if ($cmd -match '--repo(?:\s+|=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))') {
         $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
         if ($wert) { return $wert }
     }
-    if ($cmd -match '(?:^|[\s"''&])([A-Za-z]:[\\/][^"''&|;]*?)[\\/](?:scripts)[\\/](?:bau|wache)\.py(?:[\s"'']|$)') {
+    if ($cmd -match '''([A-Za-z]:[\\/](?:[^'']|'''')*?)[\\/]scripts[\\/](?:bau|wache)\.py''') {
+        if ($Matches[1]) { return ($Matches[1] -replace "''", "'") }
+    }
+    if ($cmd -match '"([A-Za-z]:[\\/][^"]*?)[\\/]scripts[\\/](?:bau|wache)\.py"') {
         if ($Matches[1]) { return $Matches[1] }
     }
-    if ($cmd -match '(?i)(?:Set-Item\s+(?:-Path\s+)?Env:TO_SPAWN_REPO(?:\s+-Value)?\s+|\$env:TO_SPAWN_REPO\s*=\s*|TO_SPAWN_REPO=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+))') {
+    if ($cmd -match '(?:^|[\s"&|;])([A-Za-z]:[\\/][^\s"&|;]*?)[\\/]scripts[\\/](?:bau|wache)\.py(?=$|[\s"''&|;])') {
+        if ($Matches[1]) { return $Matches[1] }
+    }
+    if ($cmd -match '(?i)(?:Set-Item\s+(?:-(?:Literal)?Path\s+)?Env:TO_SPAWN_REPO(?:\s+-Value)?\s+|\$env:TO_SPAWN_REPO\s*=\s*|(?:^|[\s;&|])TO_SPAWN_REPO=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))') {
+        $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
+        if ($wert) { return $wert }
+    }
+    if ($cmd -match '(?i)Set-Item\s+-Value\s+(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))\s+(?:-(?:Literal)?Path\s+)?Env:TO_SPAWN_REPO(?=$|[\s"&|;])') {
         $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
         if ($wert) { return $wert }
     }
@@ -123,8 +133,16 @@ function _Repo-Aus-Zeile([string]$cmd) {
 
 function _Worktree-Repo([string]$cmd) {
     if (-not $cmd) { return $null }
-    if ($cmd -match '([A-Za-z]:[\\/][^"''&|;]*?[\\/]wt-\d+)\b') {
-        $wt = $Matches[1]
+    $muster = '''([A-Za-z]:[\\/](?:[^'']|'''')*?[\\/]wt-\d+)(?=[\\/]|'')|"([A-Za-z]:[\\/][^"]*?[\\/]wt-\d+)(?=[\\/]|")|(?:^|[\s"&|;])([A-Za-z]:[\\/][^\s"&|;]*?[\\/]wt-\d+)(?=$|[\s"''&|;\\/])'
+    foreach ($treffer in [regex]::Matches($cmd, $muster, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        $wt = if ($treffer.Groups[1].Success) {
+            $treffer.Groups[1].Value -replace "''", "'"
+        } elseif ($treffer.Groups[2].Success) {
+            $treffer.Groups[2].Value
+        } else {
+            $treffer.Groups[3].Value
+        }
+        if (-not $wt) { continue }
         $gitDatei = Join-Path $wt ".git"
         if (Test-Path -LiteralPath $gitDatei -PathType Leaf) {
             try {
@@ -155,11 +173,17 @@ function _Prozess-Passt-Zu-Repo($proc, [string]$zielNorm, [hashtable]$procById) 
         $pidWert = [int]$aktuell.ProcessId
         if ($besucht.ContainsKey($pidWert)) { break }
         $besucht[$pidWert] = $true
-        $gefunden = _Repo-Aus-Zeile $aktuell.CommandLine
-        if ($gefunden) { return ((_Norm-Pfad $gefunden) -eq $zielNorm) }
+        if ($aktuell.Name -ine 'claude.exe' -and $aktuell.Name -ine 'agy.exe' -and $aktuell.Name -ine 'node.exe') {
+            $gefunden = _Repo-Aus-Zeile $aktuell.CommandLine
+            if ($gefunden) { return ((_Norm-Pfad $gefunden) -eq $zielNorm) }
+        }
         $ppid = [int]$aktuell.ParentProcessId
         if ($ppid -le 0 -or -not $procById.ContainsKey($ppid)) { break }
-        $aktuell = $procById[$ppid]
+        $eltern = $procById[$ppid]
+        if ($null -ne $eltern.CreationDate -and $null -ne $aktuell.CreationDate -and $eltern.CreationDate -gt $aktuell.CreationDate) {
+            break
+        }
+        $aktuell = $eltern
     }
     $wtRepo = _Worktree-Repo $proc.CommandLine
     if ($wtRepo) { return ((_Norm-Pfad $wtRepo) -eq $zielNorm) }
@@ -167,13 +191,13 @@ function _Prozess-Passt-Zu-Repo($proc, [string]$zielNorm, [hashtable]$procById) 
 }
 
 $repoNorm = _Norm-Pfad $repo
-$alleProzesse = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='claude.exe' OR Name='pwsh.exe' OR Name='powershell.exe'")
+$alleProzesse = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='py.exe' OR Name='claude.exe' OR Name='agy.exe' OR Name='pwsh.exe' OR Name='powershell.exe' OR Name='cmd.exe' OR Name='node.exe'")
 $procById = @{}
 foreach ($p in $alleProzesse) { $procById[[int]$p.ProcessId] = $p }
 # Worktree-Name wt-<N> wie config.worktree_pfad (L1 P7b, #79).
 $laufend = @($alleProzesse |
     Where-Object {
-        ($_.Name -eq 'python.exe' -or $_.Name -eq 'claude.exe') -and
+        ($_.Name -ieq 'python.exe' -or $_.Name -ieq 'claude.exe' -or $_.Name -ieq 'agy.exe') -and
         ($_.CommandLine -match 'bau\.py["'']?\s+(\d+)|wache\.py["'']?\s+(\d+)|[\\/]wt-(\d+)\b') -and
         (_Prozess-Passt-Zu-Repo $_ $repoNorm $procById)
     } |

@@ -199,7 +199,7 @@ def _kinder_karte(prozesse: dict[int, tuple[int, str, int]]) -> dict[int, list[i
 
 def _ist_ticket_tab(zeile: str, ticket: int) -> bool:
     """True für einen eigenen ``bau <N>``-Tab (``wt_tab_befehl`` oder ``spawn_local.ps1``, #782)."""
-    return bool(re.search(rf"(?:bau\.py[\"']?|(?:^|[\s\"'])bau)\s+{ticket}(?:[\s\"']|$)", zeile, re.IGNORECASE))
+    return prozessbaum.ticket_tab_aus_zeile(zeile) == ticket
 
 
 def _tab_pid_fuer(
@@ -262,7 +262,7 @@ def lauf_aus(
     # Die Tab-Zeile ``pwsh -Command "python '…bau.py' <N>"`` trifft das Muster auch; ``bau.py``
     # ist der Treffer ohne Treffer-Kind (sonst hinge es an der Reihenfolge der Prozessliste).
     for bau in (p for p in treffer if not treffer.intersection(kinder.get(p, []))):
-        if repo is not None and not prozessbaum._passt_zu_ziel_repo(
+        if repo is not None and not prozessbaum.passt_zu_ziel_repo(
             prozessbaum.prozess_repo(bau, prozesse, echte_prozesse=echte_prozesse),
             repo,
         ):
@@ -279,7 +279,7 @@ def lauf_aus(
             if (
                 tab is not None
                 and repo is not None
-                and not prozessbaum._passt_zu_ziel_repo(
+                and not prozessbaum.passt_zu_ziel_repo(
                     prozessbaum.prozess_repo(tab, prozesse, echte_prozesse=echte_prozesse),
                     repo,
                 )

@@ -620,8 +620,9 @@ def main() -> int:
     )
     a = ap.parse_args()
     global REPO, REPO_ORDNER
-    if a.repo:
-        REPO_ORDNER = Path(a.repo).expanduser().resolve()
+    repo_arg = (a.repo or "").strip()
+    if repo_arg:
+        REPO_ORDNER = Path(repo_arg).expanduser().resolve()
     if a.abloesen:
         return abloesung_anlegen(a.abloesen)
     logging_einrichten(REPO_ORDNER, a.spec, a.dry_run or a.print_prompt)
@@ -639,7 +640,7 @@ def main() -> int:
         return 0
     # Startklar-Prüfung (#450): venv, Schlüssel, Werkzeuge vor dem Aufseher-Start;
     # nicht beim Probelauf und nicht beim Fortsetzen durch den Aufpasser (--resume).
-    ordner = REPO_ORDNER if a.repo else start_ordner()  # vor dem Entfernen von TO_SPAWN_REPO unten (#542)
+    ordner = REPO_ORDNER if repo_arg else start_ordner()  # vor dem Entfernen von TO_SPAWN_REPO unten (#542)
     if not a.dry_run and not a.resume:
         startklar_code = startklar.gate(ordner, a.spec)  # Ordner wie fahre(cwd=…) (#450 F1)
         if startklar_code:

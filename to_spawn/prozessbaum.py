@@ -572,7 +572,7 @@ _LAUNCHER_WERT_FLAGS = frozenset(
 
 def _strip_win_langpfad(text: str) -> str:
     """Entfernt Windows-Langpfad-Vorsätze (``\\\\?\\`` bzw. ``\\\\?\\UNC\\``)."""
-    if text.startswith(("\\\\?\\UNC\\", "//?/UNC/", "\\\\?\\unc\\", "//?/unc/")):
+    if text[:8].lower() in ("\\\\?\\unc\\", "//?/unc/"):
         return "\\\\" + text[8:]
     if text.startswith(("\\\\?\\", "//?/")):
         return text[4:]
@@ -584,7 +584,7 @@ def _ist_windows_pfad_text(text: str) -> bool:
     return _WIN_ABSOLUT_PFAD_RE.match(text) is not None
 
 
-def _pfad_schluessel(pfad: Path | str) -> str:
+def pfad_schluessel(pfad: Path | str) -> str:
     """Kanonischer Vergleichsschlüssel (``resolve``, ``normcase``, ``\\\\?\\``-Strip, ``/`` vs ``\\``)."""
     text = _strip_win_langpfad(str(pfad).strip())
     if not text:
@@ -618,12 +618,12 @@ def _git_hauptrepo(pfad: Path) -> Path | None:
         return None
     try:
         start = pfad.expanduser().resolve()
+        if not start.exists():
+            return None
+        if start.is_file():
+            start = start.parent
     except OSError:
         return None
-    if not start.exists():
-        return None
-    if start.is_file():
-        start = start.parent
     for kandidat in (start, *start.parents):
         git_eintrag = kandidat / ".git"
         try:
@@ -644,18 +644,18 @@ def _git_hauptrepo(pfad: Path) -> Path | None:
             except OSError:
                 return kandidat
             commondir_datei = gitdir / "commondir"
-            if commondir_datei.is_file():
-                try:
+            try:
+                if commondir_datei.is_file():
                     common_roh = commondir_datei.read_text(encoding="utf-8", errors="replace").strip()
                     common = Path(common_roh)
                     if not common.is_absolute():
                         common = gitdir / common
                     common = common.resolve()
-                    if common.name == ".git":
+                    if common.name.lower() == ".git":
                         return common.parent
-                except OSError:
-                    pass
-            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+            except OSError:
+                pass
+            if gitdir.parent.name.lower() == "worktrees" and gitdir.parent.parent.name.lower() == ".git":
                 return gitdir.parent.parent.parent
         return kandidat
     return None
@@ -665,15 +665,15 @@ def gehoert_zu_repo(ermittelt: Path | None, ziel_repo: Path) -> bool:
     """True, wenn ``ermittelt`` kanonisch oder als Git-Worktree zu ``ziel_repo`` gehört."""
     if ermittelt is None:
         return False
-    ziel_key = _pfad_schluessel(ziel_repo)
+    ziel_key = pfad_schluessel(ziel_repo)
     if not ziel_key:
         return False
-    if _pfad_schluessel(ermittelt) == ziel_key:
+    if pfad_schluessel(ermittelt) == ziel_key:
         return True
     haupt_erm = _git_hauptrepo(ermittelt)
     if haupt_erm is None:
         return False
-    haupt_erm_key = _pfad_schluessel(haupt_erm)
+    haupt_erm_key = pfad_schluessel(haupt_erm)
     if haupt_erm_key == ziel_key:
         return True
     try:
@@ -682,15 +682,22 @@ def gehoert_zu_repo(ermittelt: Path | None, ziel_repo: Path) -> bool:
         ziel_hat_git = False
     if ziel_hat_git:
         haupt_ziel = _git_hauptrepo(ziel_repo)
-        if haupt_ziel is not None and _pfad_schluessel(haupt_ziel) == haupt_erm_key:
+        if haupt_ziel is not None and pfad_schluessel(haupt_ziel) == haupt_erm_key:
             return True
     return False
 
 
-def _passt_zu_ziel_repo(ermittelt: Path | None, ziel_repo: Path | None) -> bool:
-    """Filterregel für Multi-Repo-Schutz: ohne Ziel oder ohne Spur durch; fremdes Repo strikt raus."""
-    if ziel_repo is None or ermittelt is None:
+def passt_zu_ziel_repo(
+    ermittelt: Path | None,
+    ziel_repo: Path | None,
+    *,
+    unbekannt_zulassen: bool = True,
+) -> bool:
+    """Filterregel für Multi-Repo-Schutz: ohne Ziel durch; fremdes Repo raus; unbekannt nach Vorgabe."""
+    if ziel_repo is None:
         return True
+    if ermittelt is None:
+        return unbekannt_zulassen
     return gehoert_zu_repo(ermittelt, ziel_repo)
 
 
@@ -723,6 +730,7 @@ def _shell_segmente(text: str, *, ps_quotes: bool) -> list[str]:
     n = len(text)
     i = 0
     zitat = ""
+    nach_zitat = False
     while i < n:
         ch = text[i]
         if zitat:
@@ -736,14 +744,19 @@ def _shell_segmente(text: str, *, ps_quotes: bool) -> list[str]:
                 continue
             if ch == zitat:
                 zitat = ""
+                nach_zitat = True
             puffer.append(ch)
             i += 1
             continue
-        if ch in ('"', "'"):
+        if ch == '"' or (
+            ch == "'" and (i == 0 or nach_zitat or text[i - 1].isspace() or text[i - 1] in ("=", ";", "&", "|", ":"))
+        ):
             zitat = ch
+            nach_zitat = False
             puffer.append(ch)
             i += 1
             continue
+        nach_zitat = False
         if ch == ";":
             teil = "".join(puffer).strip()
             if teil:
@@ -778,10 +791,12 @@ def _segment_tokens(segment: str, *, ps_quotes: bool) -> list[str]:
             i += 1
         if i >= n:
             break
+        start = i
         puffer: list[str] = []
+        nach_zitat = False
         while i < n and not segment[i].isspace():
             ch = segment[i]
-            if ch == "'":
+            if ch == "'" and (i == start or nach_zitat or (puffer and puffer[-1] in ("=", ":"))):
                 i += 1
                 while i < n:
                     if segment[i] == "'":
@@ -793,6 +808,7 @@ def _segment_tokens(segment: str, *, ps_quotes: bool) -> list[str]:
                         break
                     puffer.append(segment[i])
                     i += 1
+                nach_zitat = True
                 continue
             if ch == '"':
                 i += 1
@@ -806,8 +822,10 @@ def _segment_tokens(segment: str, *, ps_quotes: bool) -> list[str]:
                         break
                     puffer.append(segment[i])
                     i += 1
+                nach_zitat = True
                 continue
             puffer.append(ch)
+            nach_zitat = False
             i += 1
         tokens.append("".join(puffer))
     if len(tokens) >= 2 and tokens[0] == "&":
@@ -857,43 +875,146 @@ def _skript_repo(skript_pfad: str) -> Path | None:
     return Path(str(pfad.parent.parent))
 
 
+_ENV_ZUWEISUNG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _env_tokens_nach_flags(tokens: Sequence[str], start_index: int) -> Path | None:
+    """Liest ``TO_SPAWN_REPO`` aus führenden ``NAME=WERT``-Zuweisungen eines ``env``-Aufrufs (stoppt am Befehlswort)."""
+    strom: Iterator[str] = iter(tokens[start_index:])
+    flags_ende = False
+    split_rest = 4
+    gefunden: Path | None = None
+    while True:
+        tok = next(strom, None)
+        if tok is None:
+            return gefunden
+        if not flags_ende:
+            if tok == "--":
+                flags_ende = True
+                continue
+            if tok in _ENV_SPLIT_FLAGS:
+                wert = next(strom, None)
+                if wert is None or split_rest <= 0:
+                    return gefunden
+                strom = itertools.chain((t for t, _, _ in _tokens_mit_spannen(wert)), strom)
+                split_rest -= 1
+                continue
+            if tok.startswith("--split-string="):
+                if split_rest <= 0:
+                    return gefunden
+                strom = itertools.chain((t for t, _, _ in _tokens_mit_spannen(tok.split("=", 1)[1])), strom)
+                split_rest -= 1
+                continue
+            if tok in _ENV_WERT_FLAGS:
+                if next(strom, None) is None:
+                    return gefunden
+                continue
+            if tok.startswith("--"):
+                continue
+            if tok.startswith("-"):
+                rest = tok[1:]
+                for idx, ch in enumerate(rest):
+                    if ch == "S":
+                        if split_rest <= 0:
+                            return gefunden
+                        if idx == len(rest) - 1:
+                            wert = next(strom, None)
+                            if wert is None:
+                                return gefunden
+                            wert_text = wert
+                        else:
+                            wert_text = rest[idx + 1 :]
+                        strom = itertools.chain((t for t, _, _ in _tokens_mit_spannen(wert_text)), strom)
+                        split_rest -= 1
+                        break
+                    if ch in ("u", "C", "a"):
+                        if idx == len(rest) - 1 and next(strom, None) is None:
+                            return gefunden
+                        break
+                continue
+        if _ENV_ZUWEISUNG_RE.match(tok):
+            flags_ende = True
+            if tok.startswith("TO_SPAWN_REPO="):
+                wert = tok.split("=", 1)[1].strip()
+                gefunden = Path(wert) if wert else None
+            continue
+        return gefunden
+
+
 def _env_repo_aus_tokens(tokens: Sequence[str]) -> Path | None:
-    """Liest ``TO_SPAWN_REPO`` aus ``Set-Item Env:TO_SPAWN_REPO …``, ``$env:TO_SPAWN_REPO = …`` oder ``export …``."""
+    """Liest ``TO_SPAWN_REPO`` aus ``Set-Item Env:TO_SPAWN_REPO …``, ``$env:TO_SPAWN_REPO = …``, ``export`` oder führenden Zuweisungen."""
     if not tokens:
         return None
     erst = tokens[0].lower()
     if erst == "set-item":
         ziel_gefunden = False
-        wert_naechst = False
+        ziel_gesetzt = False
+        wert: str | None = None
+        naechst_rolle = ""
         for tok in tokens[1:]:
             tl = tok.lower()
-            if wert_naechst:
-                return Path(tok.strip()) if tok.strip() else None
+            if naechst_rolle == "path":
+                ziel_gefunden = tl == "env:to_spawn_repo"
+                ziel_gesetzt = True
+                naechst_rolle = ""
+                continue
+            if naechst_rolle == "value":
+                wert = tok.strip()
+                naechst_rolle = ""
+                continue
             if tl in ("-path", "-literalpath"):
+                naechst_rolle = "path"
+                continue
+            if tl.startswith(("-path:", "-literalpath:")):
+                ziel_gefunden = tl.split(":", 1)[1].strip() == "env:to_spawn_repo"
+                ziel_gesetzt = True
                 continue
             if tl == "-value":
-                wert_naechst = True
+                naechst_rolle = "value"
                 continue
-            if not ziel_gefunden:
-                if tl == "env:to_spawn_repo":
-                    ziel_gefunden = True
+            if tl.startswith("-value:"):
+                wert = tok.split(":", 1)[1].strip()
                 continue
             if tok.startswith("-"):
                 continue
-            return Path(tok.strip()) if tok.strip() else None
-        return None
+            if not ziel_gesetzt:
+                ziel_gefunden = tl == "env:to_spawn_repo"
+                ziel_gesetzt = True
+                continue
+            if wert is None:
+                wert = tok.strip()
+        return Path(wert) if ziel_gefunden and wert else None
     if erst == "$env:to_spawn_repo" and len(tokens) >= 3 and tokens[1] == "=":
         wert = tokens[2].strip()
         return Path(wert) if wert else None
     if erst.startswith("$env:to_spawn_repo="):
         wert = tokens[0].split("=", 1)[1].strip()
         return Path(wert) if wert else None
-    start = 1 if erst == "export" else 0
-    for tok in tokens[start:]:
+    if erst == "export":
+        gefunden: Path | None = None
+        for tok in tokens[1:]:
+            if tok == "--" or tok.startswith("-"):
+                continue
+            if not _ENV_ZUWEISUNG_RE.match(tok):
+                continue
+            if tok.startswith("TO_SPAWN_REPO="):
+                wert = tok.split("=", 1)[1].strip()
+                gefunden = Path(wert) if wert else None
+        return gefunden
+    if programm_name(tokens[0], windows=True) == "env":
+        return _env_tokens_nach_flags(tokens, 1)
+    gefunden = None
+    for idx, tok in enumerate(tokens):
+        if not _ENV_ZUWEISUNG_RE.match(tok):
+            if programm_name(tok, windows=True) == "env":
+                aus_env = _env_tokens_nach_flags(tokens, idx + 1)
+                if aus_env is not None:
+                    return aus_env
+            break
         if tok.startswith("TO_SPAWN_REPO="):
             wert = tok.split("=", 1)[1].strip()
-            return Path(wert) if wert else None
-    return None
+            gefunden = Path(wert) if wert else None
+    return gefunden
 
 
 def _launcher_skript_index(tokens: Sequence[str], skript: str) -> int:
@@ -923,7 +1044,10 @@ def _repo_aus_kommandozeile(zeile: str) -> Path | None:
         aus_flag = _repo_flag_aus_tokens(tokens, start_index=skript_idx + 1)
         if aus_flag is not None:
             return aus_flag
-        return _skript_repo(skript)
+        aus_skript = _skript_repo(skript)
+        if aus_skript is not None:
+            return aus_skript
+        return _env_repo_aus_tokens(tokens)
 
     ps_quotes = kopf.programm.lower() in _PWSH_NAMEN
     innen = _entpacke_wrapper_text(kopf.wrapper_befehl)
@@ -1123,6 +1247,7 @@ def ticket_bau_prozesse(
     ausschliessen: Collection[int] = (),
     repo: Path | None = None,
     echte_prozesse: bool = False,
+    unbekannt_zulassen: bool = True,
 ) -> dict[int, TicketProzessGruppe]:
     """Ordnet laufende ``bau.py``-/``agy``-/``claude``-/Tab-Prozesse gezielt ihrem Ticket zu (#997).
 
@@ -1162,7 +1287,11 @@ def ticket_bau_prozesse(
     def _passt_repo(pid: int) -> bool:
         if repo is None:
             return True
-        return _passt_zu_ziel_repo(prozess_repo(pid, prozesse_liste, echte_prozesse=echte_prozesse), repo)
+        return passt_zu_ziel_repo(
+            prozess_repo(pid, prozesse_liste, echte_prozesse=echte_prozesse),
+            repo,
+            unbekannt_zulassen=unbekannt_zulassen,
+        )
 
     bau_je_ticket: dict[int, set[int]] = {}
     for pid, (_eltern, zeile, _start) in prozesse_liste.items():

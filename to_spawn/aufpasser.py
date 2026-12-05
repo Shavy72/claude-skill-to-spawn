@@ -4575,7 +4575,7 @@ class Aufpasser:
             basis = self._start_schluessel(str(spec), None)
             if ziel_repo is None:
                 return basis
-            return f"{prozessbaum._pfad_schluessel(ziel_repo)}::{basis}"
+            return f"{prozessbaum.pfad_schluessel(ziel_repo)}::{basis}"
 
         def darf_starten(spec: int, ziel_repo: Path | None = None) -> bool:
             schluessel = _pc_start_schluessel(spec, ziel_repo)
@@ -4733,16 +4733,19 @@ def pc_fertige_aufraeumen(
     ziel_repos = [repo] if repo is not None else pc_kandidaten_repos(None)
     if not ziel_repos:
         return []
+    ticket_auswahl = tuple(int(t) for t in tickets) if tickets is not None else None
+    unbekannt_zulassen = len(ziel_repos) <= 1
 
     ergebnisse: list[PcAufraeumErgebnis] = []
     erledigte_wurzeln: set[int] = set()
     for ziel_repo in ziel_repos:
         gruppen = prozessbaum.ticket_bau_prozesse(
             liste,
-            tickets=tickets,
+            tickets=ticket_auswahl,
             ausschliessen=eigene,
             repo=ziel_repo,
             echte_prozesse=echt,
+            unbekannt_zulassen=unbekannt_zulassen,
         )
         if not gruppen:
             continue
@@ -4830,6 +4833,7 @@ def pc_wache_pids(
     *,
     repo: Path | None = None,
     echte_prozesse: bool = False,
+    unbekannt_zulassen: bool = True,
 ) -> tuple[int, ...]:
     """Laufende ``wache.py <spec>``-PIDs aus einer Prozessliste (ohne Shell-Wrapper, #999).
 
@@ -4840,9 +4844,10 @@ def pc_wache_pids(
     for pid, (_eltern, zeile, _start) in prozesse.items():
         if pc_wache_spec_aus_zeile(zeile) != ziel:
             continue
-        if repo is not None and not prozessbaum._passt_zu_ziel_repo(
+        if repo is not None and not prozessbaum.passt_zu_ziel_repo(
             prozessbaum.prozess_repo(pid, prozesse, echte_prozesse=echte_prozesse),
             repo,
+            unbekannt_zulassen=unbekannt_zulassen,
         ):
             continue
         treffer.append(pid)
@@ -4879,6 +4884,7 @@ def _pc_wache_teilbaum(
     *,
     repo: Path | None = None,
     echte_prozesse: bool = False,
+    unbekannt_zulassen: bool = True,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Liefert ``(wurzeln, alle_pids)`` eines laufenden ``wache.py <spec>``-Baums samt exklusivem Tab-``pwsh``."""
     kinder = _pc_kinder_karte(prozesse)
@@ -4915,9 +4921,10 @@ def _pc_wache_teilbaum(
             and _pc_wache_tab_spec_aus_zeile(prozesse[eltern][1]) == spec
             and (
                 repo is None
-                or prozessbaum._passt_zu_ziel_repo(
+                or prozessbaum.passt_zu_ziel_repo(
                     prozessbaum.prozess_repo(eltern, prozesse, echte_prozesse=echte_prozesse),
                     repo,
+                    unbekannt_zulassen=unbekannt_zulassen,
                 )
             )
         ):
@@ -5059,6 +5066,7 @@ def pc_aktive_specs(
     *,
     prozesse: Mapping[int, tuple[int, str, int]] | None = None,
     echte_prozesse: bool = False,
+    unbekannt_zulassen: bool = True,
 ) -> list[int]:
     """Aktive Specs eines Repos am Windows-PC ohne tmux (Sessions-/Log-/Auswahl-Marker oder laufende ``bau.py``)."""
     kandidaten: set[int] = set()
@@ -5080,7 +5088,14 @@ def pc_aktive_specs(
                     kandidaten.add(int(stamm))
 
     if prozesse:
-        laufende_tickets = set(prozessbaum.ticket_bau_prozesse(prozesse, repo=repo, echte_prozesse=echte_prozesse))
+        laufende_tickets = set(
+            prozessbaum.ticket_bau_prozesse(
+                prozesse,
+                repo=repo,
+                echte_prozesse=echte_prozesse,
+                unbekannt_zulassen=unbekannt_zulassen,
+            )
+        )
         if laufende_tickets:
             for spec_str in manifest.alle_manifeste(repo):
                 if not spec_str.isdigit():
@@ -5283,13 +5298,20 @@ def pc_aufseher_pruefen(
     liste = prozesse if prozesse is not None else prozessbaum.prozesse()
     eigene = prozessbaum.eigene_pids()
     repos = pc_kandidaten_repos(repo)
+    spec_auswahl = sorted({int(s) for s in specs}) if specs is not None else None
+    unbekannt_zulassen = len(repos) <= 1
 
     ergebnisse: list[PcAufseherErgebnis] = []
     for ziel_repo in repos:
         ziel_specs = (
-            sorted({int(s) for s in specs})
-            if specs is not None
-            else pc_aktive_specs(ziel_repo, prozesse=liste, echte_prozesse=echt)
+            spec_auswahl
+            if spec_auswahl is not None
+            else pc_aktive_specs(
+                ziel_repo,
+                prozesse=liste,
+                echte_prozesse=echt,
+                unbekannt_zulassen=unbekannt_zulassen,
+            )
         )
         if not ziel_specs:
             continue
@@ -5357,7 +5379,13 @@ def pc_aufseher_pruefen(
                     )
                     continue
 
-                wache_pids = pc_wache_pids(liste, spec, repo=ziel_repo, echte_prozesse=echt)
+                wache_pids = pc_wache_pids(
+                    liste,
+                    spec,
+                    repo=ziel_repo,
+                    echte_prozesse=echt,
+                    unbekannt_zulassen=unbekannt_zulassen,
+                )
                 war_haengend = False
                 beendete: tuple[int, ...] = ()
                 anlass = "tot/fehlt"
@@ -5384,7 +5412,13 @@ def pc_aufseher_pruefen(
                         )
                         continue
                     wurzeln, alle_pids = _pc_wache_teilbaum(
-                        liste, wache_pids, spec, eigene, repo=ziel_repo, echte_prozesse=echt
+                        liste,
+                        wache_pids,
+                        spec,
+                        eigene,
+                        repo=ziel_repo,
+                        echte_prozesse=echt,
+                        unbekannt_zulassen=unbekannt_zulassen,
                     )
                     if trocken:
                         ergebnisse.append(
