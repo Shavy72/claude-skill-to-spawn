@@ -765,6 +765,9 @@ $ergebnis = [ordered]@{
     wt_illegal_tag   = (_Worktree-Repo ('C:\Tools\claude.exe --prompt "C:\dev\foo <tag> ' + $WtPfad + '"'))
     wt_eq_unquoted   = (_Worktree-Repo "C:\Tools\claude.exe --cwd=$WtPfad")
     auftrag_ignored  = (_Repo-Aus-Zeile ('C:\Python313\python.exe "' + $RepoA + '\scripts\bau.py" 5 --auftrag "prüfe --repo ' + $RepoB + '"'))
+    auftrag_nested   = (_Repo-Aus-Zeile ('C:\Python313\python.exe "' + $RepoA + '\scripts\bau.py" 5 --auftrag "prüfe \"--repo ' + $RepoB + '\" bitte"'))
+    auftrag_pwsh_esc = (_Repo-Aus-Zeile ("pwsh.exe -NoExit -Command `"python '$repoAQ\scripts\bau.py' 5 --auftrag \`"prüfe --repo $RepoB\`"`""))
+    auftrag_lead_ap  = (_Repo-Aus-Zeile ("C:\Python313\python.exe C:\skill\skripte\bau.py 5 --auftrag 'weiter --repo " + $RepoA))
 }
 
 # claude.exe mit Prompt-Injection (--repo Shavy72/foo bzw. --repo <RepoB>) unter cmd.exe -> python.exe (RepoA).
@@ -848,6 +851,9 @@ $ergebnis | ConvertTo-Json -Compress
             "wt_illegal_tag",
             "wt_eq_unquoted",
             "auftrag_ignored",
+            "auftrag_nested",
+            "auftrag_pwsh_esc",
+            "auftrag_lead_ap",
         ):
             assert daten[feld] is not None, f"{shell_bin} {feld} lieferte None: {daten}"
             assert prozessbaum.pfad_schluessel(daten[feld]) == soll_key, (

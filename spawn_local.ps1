@@ -107,7 +107,7 @@ function _Norm-Pfad([string]$pfad) {
 
 function _Repo-Aus-Zeile([string]$cmd) {
     if (-not $cmd) { return $null }
-    $gescannt = [regex]::Replace($cmd, '(?i)(?:^|\s)--auftrag(?:\s+|=)(?:''(?:[^'']|'''')*''|"[^"]*"|\S+)', ' ')
+    $gescannt = [regex]::Replace($cmd, '(?i)(?:^|\s)--auftrag(?:\s+|=)(?:''(?:[^'']|'''')*''(?=$|[\s"&|;])|"(?:\\.|[^"\\])*"(?=$|[\s"''&|;])|\\"(?:\\[^"]|[^"\\])*\\"(?=$|[\s"&|;])|\S+)', ' ')
     if ($gescannt -match '--repo(?:\s+|=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))') {
         $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
         if ($wert) { return $wert }
