@@ -5085,15 +5085,44 @@ def pc_kandidaten_repos(repo: Path | None = None) -> list[Path]:
     return repos
 
 
+#: Maximales Alter einer lokalen ``.to-spawn``-Spurdatei (ohne laufende Prozesse),
+#: bis der PC-Aufpasser sie noch als aktive Spec wertet (verhindert Zombie-Specs aus alten Läufen).
+PC_AKTIV_MAX_ALTER_S: float = 24 * 60 * 60
+
+
+def _pc_spuren_frisch(dateien: Sequence[Path], jetzt: float, max_alter_s: float | None) -> bool:
+    """``True``, wenn mindestens eine Spurdatei jünger/gleich ``max_alter_s`` ist (oder kein Limit gilt)."""
+    if max_alter_s is None:
+        return True
+    for datei in dateien:
+        try:
+            mtime = datei.stat().st_mtime
+        except OSError:
+            continue
+        if (jetzt - mtime) <= max_alter_s:
+            return True
+    return False
+
+
 def pc_aktive_specs(
     repo: Path,
     *,
     prozesse: Mapping[int, tuple[int, str, int]] | None = None,
     echte_prozesse: bool = False,
     unbekannt_zulassen: bool = True,
+    jetzt: float | None = None,
+    max_alter_s: float | None = PC_AKTIV_MAX_ALTER_S,
 ) -> list[int]:
-    """Aktive Specs eines Repos am Windows-PC ohne tmux (Sessions-/Log-/Auswahl-Marker oder laufende ``bau.py``)."""
+    """Aktive Specs eines Repos am Windows-PC ohne tmux (frische Spurdateien oder laufende ``bau.py``/``wache.py``).
+
+    Historische ``.to-spawn``-Dateileichen älter als ``max_alter_s`` (Vorgabe: 24 h) ohne laufende
+    Prozesse werden ignoriert, damit längst beendete oder vergessene Specs nicht als Zombies
+    wiederbelebt werden. Laufende ``bau.py``- und ``wache.py``-Prozesse desselben Repos zählen
+    altersunabhängig, sodass auch lang laufende oder hängende Sessions weiter betreut werden.
+    """
+    jetzt_zeit = time.time() if jetzt is None else float(jetzt)
     kandidaten: set[int] = set()
+    spuren_je_spec: dict[int, list[Path]] = {}
     lokal = repo / ".to-spawn"
     if lokal.is_dir():
         for muster, praefix in (
@@ -5103,15 +5132,30 @@ def pc_aktive_specs(
             for datei in lokal.glob(muster):
                 stamm = datei.stem.removeprefix(praefix)
                 if stamm.isdigit():
-                    kandidaten.add(int(stamm))
+                    spuren_je_spec.setdefault(int(stamm), []).append(datei)
         sitzungen_dir = lokal / "sessions"
         if sitzungen_dir.is_dir():
             for datei in sitzungen_dir.glob("wache-*.json"):
                 stamm = datei.stem.removeprefix("wache-")
                 if stamm.isdigit():
-                    kandidaten.add(int(stamm))
+                    spuren_je_spec.setdefault(int(stamm), []).append(datei)
+
+    for spec_nr, dateien in spuren_je_spec.items():
+        if _pc_spuren_frisch(dateien, jetzt_zeit, max_alter_s):
+            kandidaten.add(spec_nr)
 
     if prozesse:
+        for pid, (_eltern, zeile, _start) in prozesse.items():
+            wache_spec = pc_wache_spec_aus_zeile(zeile)
+            if wache_spec is None:
+                continue
+            if prozessbaum.passt_zu_ziel_repo(
+                prozessbaum.prozess_repo(pid, prozesse, echte_prozesse=echte_prozesse),
+                repo,
+                unbekannt_zulassen=unbekannt_zulassen,
+            ):
+                kandidaten.add(wache_spec)
+
         laufende_tickets = set(
             prozessbaum.ticket_bau_prozesse(
                 prozesse,
@@ -5130,9 +5174,19 @@ def pc_aktive_specs(
 
 
 def _pc_offene_tickets(spec: int, repo: Path, gh_repo: str) -> dict[int, dict[str, Any]] | None:
-    """Offene Unter-Tickets einer Spec (Sub-Issues + Manifest-Tickets); unlesbar → ``None`` (fail-closed)."""
+    """Offene Unter-Tickets einer offenen Spec (Sub-Issues + Manifest-Tickets); unlesbar → ``None`` (fail-closed).
+
+    Prüft zuerst das Spec-Issue ``#<spec>`` selbst: ist die Spec bereits geschlossen, wird ``{}``
+    zurückgegeben, damit vergessene oder alte Unter-Tickets keine Zombie-Aufseher wecken.
+    """
     if not gh_repo:
         return None
+    spec_daten = ticket_zustand.lesen(spec, repo)
+    if spec_daten is None:
+        return None
+    if ticket_zustand.endgueltig_zu(spec_daten):
+        log.info("PC-Aufseher #%d (%s): Spec ist geschlossen — kein Neustart", spec, repo)
+        return {}
     liste = capo.kinder(gh_repo, spec)
     if liste is None:
         return None
@@ -5335,6 +5389,7 @@ def pc_aufseher_pruefen(
                 prozesse=liste,
                 echte_prozesse=echt,
                 unbekannt_zulassen=unbekannt_zulassen,
+                jetzt=jetzt_zeit,
             )
         )
         if not ziel_specs:

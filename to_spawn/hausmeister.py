@@ -5089,6 +5089,7 @@ class SpecAufraeumErgebnis:
     staging_aufgeraeumt: bool = False
     staging_aufraeumen_befehl: str = ""
     basis_ordner_entfernt: tuple[Path, ...] = ()
+    spuren_entfernt: tuple[Path, ...] = ()
     trocken: bool = False
 
 
@@ -5097,6 +5098,8 @@ def spec_aufraeumen_zeile(spec: int, erg: SpecAufraeumErgebnis) -> str:
     zusaetze: list[str] = []
     if erg.basis_ordner_entfernt:
         zusaetze.append(f"{len(erg.basis_ordner_entfernt)} Basis-Ordner entfernt")
+    if erg.spuren_entfernt:
+        zusaetze.append(f"{len(erg.spuren_entfernt)} Laufzeit-Spur(en) entfernt")
     if erg.staging_aufgeraeumt:
         zusaetze.append("Übungs-Staging aufgeräumt")
     elif erg.staging_aufraeumen_befehl:
@@ -5526,6 +5529,35 @@ def _worktree_gehoert_zu_spec(eintrag: _WorktreeEintrag, erlaubte_nummern: set[i
     return bool(zweig_treffer and int(zweig_treffer.group(1)) in erlaubte_nummern)
 
 
+def _spec_spuren_kandidaten(haupt: Path, spec: int, erlaubte_nummern: set[int] | None) -> list[Path]:
+    """Lokale ``.to-spawn``-Laufzeitspuren genau für ``spec`` (nie Config/Stand, nie fremde Specs)."""
+    from to_spawn import auswahl, sessions_datei  # spät: verhindert Top-Level-Kante
+
+    lokal = haupt / ".to-spawn"
+    kandidaten: list[Path] = [
+        lokal / f"wache_{spec}.log",
+        lokal / f"fenster_wache_{spec}.log",
+        auswahl.pfad(haupt, spec),
+        sessions_datei.pfad(haupt, f"wache-{spec}"),
+    ]
+    if erlaubte_nummern is not None:
+        for nr in sorted(erlaubte_nummern):
+            kandidaten.append(sessions_datei.pfad(haupt, str(nr)))
+    vorhanden: list[Path] = []
+    gesehen: set[str] = set()
+    for pfad in kandidaten:
+        schluessel = _pfad_schluessel(pfad)
+        if schluessel in gesehen:
+            continue
+        gesehen.add(schluessel)
+        try:
+            if not pfad.is_dir() and (pfad.is_symlink() or pfad.is_file()):
+                vorhanden.append(pfad)
+        except OSError:
+            continue
+    return vorhanden
+
+
 def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufraeumErgebnis:
     """Räumt am Spec-Ende genau für ``repo`` auf (#951, #981): Übungs-Staging (opt-in über
     ``staging.aufraeumen``, VOR Worktree-Löschung), saubere gemergte Ticket-Worktrees dieser Spec,
@@ -5739,6 +5771,29 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
     except (OSError, subprocess.SubprocessError):
         pass
 
+    # 4b. Lokale .to-spawn-Laufzeitspuren dieser Spec entfernen (verhindert Zombie-Specs am PC).
+    spuren_weg: list[Path] = []
+    wache_log_name = f"wache_{spec}.log"
+    for spur in _spec_spuren_kandidaten(haupt, spec, erlaubte_nummern):
+        if not loeschen:
+            spuren_weg.append(spur)
+            continue
+        try:
+            spur.unlink(missing_ok=True)
+            spuren_weg.append(spur)
+        except PermissionError as err:
+            if spur.name == wache_log_name:
+                log.info(
+                    "Spec #%s: %s noch vom laufenden Aufseher geöffnet — übersprungen (%s)",
+                    spec,
+                    spur.name,
+                    err,
+                )
+            else:
+                fehler.append(f"Laufzeit-Spur {spur.name} nicht löschbar: {err}")
+        except OSError as err:
+            fehler.append(f"Laufzeit-Spur {spur.name} nicht löschbar: {err}")
+
     # 5. Übungs-Live-Prozess über ausdrücklich konfiguriertes live.aufraeumen aufräumen (#981).
     live_befehl = _live_aufraeumen_befehl(haupt)
     live_aufgeraeumt = False
@@ -5765,7 +5820,7 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
     )
     log.info(
         "Spec #%s aufgeräumt (%s): %s Worktrees weg (%s behalten), %s Basis-Ordner weg, "
-        "%s lokale + %s remote ticket/*-Zweige, %s Locks, %s, %s, %s Fehler",
+        "%s lokale + %s remote ticket/*-Zweige, %s Locks, %s Spuren, %s, %s, %s Fehler",
         spec,
         haupt,
         len(wt_weg),
@@ -5774,6 +5829,7 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         len(lokal_weg),
         len(remote_weg),
         len(locks_weg),
+        len(spuren_weg),
         staging_status,
         live_status,
         len(fehler),
@@ -5790,6 +5846,7 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         staging_aufgeraeumt=staging_aufgeraeumt,
         staging_aufraeumen_befehl=staging_befehl,
         basis_ordner_entfernt=basis_weg,
+        spuren_entfernt=tuple(spuren_weg),
         trocken=not loeschen,
     )
 

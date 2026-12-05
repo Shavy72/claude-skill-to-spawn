@@ -65,6 +65,19 @@ def lesen(repo: Path, name: str) -> dict | None:
     return roh
 
 
+def loeschen(repo: Path, name: str) -> bool:
+    """Entfernt ``<repo>/.to-spawn/sessions/<name>.json``, falls vorhanden."""
+    datei = pfad(repo, name)
+    if not (datei.is_symlink() or datei.is_file()):
+        return False
+    try:
+        datei.unlink(missing_ok=True)
+    except OSError as fehler:
+        log.warning("Sessions-Datei %s nicht gelöscht: %s", datei, fehler)
+        return False
+    return True
+
+
 @dataclass
 class Sicherung:
     """Inhalt einer Datei vor einem Schritt — ``zuruecklegen`` stellt ihn wieder her.
