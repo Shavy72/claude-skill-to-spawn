@@ -759,6 +759,12 @@ $ergebnis = [ordered]@{
     wt_unquoted      = (_Worktree-Repo "C:\Tools\claude.exe --cwd $WtPfad")
     wt_dquoted       = (_Worktree-Repo ('C:\Tools\claude.exe --cwd "' + $WtPfad + '"'))
     wt_squoted       = (_Worktree-Repo ("pwsh -Command `"claude --cwd '$wtQ'`""))
+    wt_frueher_dq    = (_Worktree-Repo ('C:\Tools\claude.exe --prompt "C:\dev\other\foo.txt und ' + $WtPfad + '"'))
+    wt_frueher_sq    = (_Worktree-Repo ("pwsh.exe -Command `"claude --prompt 'C:\dev\other\foo.txt und $wtQ'`""))
+    wt_cmd_c         = (_Worktree-Repo ('cmd.exe /c "C:\Tools\claude.exe --cwd ' + $WtPfad + '"'))
+    wt_illegal_tag   = (_Worktree-Repo ('C:\Tools\claude.exe --prompt "C:\dev\foo <tag> ' + $WtPfad + '"'))
+    wt_eq_unquoted   = (_Worktree-Repo "C:\Tools\claude.exe --cwd=$WtPfad")
+    auftrag_ignored  = (_Repo-Aus-Zeile ('C:\Python313\python.exe "' + $RepoA + '\scripts\bau.py" 5 --auftrag "prüfe --repo ' + $RepoB + '"'))
 }
 
 # claude.exe mit Prompt-Injection (--repo Shavy72/foo bzw. --repo <RepoB>) unter cmd.exe -> python.exe (RepoA).
@@ -789,56 +795,70 @@ $ergebnis | ConvertTo-Json -Compress
     ps_datei = tmp_path / "probe_h4.ps1"
     ps_datei.write_text(ps_test, encoding="utf-8")
 
-    lauf = subprocess.run(
-        [
-            str(PWSH),
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(ps_datei),
-            "-SkriptPfad",
-            skript_pfad,
-            "-RepoA",
-            repo_a,
-            "-RepoB",
-            repo_b,
-            "-WtPfad",
-            wt_str,
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
-        **prozessbaum.ohne_fenster(),
-    )
-    assert lauf.returncode == 0, lauf.stdout + lauf.stderr
-    daten = json.loads(lauf.stdout.strip())
+    shells = [str(PWSH)]
+    ps51 = shutil.which("powershell")
+    if ps51:
+        shells.append(ps51)
+
     soll_key = prozessbaum.pfad_schluessel(haupt)
+    for shell_bin in shells:
+        lauf = subprocess.run(
+            [
+                shell_bin,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ps_datei),
+                "-SkriptPfad",
+                skript_pfad,
+                "-RepoA",
+                repo_a,
+                "-RepoB",
+                repo_b,
+                "-WtPfad",
+                wt_str,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+            **prozessbaum.ohne_fenster(),
+        )
+        assert lauf.returncode == 0, f"{shell_bin}: {lauf.stdout + lauf.stderr}"
+        daten = json.loads(lauf.stdout.strip())
 
-    for feld in (
-        "unquoted_flag",
-        "dquoted_flag",
-        "squoted_flag",
-        "unquoted_skript",
-        "dquoted_skript",
-        "squoted_skript",
-        "unquoted_env",
-        "rev_set_item",
-        "wt_unquoted",
-        "wt_dquoted",
-        "wt_squoted",
-    ):
-        assert daten[feld] is not None, f"{feld} lieferte None: {daten}"
-        assert prozessbaum.pfad_schluessel(daten[feld]) == soll_key, f"{feld}: {daten[feld]!r} != {repo_a!r}"
+        for feld in (
+            "unquoted_flag",
+            "dquoted_flag",
+            "squoted_flag",
+            "unquoted_skript",
+            "dquoted_skript",
+            "squoted_skript",
+            "unquoted_env",
+            "rev_set_item",
+            "wt_unquoted",
+            "wt_dquoted",
+            "wt_squoted",
+            "wt_frueher_dq",
+            "wt_frueher_sq",
+            "wt_cmd_c",
+            "wt_illegal_tag",
+            "wt_eq_unquoted",
+            "auftrag_ignored",
+        ):
+            assert daten[feld] is not None, f"{shell_bin} {feld} lieferte None: {daten}"
+            assert prozessbaum.pfad_schluessel(daten[feld]) == soll_key, (
+                f"{shell_bin} {feld}: {daten[feld]!r} != {repo_a!r}"
+            )
 
-    assert daten["claude_slug_passt_a"] is True
-    assert daten["claude_slug_passt_b"] is False
-    assert daten["claude_repob_passt_a"] is True
-    assert daten["claude_repob_passt_b"] is False
-    assert daten["agy_repob_passt_a"] is True
-    assert daten["agy_repob_passt_b"] is False
-    assert daten["recycled_passt_a"] is True
-    assert daten["recycled_passt_b"] is False
+        assert daten["claude_slug_passt_a"] is True
+        assert daten["claude_slug_passt_b"] is False
+        assert daten["claude_repob_passt_a"] is True
+        assert daten["claude_repob_passt_b"] is False
+        assert daten["agy_repob_passt_a"] is True
+        assert daten["agy_repob_passt_b"] is False
+        assert daten["recycled_passt_a"] is True
+        assert daten["recycled_passt_b"] is False

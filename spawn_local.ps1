@@ -94,7 +94,7 @@ function _Norm-Pfad([string]$pfad) {
     elseif ($sauber -match '^(?:\\\\\?\\|//\?/)(.+)$') { $sauber = $Matches[1] }
     try {
         if ($sauber -and (Test-Path -LiteralPath $sauber)) {
-            $aufgeloest = (Resolve-Path -LiteralPath $sauber).Path
+            $aufgeloest = (Resolve-Path -LiteralPath $sauber).ProviderPath
             if ($aufgeloest -match '^(?:\\\\\?\\|//\?/)UNC[\\/](.+)$') { $aufgeloest = '\\' + $Matches[1] }
             elseif ($aufgeloest -match '^(?:\\\\\?\\|//\?/)(.+)$') { $aufgeloest = $Matches[1] }
             $sauber = $aufgeloest
@@ -107,24 +107,25 @@ function _Norm-Pfad([string]$pfad) {
 
 function _Repo-Aus-Zeile([string]$cmd) {
     if (-not $cmd) { return $null }
-    if ($cmd -match '--repo(?:\s+|=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))') {
+    $gescannt = [regex]::Replace($cmd, '(?i)(?:^|\s)--auftrag(?:\s+|=)(?:''(?:[^'']|'''')*''|"[^"]*"|\S+)', ' ')
+    if ($gescannt -match '--repo(?:\s+|=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))') {
         $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
         if ($wert) { return $wert }
     }
-    if ($cmd -match '''([A-Za-z]:[\\/](?:[^'']|'''')*?)[\\/]scripts[\\/](?:bau|wache)\.py''') {
+    if ($gescannt -match '''([A-Za-z]:[\\/](?:[^'':<>|*?\r\n]|'''')*?)[\\/]scripts[\\/](?:bau|wache)\.py''') {
         if ($Matches[1]) { return ($Matches[1] -replace "''", "'") }
     }
-    if ($cmd -match '"([A-Za-z]:[\\/][^"]*?)[\\/]scripts[\\/](?:bau|wache)\.py"') {
+    if ($gescannt -match '"([A-Za-z]:[\\/][^":<>|*?\r\n]*?)[\\/]scripts[\\/](?:bau|wache)\.py"') {
         if ($Matches[1]) { return $Matches[1] }
     }
-    if ($cmd -match '(?:^|[\s"&|;])([A-Za-z]:[\\/][^\s"&|;]*?)[\\/]scripts[\\/](?:bau|wache)\.py(?=$|[\s"''&|;])') {
+    if ($gescannt -match '(?:^|[\s"&|;])([A-Za-z]:[\\/][^\s"&|;:<>|*?\r\n]*?)[\\/]scripts[\\/](?:bau|wache)\.py(?=$|[\s"''&|;])') {
         if ($Matches[1]) { return $Matches[1] }
     }
-    if ($cmd -match '(?i)(?:Set-Item\s+(?:-(?:Literal)?Path\s+)?Env:TO_SPAWN_REPO(?:\s+-Value)?\s+|\$env:TO_SPAWN_REPO\s*=\s*|(?:^|[\s;&|])TO_SPAWN_REPO=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))') {
+    if ($gescannt -match '(?i)(?:Set-Item\s+(?:-(?:Literal)?Path\s+)?Env:TO_SPAWN_REPO(?:\s+-Value)?\s+|\$env:TO_SPAWN_REPO\s*=\s*|(?:^|[\s;&|])TO_SPAWN_REPO=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))') {
         $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
         if ($wert) { return $wert }
     }
-    if ($cmd -match '(?i)Set-Item\s+-Value\s+(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))\s+(?:-(?:Literal)?Path\s+)?Env:TO_SPAWN_REPO(?=$|[\s"&|;])') {
+    if ($gescannt -match '(?i)Set-Item\s+-Value\s+(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+(?:''[^\s"''&|;]+)*))\s+(?:-(?:Literal)?Path\s+)?Env:TO_SPAWN_REPO(?=$|[\s"&|;])') {
         $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
         if ($wert) { return $wert }
     }
@@ -133,30 +134,33 @@ function _Repo-Aus-Zeile([string]$cmd) {
 
 function _Worktree-Repo([string]$cmd) {
     if (-not $cmd) { return $null }
-    $muster = '''([A-Za-z]:[\\/](?:[^'']|'''')*?[\\/]wt-\d+)(?=[\\/]|'')|"([A-Za-z]:[\\/][^"]*?[\\/]wt-\d+)(?=[\\/]|")|(?:^|[\s"&|;])([A-Za-z]:[\\/][^\s"&|;]*?[\\/]wt-\d+)(?=$|[\s"''&|;\\/])'
+    $muster = '''([A-Za-z]:[\\/](?:[^'':<>|*?\r\n]|'''')*?[\\/]wt-\d+)(?=[\\/]|'')|"([A-Za-z]:[\\/][^":<>|*?\r\n]*?[\\/]wt-\d+)(?=[\\/]|")|(?:^|[\s"&|;=])([A-Za-z]:[\\/][^\s"&|;:<>|*?\r\n]*?[\\/]wt-\d+)(?=$|[\s"''&|;\\/])'
     foreach ($treffer in [regex]::Matches($cmd, $muster, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
-        $wt = if ($treffer.Groups[1].Success) {
-            $treffer.Groups[1].Value -replace "''", "'"
+        $wtKandidaten = if ($treffer.Groups[1].Success) {
+            @($treffer.Groups[1].Value -replace "''", "'")
         } elseif ($treffer.Groups[2].Success) {
-            $treffer.Groups[2].Value
+            @($treffer.Groups[2].Value)
         } else {
-            $treffer.Groups[3].Value
+            $rohWt = $treffer.Groups[3].Value
+            if ($rohWt -like "*''*") { @($rohWt, ($rohWt -replace "''", "'")) } else { @($rohWt) }
         }
-        if (-not $wt) { continue }
-        $gitDatei = Join-Path $wt ".git"
-        if (Test-Path -LiteralPath $gitDatei -PathType Leaf) {
+        foreach ($wt in $wtKandidaten) {
+            if (-not $wt) { continue }
             try {
-                $zeile = (Get-Content -LiteralPath $gitDatei -TotalCount 1 -Encoding UTF8).Trim()
-                if ($zeile -match '(?i)^gitdir:\s*(.+)$') {
-                    $gitdir = $Matches[1].Trim()
-                    if (-not [System.IO.Path]::IsPathRooted($gitdir)) { $gitdir = Join-Path $wt $gitdir }
-                    $commonDatei = Join-Path $gitdir "commondir"
-                    if (Test-Path -LiteralPath $commonDatei -PathType Leaf) {
-                        $commonRel = (Get-Content -LiteralPath $commonDatei -TotalCount 1 -Encoding UTF8).Trim()
-                        $common = if ([System.IO.Path]::IsPathRooted($commonRel)) { $commonRel } else { Join-Path $gitdir $commonRel }
-                        $commonVoll = [System.IO.Path]::GetFullPath($common)
-                        if ((Split-Path -Leaf $commonVoll).ToLowerInvariant() -eq ".git") {
-                            return (Split-Path -Parent $commonVoll)
+                $gitDatei = Join-Path $wt ".git"
+                if (Test-Path -LiteralPath $gitDatei -PathType Leaf) {
+                    $zeile = (Get-Content -LiteralPath $gitDatei -TotalCount 1 -Encoding UTF8).Trim()
+                    if ($zeile -match '(?i)^gitdir:\s*(.+)$') {
+                        $gitdir = $Matches[1].Trim()
+                        if (-not [System.IO.Path]::IsPathRooted($gitdir)) { $gitdir = Join-Path $wt $gitdir }
+                        $commonDatei = Join-Path $gitdir "commondir"
+                        if (Test-Path -LiteralPath $commonDatei -PathType Leaf) {
+                            $commonRel = (Get-Content -LiteralPath $commonDatei -TotalCount 1 -Encoding UTF8).Trim()
+                            $common = if ([System.IO.Path]::IsPathRooted($commonRel)) { $commonRel } else { Join-Path $gitdir $commonRel }
+                            $commonVoll = [System.IO.Path]::GetFullPath($common)
+                            if ((Split-Path -Leaf $commonVoll).ToLowerInvariant() -eq ".git") {
+                                return (Split-Path -Parent $commonVoll)
+                            }
                         }
                     }
                 }
