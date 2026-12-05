@@ -886,7 +886,7 @@ def windows_takt_aufgabe_pruefen(
 ) -> bool:
     """Prüft rein lesend, ob eine Windows-Takt-Aufgabe (``MINUTE``) passend eingerichtet ist (#999)."""
     wecker.windows_aufgabe_intervall(takt_min)
-    py = python or sys.executable
+    py = starter.stabiles_windows_python(python)
     pythonw = Path(py).with_name("pythonw.exe")
     vorhanden = _windows_aufgabe_abfrage(name, trocken=trocken)
     return windows_aufgabe_gleich(vorhanden, str(pythonw), argumente, takt_min=takt_min, anmelden=False)
@@ -907,7 +907,7 @@ def windows_takt_aufgabe_einrichten(
     :func:`prozessbaum.ohne_fenster`.
     """
     wecker.windows_aufgabe_intervall(takt_min)
-    py = python or sys.executable
+    py = starter.stabiles_windows_python(python)
     pythonw = Path(py).with_name("pythonw.exe")
     befehl = f'"{pythonw}" {argumente}'
     etikett = titel or f"Takt-Aufgabe (alle {takt_min} min)"
@@ -945,7 +945,7 @@ def windows_aufgaben_einrichten(
     """
     wecker.windows_aufgabe_intervall(takt_min)  # prüft 1–60 Minuten
     repo = repo.resolve()
-    py = python or sys.executable
+    py = starter.stabiles_windows_python(python)
     pythonw = Path(py).with_name("pythonw.exe")
     argumente = windows_aufgabe_argumente(spec, repo)
     befehl = f'"{pythonw}" {argumente}'
@@ -1031,8 +1031,8 @@ def cli_lauf(args: argparse.Namespace) -> int:
                 from . import aufpasser
 
                 ausgaben = [
-                    windows_aufgaben_einrichten(args.spec, _repo(args), trocken=args.trocken, python=sys.executable),
-                    aufpasser.windows_aufgabe_einrichten(trocken=args.trocken, python=sys.executable),
+                    windows_aufgaben_einrichten(args.spec, _repo(args), trocken=args.trocken),
+                    aufpasser.windows_aufgabe_einrichten(trocken=args.trocken),
                 ]
                 print("\n".join(ausgaben))
             else:

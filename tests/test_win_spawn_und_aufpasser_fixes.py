@@ -27,7 +27,18 @@ from pathlib import Path
 
 import pytest
 
-from to_spawn import aufpasser, pc_fenster, prozessbaum, spawn, speicher
+from to_spawn import (
+    aufpasser,
+    hausmeister,
+    hausmeister_aufgabe,
+    pc_fenster,
+    prozessbaum,
+    spawn,
+    speicher,
+    starter,
+    taktgeber,
+    wecker,
+)
 
 SKILL = Path(__file__).resolve().parent.parent
 
@@ -223,7 +234,8 @@ def test_bug1_prozess_und_tab_erkennung_kompatibel_mit_direktem_python_tab() -> 
     werden von ``prozessbaum``, ``pc_fenster`` und ``aufpasser`` exakt zugeordnet."""
     pwsh_bau = (
         r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoExit -Command '
-        r'"Set-Item Env:TO_SPAWN_REPO \'C:\dev\probe repo\' && '
+        r'"Set-Item Env:TO_SPAWN_REPO '
+        r"'C:\dev\probe repo' && "
         r"python 'C:\Users\x\.claude\skills\to-spawn\skripte\bau.py' 42 "
         r'&& & { if ($LASTEXITCODE -eq 0) { exit 0 } }"'
     )
@@ -232,7 +244,8 @@ def test_bug1_prozess_und_tab_erkennung_kompatibel_mit_direktem_python_tab() -> 
 
     pwsh_wache = (
         r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoExit -Command '
-        r'"Set-Item Env:TO_SPAWN_REPO \'C:\dev\probe repo\' && '
+        r'"Set-Item Env:TO_SPAWN_REPO '
+        r"'C:\dev\probe repo' && "
         r"python 'C:\Users\x\.claude\skills\to-spawn\skripte\wache.py' 7 "
         r'&& & { if ($LASTEXITCODE -eq 0) { exit 0 } }"'
     )
@@ -435,6 +448,57 @@ def test_bug2_install_ps1_warnt_bei_veraltetem_schatten_profil_ohne_loeschen(tmp
     assert "Schatten-Profil" not in ausgabe_ok, ausgabe_ok
 
 
+@pytest.mark.skipif(not PWSH, reason="pwsh fehlt")
+def test_bug2_install_ps1_aufseher_ast_kommentar_und_doppeltes_leerzeichen(tmp_path: Path) -> None:
+    """``install.ps1`` prüft ``function aufseher`` rein per PowerShell-AST:
+    (a) Kommentar ``# function aufseher`` ohne echte Definition → installiert ``function aufseher``.
+    (b) ``function  aufseher`` (doppeltes Leerzeichen) ohne Rückfall → ersetzt sauber ohne Duplikat.
+    """
+    # (a) Nur Kommentar, keine echte Funktionsdefinition.
+    heim_a = tmp_path / "heim_a"
+    heim_a.mkdir()
+    profil_a = tmp_path / "profile_kommentar.ps1"
+    profil_a.write_text(
+        "# Hinweis: function aufseher startet den Aufseher\nSet-Alias ll Get-ChildItem\n",
+        encoding="utf-8",
+    )
+    lauf_a1 = _install_ps1(heim_a, profil_a)
+    assert lauf_a1.returncode == 0, lauf_a1.stdout + lauf_a1.stderr
+    text_a1 = profil_a.read_text(encoding="utf-8-sig")
+    assert "# Hinweis: function aufseher startet den Aufseher" in text_a1, text_a1
+    assert len(re.findall(r"(?mi)^\s*function\s+aufseher\b", text_a1)) == 1, text_a1
+    m_a = re.search(r"function aufseher \{(.*?)\n\}", text_a1, re.DOTALL)
+    assert m_a and r"\.claude\skills\to-spawn\skripte\wache.py" in m_a.group(1), text_a1
+
+    lauf_a2 = _install_ps1(heim_a, profil_a)
+    assert lauf_a2.returncode == 0, lauf_a2.stdout + lauf_a2.stderr
+    assert profil_a.read_text(encoding="utf-8-sig") == text_a1
+
+    # (b) Doppeltes Leerzeichen in alter Definition ohne Skill-Rückfall.
+    heim_b = tmp_path / "heim_b"
+    heim_b.mkdir()
+    profil_b = tmp_path / "profile_doppel_leer.ps1"
+    profil_b.write_text(
+        "# Eigener Vorspann\n"
+        "function  aufseher {\n"
+        '    if (-not (Test-Path "./scripts/wache.py")) { Write-Error "DOPPEL_LEER_ALT"; return }\n'
+        '    python "./scripts/wache.py" @args\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    lauf_b1 = _install_ps1(heim_b, profil_b)
+    assert lauf_b1.returncode == 0, lauf_b1.stdout + lauf_b1.stderr
+    text_b1 = profil_b.read_text(encoding="utf-8-sig")
+    assert "DOPPEL_LEER_ALT" not in text_b1, text_b1
+    assert len(re.findall(r"(?mi)^\s*function\s+aufseher\b", text_b1)) == 1, text_b1
+    m_b = re.search(r"function aufseher \{(.*?)\n\}", text_b1, re.DOTALL)
+    assert m_b and r"\.claude\skills\to-spawn\skripte\wache.py" in m_b.group(1), text_b1
+
+    lauf_b2 = _install_ps1(heim_b, profil_b)
+    assert lauf_b2.returncode == 0, lauf_b2.stdout + lauf_b2.stderr
+    assert profil_b.read_text(encoding="utf-8-sig") == text_b1
+
+
 # --- BUG 3: aufpasser._windows_python() vermeidet uv\cache / .venv / Temp ---
 
 
@@ -507,7 +571,7 @@ def test_bug3_windows_python_ueberspringt_ephemeres_which_und_findet_stabiles_py
                 return str(kandidat)
         return None
 
-    monkeypatch.setattr(aufpasser.shutil, "which", fake_which)
+    monkeypatch.setattr(shutil, "which", fake_which)
 
     assert aufpasser._windows_python() == str(echtes_pyw)
     # Explizit übergebenes Python gewinnt immer (z. B. Tests mit tmp_path).
@@ -545,8 +609,207 @@ def test_bug3_windows_python_system_python_und_letzter_rueckfall(
     monkeypatch.setattr(aufpasser.sys, "executable", str(ephemer))
     monkeypatch.setattr(aufpasser.sys, "prefix", str(ephemer.parent.parent))
     monkeypatch.setattr(aufpasser.sys, "base_prefix", str(tmp_path / "fehlt"))
-    monkeypatch.setattr(aufpasser.shutil, "which", lambda *_a, **_k: None)
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
     assert aufpasser._windows_python() == str(ephemer)
+
+
+def test_bug3_stabile_pythonw_aus_path_verwirft_relatives_pythonw_in_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relatives ``.\\pythonw.exe`` in einem ``Temp``-Arbeitsordner wird vor der
+    Flüchtigkeits-Prüfung aufgelöst und übersprungen; stabiles ``pythonw.exe`` aus ``PATH`` gewinnt."""
+    temp_ordner = tmp_path / "Temp" / "probe"
+    temp_ordner.mkdir(parents=True)
+    (temp_ordner / "pythonw.exe").write_text("", encoding="utf-8")
+
+    echtes_dir = tmp_path / "SystemPython313"
+    echtes_dir.mkdir()
+    echtes_pyw = echtes_dir / "pythonw.exe"
+    echtes_pyw.write_text("", encoding="utf-8")
+
+    rel_pyw = r".\pythonw.exe" if os.name == "nt" else "./pythonw.exe"
+    monkeypatch.chdir(temp_ordner)
+    monkeypatch.setenv("PATH", f".{os.pathsep}{echtes_dir}")
+    orig_fluechtig = aufpasser._ist_fluechtiges_python
+    monkeypatch.setattr(
+        aufpasser,
+        "_ist_fluechtiges_python",
+        lambda p: False if str(echtes_dir.resolve()).lower() in str(p).lower() else orig_fluechtig(p),
+    )
+
+    def fake_which(name: str, path: str | None = None) -> str | None:
+        if name.lower() != "pythonw.exe":
+            return None
+        if path is None:
+            return rel_pyw
+        for eintrag in path.split(os.pathsep):
+            if eintrag == ".":
+                return rel_pyw
+            kandidat = Path(eintrag) / "pythonw.exe"
+            if kandidat.is_file():
+                return str(kandidat)
+        return None
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    assert aufpasser._stabile_pythonw_aus_path() == str(echtes_pyw.resolve())
+
+    # Simuliert Windows-``shutil.which``, das ``os.curdir`` (``.``) auch bei gefiltertem ``path`` voranstellt.
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, path=None: rel_pyw if name.lower() == "pythonw.exe" else None,
+    )
+    assert aufpasser._stabile_pythonw_aus_path() == str(echtes_pyw.resolve())
+
+    # Ohne stabiles Ziel im PATH wird relatives ``.\pythonw.exe`` in Temp verworfen (None).
+    monkeypatch.setenv("PATH", ".")
+    assert aufpasser._stabile_pythonw_aus_path() is None
+
+
+def _uv_cache_und_basis_einrichten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """Richtet eine simulierte ``uv\\cache``-venv mit stabilem ``base_prefix`` ein."""
+    basis = tmp_path / "Python313"
+    basis.mkdir(exist_ok=True)
+    basis_py = basis / "python.exe"
+    basis_pyw = basis / "pythonw.exe"
+    basis_py.write_text("", encoding="utf-8")
+    basis_pyw.write_text("", encoding="utf-8")
+
+    uv_dir = tmp_path / "AppData" / "Local" / "uv" / "cache" / "archive-v0" / "abc123" / "Scripts"
+    uv_dir.mkdir(parents=True, exist_ok=True)
+    uv_py = uv_dir / "python.exe"
+    uv_py.write_text("", encoding="utf-8")
+    (uv_dir / "pythonw.exe").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "executable", str(uv_py))
+    monkeypatch.setattr(sys, "prefix", str(uv_dir.parent))
+    monkeypatch.setattr(sys, "base_prefix", str(basis))
+
+    def ist_uv(p: str | Path) -> bool:
+        return "uv" in str(p).lower() and "cache" in str(p).lower()
+
+    monkeypatch.setattr(starter, "ist_fluechtiges_python", ist_uv)
+    monkeypatch.setattr(aufpasser, "_ist_fluechtiges_python", ist_uv)
+    return basis_py, basis_pyw, uv_py
+
+
+def test_bug3_hausmeister_aufgabe_vermeidet_uv_cache_und_nimmt_base_prefix_pythonw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``hausmeister_aufgabe.aufgabe_einrichten()`` aus ``uv\\cache`` registriert stabiles ``base_prefix\\pythonw.exe``."""
+    _basis_py, basis_pyw, _uv_py = _uv_cache_und_basis_einrichten(tmp_path, monkeypatch)
+    creates: list[list[str]] = []
+
+    def fake_schtasks(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "/Query" in args:
+            return subprocess.CompletedProcess(args, 1, "", "FEHLER: nicht gefunden")
+        if "/Create" in args:
+            creates.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "ERFOLGREICH", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(hausmeister_aufgabe, "_ist_windows", lambda: True)
+    monkeypatch.setattr(hausmeister_aufgabe.subprocess, "run", fake_schtasks)
+    monkeypatch.setattr(hausmeister, "altbestand_festhalten", lambda _o: tmp_path / "altbestand.json")
+    monkeypatch.setattr(hausmeister, "_kandidaten", lambda: [])
+
+    meldung = hausmeister_aufgabe.aufgabe_einrichten()
+    assert "eingerichtet" in meldung, meldung
+    assert len(creates) == 1
+    tr = creates[0][creates[0].index("/TR") + 1]
+    assert tr.startswith(f'"{basis_pyw}" '), tr
+    assert "uv" not in tr.lower(), tr
+
+
+def test_bug3_taktgeber_windows_aufgaben_und_cli_vermeiden_uv_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``taktgeber.windows_aufgaben_einrichten()`` und CLI ``taktgeber-einrichten`` aus ``uv\\cache``
+    registrieren stabiles ``base_prefix\\pythonw.exe`` für Taktgeber UND Aufpasser."""
+    _basis_py, basis_pyw, _uv_py = _uv_cache_und_basis_einrichten(tmp_path, monkeypatch)
+    monkeypatch.setattr(pc_fenster, "am_pc", lambda: True)
+    monkeypatch.setattr(prozessbaum, "ohne_fenster", dict)
+
+    creates: list[tuple[str, str]] = []
+
+    def fake_schtasks(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        tn = args[args.index("/TN") + 1] if "/TN" in args else ""
+        if "/Query" in args:
+            return subprocess.CompletedProcess(args, 1, "", "FEHLER: nicht gefunden")
+        if "/Create" in args:
+            if "/XML" in args:
+                xml_text = Path(args[args.index("/XML") + 1]).read_bytes().decode("utf-16")
+                creates.append((tn, xml_text))
+            else:
+                creates.append((tn, args[args.index("/TR") + 1]))
+            return subprocess.CompletedProcess(args, 0, "ERFOLGREICH", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(taktgeber.subprocess, "run", fake_schtasks)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    text = taktgeber.windows_aufgaben_einrichten(9410, repo)
+    assert "eingerichtet" in text, text
+    assert len(creates) == 2, creates
+    for tn, inhalt in creates:
+        assert str(basis_pyw) in inhalt, f"{tn}: {inhalt}"
+        assert "uv" not in inhalt.lower(), f"{tn}: {inhalt}"
+
+    creates.clear()
+    args = argparse.Namespace(befehl="taktgeber-einrichten", spec=9411, repo_dir=str(repo), trocken=False)
+    rc = taktgeber.cli_lauf(args)
+    ausgabe = capsys.readouterr().out
+    assert rc == 0, ausgabe
+    assert len(creates) == 3, creates  # Anmelden + Takt + Aufpasser
+    namen = {tn for tn, _ in creates}
+    assert aufpasser.WINDOWS_AUFGABE_NAME in namen, namen
+    for tn, inhalt in creates:
+        assert str(basis_pyw) in inhalt, f"{tn}: {inhalt}"
+        assert "uv" not in inhalt.lower(), f"{tn}: {inhalt}"
+
+
+def test_bug3_wecker_windows_cron_einrichten_vermeidet_uv_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``wecker.WindowsWecker.cron_einrichten()`` aus ``uv\\cache`` registriert stabiles ``base_prefix\\pythonw.exe``."""
+    _basis_py, basis_pyw, _uv_py = _uv_cache_und_basis_einrichten(tmp_path, monkeypatch)
+    monkeypatch.setattr(prozessbaum, "ohne_fenster", dict)
+    creates: list[list[str]] = []
+
+    def fake_schtasks(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "/Query" in args:
+            return subprocess.CompletedProcess(args, 1, "", "FEHLER: nicht gefunden")
+        if "/Create" in args:
+            creates.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "ERFOLGREICH", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(wecker.subprocess, "run", fake_schtasks)
+    zustand = tmp_path / "wecker-zustand"
+    kasten = wecker.WindowsWecker(zustand=zustand)
+    meldung = kasten.cron_einrichten(zustand, takt_min=5, trocken=False)
+    assert "eingerichtet" in meldung, meldung
+    assert len(creates) == 1
+    tr = creates[0][creates[0].index("/TR") + 1]
+    assert tr.startswith(f'"{basis_pyw}" '), tr
+    assert "uv" not in tr.lower(), tr
+
+
+def test_bug3_stabiles_windows_python_konsole_fuer_ja_einrichten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``starter.stabiles_windows_python(konsole=True)`` liefert ``python.exe`` (nie ``pythonw.exe``)
+    und ``install.ps1`` nutzt es für ``ja_einrichten --python``."""
+    basis_py, _basis_pyw, _uv_py = _uv_cache_und_basis_einrichten(tmp_path, monkeypatch)
+    gewaehlt = starter.stabiles_windows_python(konsole=True)
+    assert gewaehlt == str(basis_py), gewaehlt
+    assert gewaehlt.lower().endswith("python.exe")
+    assert "pythonw.exe" not in gewaehlt.lower()
+    assert "uv" not in gewaehlt.lower()
+
+    install_text = INSTALL_PS1.read_text(encoding="utf-8-sig")
+    assert "stabiles_windows_python(konsole=True)" in install_text
 
 
 # --- BUG 4: aufpasser.CRON_TAKT = */5 + Umstellung alter */15-Zeilen ---------

@@ -53,7 +53,7 @@ def _ist_windows() -> bool:
     return sys.platform == "win32"
 
 
-def aufgabe_einrichten(*, trocken: bool = False, python: str = sys.executable, uhrzeit: str = "03:30") -> str:
+def aufgabe_einrichten(*, trocken: bool = False, python: str | None = None, uhrzeit: str = "03:30") -> str:
     """Tägliche Aufgabe anlegen oder ersetzen (idempotent); gibt einen Satz für Menschen.
 
     Gleiche Aufgabe (Befehl + Uhrzeit) schon da → nichts tun. Fehlt sie oder weicht
@@ -65,9 +65,10 @@ def aufgabe_einrichten(*, trocken: bool = False, python: str = sys.executable, u
     """
     if not _ist_windows():
         return "Hausmeister-Aufgabe gibt es nur unter Windows — hier nichts eingerichtet (Server: Aufpasser-Cron)."
-    pythonw = Path(python).with_name("pythonw.exe")
+    py = starter.stabiles_windows_python(python)
+    pythonw = Path(py).with_name("pythonw.exe")
     if not pythonw.is_file():
-        raise RuntimeError(f"pythonw.exe fehlt neben {python} — ohne sie öffnet die Aufgabe jede Nacht ein Fenster.")
+        raise RuntimeError(f"pythonw.exe fehlt neben {py} — ohne sie öffnet die Aufgabe jede Nacht ein Fenster.")
     argumente = f'"{_CLI}" ' + " ".join(_LAUF_ARGS)
     if _aufgabe_gleich(_abfrage(), str(pythonw), argumente, uhrzeit):
         return f"Hausmeister-Aufgabe schon eingerichtet (täglich {uhrzeit})."

@@ -65,7 +65,10 @@ python (Join-Path (Join-Path $ziel "to_spawn") "globale_regeln.py") --ziel $Clau
 if ($LASTEXITCODE -ne 0) { throw "Regel-Blöcke nicht geschrieben: $ClaudeMd" }
 # Ja-Sperre (PreToolUse-Hook in settings.json neben der CLAUDE.md) + Befehl `ja` nach bin/ daneben (#531)
 $env:PYTHONPATH = $ziel
-python -m to_spawn.ja_einrichten --claude-dir (Split-Path -Parent $ClaudeMd) --python (Get-Command python).Source --cli (Join-Path $ziel "to_spawn.py")
+$jaPython = (Get-Command python).Source
+$jaPythonStabil = python -c 'from to_spawn import starter; print(starter.stabiles_windows_python(konsole=True))'
+if ($LASTEXITCODE -eq 0 -and $jaPythonStabil) { $jaPython = "$jaPythonStabil".Trim() }
+python -m to_spawn.ja_einrichten --claude-dir (Split-Path -Parent $ClaudeMd) --python $jaPython --cli (Join-Path $ziel "to_spawn.py")
 if ($LASTEXITCODE -ne 0) { throw "Ja-Sperre nicht eingetragen" }
 # Review-Hook (review-hook/ → ~/.claude/hooks/review, #214) + Review-Werkzeug (review/ → ~/.claude/review, #329); Überschreib-Regel in to_spawn/review_hook.py.
 python (Join-Path (Join-Path $ziel "to_spawn") "review_hook.py") --klon $hier  # Klon: nur versionierte Dateien
@@ -177,12 +180,12 @@ function aufseher {
 '@
 $profil = Get-Content $profilPfad -Raw
 if ($null -eq $profil) { $profil = "" }
-if ($profil -match "function aufseher\b") {
-    $aufAst = [System.Management.Automation.Language.Parser]::ParseInput($profil, [ref]$null, [ref]$null)
-    $aufFns = @($aufAst.FindAll({
-        param($n)
-        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "aufseher"
-    }, $false)) | Sort-Object { $_.Extent.StartOffset } -Descending
+$aufAst = [System.Management.Automation.Language.Parser]::ParseInput($profil, [ref]$null, [ref]$null)
+$aufFns = @($aufAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "aufseher"
+}, $false) | Sort-Object { $_.Extent.StartOffset } -Descending)
+if ($aufFns.Count -gt 0) {
     $aufBrauchtUpdate = $false
     foreach ($fnAst in $aufFns) {
         if ($fnAst.Extent.Text -notmatch 'to-spawn\\skripte\\wache\.py') { $aufBrauchtUpdate = $true }
@@ -232,7 +235,7 @@ function leitstand {
 # Schatten-Profil prüfen: $PROFILE.CurrentUserCurrentHost überschreibt $PROFILE.CurrentUserAllHosts.
 # Enthält es veraltete bau/wache/aufseher/sessions-Funktionen ohne Skill-Rückfall, klar warnen (nie fremde Zeilen löschen).
 $schattenProfil = if ($env:TO_SPAWN_SCHATTEN_PROFIL) { $env:TO_SPAWN_SCHATTEN_PROFIL } else { $PROFILE.CurrentUserCurrentHost }
-if ($schattenProfil -and (Test-Path -LiteralPath $schattenProfil)) {
+if ($schattenProfil -and (Test-Path -LiteralPath $schattenProfil -PathType Leaf)) {
     $schattenVoll = (Resolve-Path -LiteralPath $schattenProfil).Path
     $profilVoll = (Resolve-Path -LiteralPath $profilPfad).Path
     if ($schattenVoll -ne $profilVoll) {

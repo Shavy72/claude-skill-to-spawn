@@ -84,7 +84,6 @@ import math
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -1991,57 +1990,18 @@ def windows_aufgabe_argumente(
 
 
 def _ist_fluechtiges_python(pfad: str | Path) -> bool:
-    """True, wenn ``pfad`` in einer virtuellen oder Wegwerf-Umgebung liegt (``uv\\cache``, ``Temp``, ``.venv``)."""
-    teile = [t for t in re.split(r"[\\/]+", str(pfad).strip().lower()) if t]
-    if any(t in (".venv", "venv", "temp", "tmp") for t in teile):
-        return True
-    return any(teile[i] == "uv" and teile[i + 1] == "cache" for i in range(len(teile) - 1))
+    """Alias auf :func:`to_spawn.starter.ist_fluechtiges_python`."""
+    return starter.ist_fluechtiges_python(pfad)
 
 
 def _stabile_pythonw_aus_path() -> str | None:
     """Sucht ``pythonw.exe`` im ``PATH`` außerhalb von Wegwerf-/venv-Ordnern."""
-    fund = shutil.which("pythonw.exe")
-    if fund and not _ist_fluechtiges_python(fund):
-        return fund
-    if fund is None:
-        return None
-    eintraege = [
-        e for e in os.environ.get("PATH", "").split(os.pathsep) if e.strip() and not _ist_fluechtiges_python(e)
-    ]
-    if not eintraege:
-        return None
-    zweiter = shutil.which("pythonw.exe", path=os.pathsep.join(eintraege))
-    if zweiter and not _ist_fluechtiges_python(zweiter):
-        return zweiter
-    return None
+    return starter._stabiles_python_aus_path("pythonw.exe", ist_fluechtig=_ist_fluechtiges_python)
 
 
 def _windows_python(python: str | None = None) -> str:
-    """Stabiler Python-Interpreter für die Windows-Aufgabenplanung (eigene Naht für Tests, #999).
-
-    Vermeidet Wegwerf-/venv-Interpreter (``uv\\cache``, ``Temp``, ``.venv``), wenn ``python``
-    nicht explizit übergeben wurde: prüft zuerst ``sys.base_prefix``, dann ``PATH``, erst
-    zuletzt ``sys.executable``.
-    """
-    if python:
-        return python
-    aktuell = sys.executable
-    in_venv = bool(sys.base_prefix) and sys.prefix != sys.base_prefix
-    if not in_venv and not _ist_fluechtiges_python(aktuell):
-        return aktuell
-    basis = Path(sys.base_prefix) if sys.base_prefix else None
-    if basis is not None and not _ist_fluechtiges_python(basis):
-        basis_pyw = basis / "pythonw.exe"
-        if basis_pyw.is_file():
-            return str(basis_pyw)
-    aus_path = _stabile_pythonw_aus_path()
-    if aus_path:
-        return aus_path
-    if basis is not None and not _ist_fluechtiges_python(basis):
-        basis_py = basis / "python.exe"
-        if basis_py.is_file():
-            return str(basis_py)
-    return aktuell
+    """Stabiler Python-Interpreter für die Windows-Aufgabenplanung (eigene Naht für Tests, #999)."""
+    return starter.stabiles_windows_python(python, _ist_fluechtig=_ist_fluechtiges_python)
 
 
 def windows_aufgabe_pruefen(

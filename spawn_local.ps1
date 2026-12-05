@@ -112,7 +112,7 @@ if (-not $OhneWache) {
     $lsAktiv = $LASTEXITCODE
     $ErrorActionPreference = $eapVorher
     $lsLaeuft = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-        Where-Object { $_.CommandLine -match "leitstand\.py`"? $Spec sitzung" }
+        Where-Object { $_.CommandLine -match ('leitstand\.py["'']?\s+{0}\s+sitzung' -f $Spec) }
     if ($lsAktiv -eq 0 -and -not $lsLaeuft) { $cmds += "leitstand $Spec" }
     elseif ($lsLaeuft) { Write-Host "leitstand $Spec läuft schon — übersprungen" -ForegroundColor Yellow }
 }
