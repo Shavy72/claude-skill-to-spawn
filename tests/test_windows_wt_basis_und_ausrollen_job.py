@@ -1,19 +1,24 @@
-"""Tests für Windows-Worktree-Basis (keine Selbst-Kollision im Hauptrepo) und entkoppeltes ausrollen.py.
+r"""Tests für Windows-Worktree-Basis (keine Selbst-Kollision im Hauptrepo) und entkoppeltes ausrollen.py.
 
-Belegt zwei Live-Funde aus Windows-Probe-Lauf 11C:
+Belegt Live-Funde aus Windows-Probe-Lauf 11C sowie Review-Härtungen H1–H3 und N1–N5:
 1. ``config.worktree_basis_vorgabe`` nutzt unter Windows ``C:/dev/wt/<Repo>`` (symmetrisch zu Linux
-   ``~/wt/<Repo>``), weicht bei Kollision mit dem Repo selbst aus, und ``_worktree_basis_mit_quelle``
-   fängt auch Alt-Fehlkonfigurationen ab, bei denen ``worktree_basis == Hauptrepo`` ist.
-2. ``hausmeister._allgemeine_wt_wurzeln`` schützt ``C:/dev/wt`` als allgemeine Wurzel.
-3. ``probe/gemeinsam/skripte/ausrollen.py`` startet den Hintergrund-Server unter Windows außerhalb
-   eines ``sitzungsjob.gebunden(...)``-Jobs, sodass er Session-Ende und PC-Weckrufe überlebt und
-   HTTP 200 liefert, bis ``--aufraeumen`` ihn restlos beendet.
+   ``~/wt/<Repo>``), funktioniert auch unter simuliertem ``win32`` auf Linux (H1), liefert aus
+   Hauptrepo und Worktree identische Pfade (H2) und weicht bei Selbst-Kollision aus.
+2. ``_worktree_basis_mit_quelle`` fängt sowohl ``worktree_basis == Hauptrepo`` als auch Unterordner
+   im Hauptrepo ab, warnt nur einmal (N4) und fällt sauber erst auf ``BAU_WT_DIR``, dann auf die
+   Vorgabe zurück (H3).
+3. ``_pfad_vergleich`` / ``_ist_gleich_oder_darin`` behandeln ``C:/``, ``\\?\C:\…`` und UNC-Pfade (N1).
+4. ``hausmeister._allgemeine_wt_wurzeln`` schützt ``C:/dev/wt`` und ``C:/dev/wt-ausweich`` (N3).
+5. ``probe/gemeinsam/skripte/ausrollen.py`` startet den Hintergrund-Server unter Windows außerhalb
+   eines aktiven ``sitzungsjob.gebunden(...)``-Jobs, schreibt ``server.log`` und wird sauber abgeräumt.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -33,20 +38,21 @@ def _freier_port() -> int:
         return int(s.getsockname()[1])
 
 
-# --- 1. Worktree-Basis: nie im Hauptrepo -----------------------------------------
+# --- 1. Worktree-Basis: nie im Hauptrepo (H1, H2, H3, N1, N3, N4) ----------------
 
 
-def test_windows_worktree_basis_vorgabe_liegt_unter_c_dev_wt_und_nie_im_repo(
+def test_windows_worktree_basis_vorgabe_liegt_unter_c_dev_wt_auch_aus_git_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Repo unter C:/dev/<name> bekommt C:/dev/wt/<name>, nie das Hauptrepo selbst."""
+    """Repo unter C:/dev/<name> bekommt C:/dev/wt/<name> — auch wenn cwd ein fremdes Git-Repo ist (H1)."""
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.delenv("BAU_WT_DIR", raising=False)
     monkeypatch.delenv("TO_SPAWN_REPO", raising=False)
+    # Simuliere POSIX-cwd in einem Git-Repo (wie in der Linux-CI!)
+    monkeypatch.chdir(WURZEL)
 
     repo = Path("C:/dev/mein-app-repo")
-    vorgabe = config.worktree_basis_vorgabe(repo)
-    assert vorgabe == "C:/dev/wt/mein-app-repo"
+    assert config.worktree_basis_vorgabe(repo) == "C:/dev/wt/mein-app-repo"
     assert config.worktree_pfad(2, repo) == "C:/dev/wt/mein-app-repo/wt-2"
 
     # Selbst wenn ein Repo direkt in C:/dev/wt/<name> läge, weicht die Vorgabe aus
@@ -64,34 +70,87 @@ def test_windows_worktree_basis_vorgabe_liegt_unter_c_dev_wt_und_nie_im_repo(
     assert config.worktree_basis_vorgabe(linux_repo) == "~/wt-ausweich/linux-sonder"
 
 
-def test_explizite_worktree_basis_gleich_hauptrepo_weicht_aus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Alt-Fehlkonfig ``worktree_basis == Hauptrepo`` (wie C:/dev/ft-inbox) wird abgefangen."""
+def test_worktree_aufruf_ergibt_identische_basis_wie_hauptrepo_h2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aufruf aus verknüpftem Worktree ``wt-7`` und aus Hauptrepo liefern dieselbe Basis (H2)."""
+    heim = tmp_path / "heim"
+    heim.mkdir()
+    monkeypatch.setenv("HOME", str(heim))
+    monkeypatch.setenv("USERPROFILE", str(heim))
+    monkeypatch.delenv("BAU_WT_DIR", raising=False)
+    monkeypatch.delenv("TO_SPAWN_REPO", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    # Fall A: Repo liegt selbst in ~/wt/sonder (Ausweichpfad muss auch aus wt-7 identisch sein!)
+    haupt = heim / "wt" / "sonder"
+    (haupt / ".git" / "worktrees" / "wt-7").mkdir(parents=True)
+    wt7 = heim / "wt-ausweich" / "sonder" / "wt-7"
+    wt7.mkdir(parents=True)
+    (wt7 / ".git").write_text(f"gitdir: {(haupt / '.git' / 'worktrees' / 'wt-7').as_posix()}\n", encoding="utf-8")
+
+    assert config.worktree_basis_vorgabe(haupt) == "~/wt-ausweich/sonder"
+    assert config.worktree_basis_vorgabe(wt7) == "~/wt-ausweich/sonder"
+    assert config.worktree_pfad(9, haupt) == config.worktree_pfad(9, wt7)
+
+    # Fall B: Eingecheckte Fehlkonfig worktree_basis == Hauptrepo wirkt auch aus wt-7 heraus!
+    (haupt / ".to-spawn").mkdir(exist_ok=True)
+    (wt7 / ".to-spawn").mkdir(exist_ok=True)
+    konfig = json.dumps({"worktree_basis": haupt.as_posix()})
+    (haupt / ".to-spawn" / "config.json").write_text(konfig, encoding="utf-8")
+    (wt7 / ".to-spawn" / "config.json").write_text(konfig, encoding="utf-8")
+    assert config.worktree_pfad(9, haupt) == config.worktree_pfad(9, wt7)
+    assert not config.worktree_pfad(9, wt7).startswith(haupt.resolve().as_posix() + "/")
+
+
+def test_explizite_worktree_basis_im_hauptrepo_oder_unterordner_faellt_auf_bau_wt_dir_und_warnt_einmal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fehlkonfig == Hauptrepo oder Unterordner fällt erst auf BAU_WT_DIR, sonst Vorgabe, warnt einmal (H3, N4)."""
+    monkeypatch.setattr(config, "_KOLLISION_GEMELDET", set())
     repo = tmp_path / "ft-inbox"
     (repo / ".git").mkdir(parents=True)
     (repo / ".to-spawn").mkdir(parents=True)
+    unterordner = repo / "intern" / "wts"
     (repo / ".to-spawn" / "config.json").write_text(
-        json.dumps({"worktree_basis": repo.as_posix()}),
+        json.dumps({"worktree_basis": unterordner.as_posix()}),
         encoding="utf-8",
     )
-    monkeypatch.delenv("BAU_WT_DIR", raising=False)
     monkeypatch.delenv("TO_SPAWN_REPO", raising=False)
 
-    basis = config.worktree_basis(repo)
-    assert basis.resolve() != repo.resolve()
-    pfad = config.worktree_pfad(5, repo)
-    assert not pfad.startswith(repo.resolve().as_posix() + "/wt-5")
-    assert pfad.endswith("/ft-inbox/wt-5")
+    # 1) Mit BAU_WT_DIR greift BAU_WT_DIR vor der Plattform-Vorgabe (H3)
+    bau_dir = tmp_path / "ext-wts"
+    monkeypatch.setenv("BAU_WT_DIR", bau_dir.as_posix())
+    with caplog.at_level(logging.WARNING, logger="to_spawn.config"):
+        pfad_mit_env = config.worktree_pfad(5, repo)
+        pfad_mit_env_2 = config.worktree_pfad(6, repo)
+    assert pfad_mit_env == f"{bau_dir.as_posix()}/wt-5"
+    assert pfad_mit_env_2 == f"{bau_dir.as_posix()}/wt-6"
+    assert sum(1 for r in caplog.records if "liegt im Hauptrepo" in r.message) == 1
+
+    # 2) Ohne BAU_WT_DIR greift die Plattform-Vorgabe außerhalb des Repos
+    monkeypatch.delenv("BAU_WT_DIR", raising=False)
+    pfad_ohne_env = config.worktree_pfad(5, repo)
+    assert not pfad_ohne_env.startswith(repo.resolve().as_posix() + "/")
+    assert pfad_ohne_env.endswith("/ft-inbox/wt-5")
 
 
-def test_hausmeister_schuetzt_c_dev_wt_als_allgemeine_wurzel() -> None:
-    """``C:/dev/wt`` darf beim Entfernen leerer Repo-Basis-Ordner nie gelöscht werden."""
-    wurzeln = hausmeister._allgemeine_wt_wurzeln(None)
-    ziel = (
-        hausmeister._pfad_schluessel(Path("C:/dev/wt").resolve())
-        if os.name == "nt"
-        else hausmeister._pfad_schluessel(Path("C:/dev/wt"))
-    )
-    assert ziel in wurzeln
+def test_pfad_vergleich_und_ist_gleich_oder_darin_randfaelle_n1() -> None:
+    """Laufwerks-Wurzel C:/, Extended-Length \\\\?\\C:\\… und UNC-Pfade werden konsistent erkannt (N1)."""
+    assert config._ist_gleich_oder_darin(Path("C:/dev/wt/foo"), Path("C:/")) is True
+    assert config._ist_gleich_oder_darin(Path(r"\\?\C:\dev\app\sub"), Path("C:/dev/app")) is True
+    assert config._ist_gleich_oder_darin(Path(r"\\server\share\repo\sub"), Path(r"\\server\share\repo")) is True
+    assert config._ist_gleich_oder_darin(Path(r"\\server\share\repo2"), Path(r"\\server\share\repo")) is False
+
+
+def test_hausmeister_schuetzt_c_dev_wt_und_ausweich_als_allgemeine_wurzeln(tmp_path: Path) -> None:
+    """``C:/dev/wt``, ``C:/dev/wt-ausweich`` und ``heim/wt-ausweich`` sind geschützte Wurzeln (N3)."""
+    wurzeln = hausmeister._allgemeine_wt_wurzeln(tmp_path)
+    for pfad in (Path("C:/dev/wt"), Path("C:/dev/wt-ausweich"), tmp_path / "wt-ausweich"):
+        schluessel = (
+            hausmeister._pfad_schluessel(pfad.resolve()) if os.name == "nt" else hausmeister._pfad_schluessel(pfad)
+        )
+        assert schluessel in wurzeln
 
 
 # --- 2. ausrollen.py überlebt Windows-sitzungsjob (KILL_ON_JOB_CLOSE) ------------
@@ -99,9 +158,7 @@ def test_hausmeister_schuetzt_c_dev_wt_als_allgemeine_wurzel() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-Job-Object-Test")
 def test_ausrollen_staging_ueberlebt_sitzungsjob_unter_windows(tmp_path: Path) -> None:
-    """Staging-Server aus ``ausrollen.py`` überlebt ``sitzungsjob.gebunden(...)`` und wird sauber abgeräumt."""
-    import shutil
-
+    """Staging-Server aus ``ausrollen.py`` überlebt aktiven ``sitzungsjob`` und schreibt ``server.log``."""
     probe = tmp_path / "probe-job"
     shutil.copytree(WURZEL / "probe" / "gemeinsam", probe)
     shutil.copytree(WURZEL / "probe" / "mit-staging", probe, dirs_exist_ok=True)
@@ -115,7 +172,6 @@ def test_ausrollen_staging_ueberlebt_sitzungsjob_unter_windows(tmp_path: Path) -
 
     ausrollen_skript = probe / "skripte" / "ausrollen.py"
     try:
-        # Starte ausrollen.py staging INNERHALB eines echten Windows-sitzungsjobs (KILL_ON_JOB_CLOSE)
         proc = subprocess.Popen(
             [sys.executable, str(ausrollen_skript), "staging"],
             cwd=probe,
@@ -125,16 +181,18 @@ def test_ausrollen_staging_ueberlebt_sitzungsjob_unter_windows(tmp_path: Path) -
             encoding="utf-8",
             errors="replace",
         )
-        with sitzungsjob.gebunden(proc):
-            out, err = proc.communicate(timeout=30)
+        with sitzungsjob.gebunden(proc) as job:
+            assert job.aktiv is True, "Windows-Job-Object muss für echten KILL_ON_JOB_CLOSE-Beweis aktiv sein"
+            out, err = proc.communicate(timeout=45)
         assert proc.returncode == 0, f"ausrollen staging fehlgeschlagen: {out}\n{err}"
 
-        # Job ist jetzt GESCHLOSSEN! Staging-Server muss trotzdem weiter HTTP 200 liefern!
+        # Job ist jetzt GESCHLOSSEN! Staging-Server muss trotzdem weiter HTTP 200 liefern + server.log da!
         with urllib.request.urlopen(f"http://127.0.0.1:{port_stg}/", timeout=5) as resp:
             assert resp.status == 200
             assert "(staging)" in resp.read().decode("utf-8")
         with urllib.request.urlopen(f"http://127.0.0.1:{port_stg}/version", timeout=5) as resp:
             assert resp.status == 200
+        assert (probe / "staging" / "server.log").is_file()
     finally:
         auf = subprocess.run(
             [sys.executable, str(ausrollen_skript), "staging", "--aufraeumen"],

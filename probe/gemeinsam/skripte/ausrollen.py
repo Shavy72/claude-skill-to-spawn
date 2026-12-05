@@ -253,13 +253,24 @@ def aufraeumen(umgebung: str, port: int) -> bool:
     return ok
 
 
-def _starte_windows_entkoppelt(befehl: list[str], ordner: Path) -> int | None:
+_WIN_LOG_WRAPPER = (
+    "import runpy, sys; "
+    "f = open(sys.argv[1], 'a', encoding='utf-8', buffering=1); "
+    "sys.stdout = sys.stderr = f; "
+    "sys.argv = ['app.server', *sys.argv[2:]]; "
+    "runpy.run_module('app.server', run_name='__main__')"
+)
+
+
+def _starte_windows_entkoppelt(server_args: list[str], ordner: Path) -> int | None:
     """Startet den lokalen Probe-Server unter Windows außerhalb eines Session-Jobs (``KILL_ON_JOB_CLOSE``).
 
     Nutzt ``Win32_Process.Create`` über WMI/CIM (ohne Admin-Rechte, ``ShowWindow=0``), sodass
-    der Hintergrund-Server auch das Ende einer Bau-Session oder einen Aufseher-Weckruf überlebt.
-    Übergibt Befehl und Arbeitsordner ausschließlich per Umgebungsvariablen (kein Quoting-Risiko).
+    der Hintergrund-Server auch das Ende einer Bau-Session oder einen Aufseher-Weckruf überlebt
+    und gleichzeitig ``server.log`` befüllt. Befehl und Arbeitsordner gehen nur über
+    Umgebungsvariablen an PowerShell (kein Quoting-Risiko).
     """
+    befehl = [sys.executable, "-c", _WIN_LOG_WRAPPER, str(ordner / "server.log"), *server_args]
     ps_skript = (
         "$ErrorActionPreference = 'Stop'; "
         "$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly; "
@@ -267,7 +278,8 @@ def _starte_windows_entkoppelt(befehl: list[str], ordner: Path) -> int | None:
         "CommandLine = $env:_AUSROLLEN_CMD; "
         "CurrentDirectory = $env:_AUSROLLEN_CWD; "
         "ProcessStartupInformation = $si }; "
-        "if ($r.ReturnValue -ne 0 -or -not $r.ProcessId) { exit 1 }; "
+        "if ($r.ReturnValue -ne 0 -or -not $r.ProcessId) { "
+        "[Console]::Error.WriteLine(('ReturnValue=' + $r.ReturnValue + ' ProcessId=' + $r.ProcessId)); exit 1 }; "
         "Write-Output $r.ProcessId"
     )
     umgebung = {
@@ -285,8 +297,8 @@ def _starte_windows_entkoppelt(befehl: list[str], ordner: Path) -> int | None:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15,
-            creationflags=subprocess.CREATE_NO_WINDOW,  # type: ignore[attr-defined]
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as fehler:
         log.warning("Win32_Process.Create fehlgeschlagen (%s) — Rückfall auf Popen", fehler)
@@ -311,15 +323,16 @@ def ausrollen(umgebung: str, port: int) -> int:
     aufraeumen(umgebung, port)
     ordner = REPO / umgebung
     shutil.copytree(REPO / "app", ordner / "app", ignore=shutil.ignore_patterns("__pycache__"))
-    befehl = [sys.executable, "-m", "app.server", "--port", str(port), "--umgebung", umgebung]
+    server_args = ["--port", str(port), "--umgebung", umgebung]
+    befehl = [sys.executable, "-m", "app.server", *server_args]
     pid: int | None = None
     if os.name == "nt":
-        pid = _starte_windows_entkoppelt(befehl, ordner)
+        pid = _starte_windows_entkoppelt(server_args, ordner)
     if pid is None:
         optionen: dict[str, object] = {}
         if os.name == "nt":
-            optionen["creationflags"] = (
-                subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+            optionen["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
             )
         else:
             optionen["start_new_session"] = True
