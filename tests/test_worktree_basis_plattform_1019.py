@@ -114,7 +114,7 @@ def test_posix_pfad_unter_windows_ignoriert_und_plattform_standard(
         pfad1 = config.worktree_pfad(TICKET, repo)
         pfad2 = config.worktree_pfad(TICKET, repo)
 
-    assert pfad1 == f"C:/dev/FLOWBASE/wt-{TICKET}"
+    assert pfad1 == f"C:/dev/wt/FLOWBASE/wt-{TICKET}"
     assert pfad2 == pfad1
 
     warnungen = [r for r in caplog.records if r.levelno == logging.WARNING and "worktree_basis" in r.getMessage()]

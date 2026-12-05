@@ -8,6 +8,7 @@ Zweig (Standard, erzwungenes msvcrt, O_EXCL-Rückfall).
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 import sys
 import time
@@ -140,11 +141,13 @@ def _kind(zweig: str, datei: Path, rolle: str, warten: float) -> subprocess.Pope
     return subprocess.Popen(
         [sys.executable, "-c", _KIND, zweig, str(datei), rolle, str(warten)],
         cwd=str(WURZEL),
+        env={**os.environ, "PYTHONUTF8": "1"},
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
+        errors="replace",
     )
 
 

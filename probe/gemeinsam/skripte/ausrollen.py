@@ -253,27 +253,87 @@ def aufraeumen(umgebung: str, port: int) -> bool:
     return ok
 
 
+def _starte_windows_entkoppelt(befehl: list[str], ordner: Path) -> int | None:
+    """Startet den lokalen Probe-Server unter Windows außerhalb eines Session-Jobs (``KILL_ON_JOB_CLOSE``).
+
+    Nutzt ``Win32_Process.Create`` über WMI/CIM (ohne Admin-Rechte, ``ShowWindow=0``), sodass
+    der Hintergrund-Server auch das Ende einer Bau-Session oder einen Aufseher-Weckruf überlebt.
+    Übergibt Befehl und Arbeitsordner ausschließlich per Umgebungsvariablen (kein Quoting-Risiko).
+    """
+    ps_skript = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly; "
+        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ "
+        "CommandLine = $env:_AUSROLLEN_CMD; "
+        "CurrentDirectory = $env:_AUSROLLEN_CWD; "
+        "ProcessStartupInformation = $si }; "
+        "if ($r.ReturnValue -ne 0 -or -not $r.ProcessId) { exit 1 }; "
+        "Write-Output $r.ProcessId"
+    )
+    umgebung = {
+        **os.environ,
+        "_AUSROLLEN_CMD": subprocess.list2cmdline(befehl),
+        "_AUSROLLEN_CWD": str(ordner),
+    }
+    try:
+        erg = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_skript],
+            cwd=ordner,
+            env=umgebung,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,  # type: ignore[attr-defined]
+        )
+    except (OSError, subprocess.SubprocessError) as fehler:
+        log.warning("Win32_Process.Create fehlgeschlagen (%s) — Rückfall auf Popen", fehler)
+        return None
+    if erg.returncode != 0:
+        log.warning(
+            "Win32_Process.Create Exit %s (%s) — Rückfall auf Popen",
+            erg.returncode,
+            (erg.stderr or "").strip(),
+        )
+        return None
+    for zeile in reversed((erg.stdout or "").splitlines()):
+        wert = zeile.strip()
+        if wert.isascii() and wert.isdigit():
+            pid = int(wert)
+            if pid > 0:
+                return pid
+    return None
+
+
 def ausrollen(umgebung: str, port: int) -> int:
     aufraeumen(umgebung, port)
     ordner = REPO / umgebung
     shutil.copytree(REPO / "app", ordner / "app", ignore=shutil.ignore_patterns("__pycache__"))
-    optionen: dict[str, object] = {}
+    befehl = [sys.executable, "-m", "app.server", "--port", str(port), "--umgebung", umgebung]
+    pid: int | None = None
     if os.name == "nt":
-        optionen["creationflags"] = (
-            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
-        )
-    else:
-        optionen["start_new_session"] = True
-    with open(ordner / "server.log", "ab") as protokoll:
-        prozess = subprocess.Popen(
-            [sys.executable, "-m", "app.server", "--port", str(port), "--umgebung", umgebung],
-            cwd=ordner,
-            stdin=subprocess.DEVNULL,
-            stdout=protokoll,
-            stderr=subprocess.STDOUT,
-            **optionen,  # type: ignore[arg-type]
-        )
-    (ordner / "server.pid").write_text(str(prozess.pid), encoding="utf-8")
+        pid = _starte_windows_entkoppelt(befehl, ordner)
+    if pid is None:
+        optionen: dict[str, object] = {}
+        if os.name == "nt":
+            optionen["creationflags"] = (
+                subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+            )
+        else:
+            optionen["start_new_session"] = True
+        with open(ordner / "server.log", "ab") as protokoll:
+            prozess = subprocess.Popen(
+                befehl,
+                cwd=ordner,
+                stdin=subprocess.DEVNULL,
+                stdout=protokoll,
+                stderr=subprocess.STDOUT,
+                **optionen,  # type: ignore[arg-type]
+            )
+        pid = prozess.pid
+    (ordner / "server.pid").write_text(str(pid), encoding="utf-8")
     url = f"http://127.0.0.1:{port}/"
     text = _warte(url, erreichbar=True)
     if text is None or f"({umgebung})" not in text:

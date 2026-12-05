@@ -499,16 +499,63 @@ def _pfad_erweitern(pfad: str | Path) -> Path:
             return Path(pfad)
 
 
+def _pfad_vergleich(pfad: Path) -> str:
+    """Normalisierter Vergleichsschlüssel für Gleichheits-/Enthaltensein-Checks (Windows case-insensitive)."""
+    roh = str(pfad)
+    if re.match(r"^[A-Za-z]:[\\/]", roh):
+        # Windows-Laufwerkspfad auch unter simuliertem win32 auf Linux nicht per POSIX-resolve() mit cwd verketten
+        if os.name == "nt":
+            try:
+                roh = str(pfad.resolve())
+            except OSError:
+                pass
+        teile: list[str] = []
+        norm = roh.replace("\\", "/")
+        laufwerk, rest = norm[:2].lower(), norm[2:]
+        for teil in rest.split("/"):
+            if not teil or teil == ".":
+                continue
+            if teil == ".." and teile:
+                teile.pop()
+            elif teil != "..":
+                teile.append(teil.lower())
+        return f"{laufwerk}/" + "/".join(teile)
+    try:
+        aufgeloest = pfad.resolve()
+    except OSError:
+        aufgeloest = pfad
+    text = str(aufgeloest).replace("\\", "/").rstrip("/")
+    return text.lower() if sys.platform == "win32" else text
+
+
+def _ist_gleich_oder_darin(kandidat: Path, wurzel: Path) -> bool:
+    """``True``, wenn ``kandidat`` gleich ``wurzel`` ist oder unterhalb von ``wurzel`` liegt."""
+    k = _pfad_vergleich(kandidat)
+    w = _pfad_vergleich(wurzel)
+    return bool(k and w) and (k == w or k.startswith(w + "/"))
+
+
 def _worktree_basis_mit_quelle(repo: Path | None = None) -> tuple[Path, bool]:
     """``(basis_pfad, explizit)`` — einzige 3-Stufen-Regel für :func:`worktree_basis` und :func:`worktree_pfad`."""
     if repo is None and os.environ.get("TO_SPAWN_REPO"):
         repo = _pfad_erweitern(os.environ["TO_SPAWN_REPO"])
+    eigen = repo or Path.cwd()
     basis = worktree_basis_fuer(lade(repo))
     if basis:
-        return _pfad_erweitern(basis), True
+        basis_pfad = _pfad_erweitern(basis)
+        if _pfad_vergleich(basis_pfad) == _pfad_vergleich(repo_wurzel(eigen)):
+            ersatz = _pfad_erweitern(worktree_basis_vorgabe(eigen))
+            log.warning(
+                "worktree_basis %s ist identisch mit dem Hauptrepo %s — weiche auf %s aus",
+                basis_pfad,
+                eigen,
+                ersatz,
+            )
+            return ersatz, False
+        return basis_pfad, True
     if os.environ.get("BAU_WT_DIR"):
         return _pfad_erweitern(os.environ["BAU_WT_DIR"]), True
-    return _pfad_erweitern(worktree_basis_vorgabe(repo or Path.cwd())), False
+    return _pfad_erweitern(worktree_basis_vorgabe(eigen)), False
 
 
 def worktree_basis(repo: Path | None = None) -> Path:
@@ -663,9 +710,13 @@ def worktree_fremd(ticket: str | int, repo: Path | None = None) -> str | None:
 
 def worktree_basis_vorgabe(repo: Path) -> str:
     """Startwert für ``worktree_basis`` beim Anlegen der Konfig: ``~/wt/<Repo-Name>``
-    (Windows ``C:/dev/<Repo-Name>``) — nur ein Vorschlag, die Datei darf ihn ändern."""
-    name = hauptrepo_name(repo_wurzel(repo))
-    return f"C:/dev/{name}" if sys.platform == "win32" else f"~/wt/{name}"
+    (Windows ``C:/dev/wt/<Repo-Name>``) — immer außerhalb des Repos (auch bei ``C:/dev/<Repo>``)."""
+    wurzel = repo_wurzel(repo)
+    name = hauptrepo_name(wurzel)
+    vorgabe = f"C:/dev/wt/{name}" if sys.platform == "win32" else f"~/wt/{name}"
+    if _ist_gleich_oder_darin(_pfad_erweitern(vorgabe), wurzel):
+        return f"C:/dev/wt-ausweich/{name}" if sys.platform == "win32" else f"~/wt-ausweich/{name}"
+    return vorgabe
 
 
 def hauptrepo_name(wurzel: Path) -> str:

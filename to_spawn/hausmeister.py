@@ -5333,6 +5333,7 @@ def _allgemeine_wt_wurzeln(heim: Path | None) -> set[str]:
     if heim is not None:
         _hinzu(heim / "wt")
     _hinzu(Path("C:/dev"))
+    _hinzu(Path("C:/dev/wt"))
     bau_wt = os.environ.get("BAU_WT_DIR", "").strip()
     if bau_wt:
         try:
