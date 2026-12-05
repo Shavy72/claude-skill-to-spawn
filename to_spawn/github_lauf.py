@@ -15,7 +15,7 @@ Exit-Codes:
 
 Aufruf::
 
-    python -m to_spawn.github_lauf --workflow pruef.yml [--teile K] [--frist-min N]
+    python -m to_spawn.github_lauf --workflow pruef.yml [--teile K] [--frist-min N] [--intervall S]
 """
 
 from __future__ import annotations
@@ -44,6 +44,8 @@ EXIT_GATE_FEHLER = 75
 STANDARD_WORKFLOW = "pruef.yml"
 STANDARD_TEILE = 2
 STANDARD_FRIST_MIN = 20.0
+#: Abfrage-Takt für ``gh run watch --interval`` in Sekunden (gh-Standard 3 s verbraucht ~2000 API-Aufrufe/Lauf).
+STANDARD_WATCH_INTERVALL_S = 30
 #: Standard-Befehl für ``ort_wahl.github_befehl`` bei neu eingerichteten Python-Repos (#1022).
 STANDARD_GITHUB_BEFEHL = f"python -m to_spawn.github_lauf --workflow {STANDARD_WORKFLOW}"
 
@@ -279,6 +281,7 @@ def starten(
     workflow: str = STANDARD_WORKFLOW,
     teile: int = STANDARD_TEILE,
     frist_min: float = STANDARD_FRIST_MIN,
+    watch_intervall_s: int = STANDARD_WATCH_INTERVALL_S,
     git_lauf: BefehlLauf = _git_ausfuehren,
     gh_lauf: BefehlLauf = _gh_ausfuehren,
     schlafen: Callable[[float], object] = time.sleep,
@@ -290,6 +293,9 @@ def starten(
         return EXIT_GATE_FEHLER
     if frist_min <= 0:
         ausgabe.write(f"github_lauf: --frist-min muss > 0 sein (erhalten: {frist_min})\n")
+        return EXIT_GATE_FEHLER
+    if isinstance(watch_intervall_s, bool) or watch_intervall_s < 1:
+        ausgabe.write(f"github_lauf: --intervall muss >= 1 sein (erhalten: {watch_intervall_s})\n")
         return EXIT_GATE_FEHLER
 
     ende = time.monotonic() + frist_min * 60.0
@@ -371,7 +377,11 @@ def starten(
             ausgabe.write(f"github_lauf: Frist ({frist_min:g} min) überschritten (Lauf {lauf_id})\n")
             return EXIT_GATE_FEHLER
 
-        code, stdout, stderr = gh_lauf(["run", "watch", str(lauf_id), "--exit-status"], repo, rest)
+        code, stdout, stderr = gh_lauf(
+            ["run", "watch", str(lauf_id), "--interval", str(watch_intervall_s), "--exit-status"],
+            repo,
+            rest,
+        )
         if code == 0:
             ausgabe.write(f"github_lauf: Lauf {lauf_id} ({workflow}, {sha[:7]}) grün\n")
             return EXIT_GRUEN
@@ -431,6 +441,12 @@ def _parser() -> argparse.ArgumentParser:
         default=STANDARD_FRIST_MIN,
         help=f"Maximale Laufzeit in Minuten (Standard: {STANDARD_FRIST_MIN:g})",
     )
+    parser.add_argument(
+        "--intervall",
+        type=int,
+        default=STANDARD_WATCH_INTERVALL_S,
+        help=f"Abfrage-Takt für gh run watch in Sekunden (Standard: {STANDARD_WATCH_INTERVALL_S})",
+    )
     parser.add_argument("--repo", type=Path, default=Path("."), help="Repo-Ordner (Standard: aktueller Ordner)")
     return parser
 
@@ -443,6 +459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         workflow=args.workflow,
         teile=args.teile,
         frist_min=args.frist_min,
+        watch_intervall_s=args.intervall,
     )
 
 

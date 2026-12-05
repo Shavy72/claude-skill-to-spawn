@@ -298,6 +298,112 @@ def test_github_lauf_frist_ueberschritten_gibt_gate_exit_und_raeumt_auf(tmp_path
     assert any(erwarteter_zweig in a for a in geloescht)
 
 
+def test_github_lauf_watch_nutzt_standard_intervall_30s(tmp_path: Path) -> None:
+    repo = _python_repo(tmp_path / "repo-intervall-default")
+    sha = _git(repo, "rev-parse", "HEAD")
+    watch_aufrufe: list[list[str]] = []
+
+    def git_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        if args[:2] == ["rev-parse", "HEAD"]:
+            return 0, sha + "\n", ""
+        return 0, "", ""
+
+    gestartet = False
+
+    def gh_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        nonlocal gestartet
+        if args[:2] == ["workflow", "run"]:
+            gestartet = True
+            return 0, "", ""
+        if args[:2] == ["run", "list"]:
+            daten = [{"databaseId": 98765, "headSha": sha, "status": "in_progress"}] if gestartet else []
+            return 0, json.dumps(daten), ""
+        if args[:2] == ["run", "watch"]:
+            watch_aufrufe.append(list(args))
+            return 0, "✓ test\n", ""
+        return 0, "", ""
+
+    ausgabe = io.StringIO()
+    code = github_lauf.starten(
+        repo,
+        workflow="pruef.yml",
+        teile=2,
+        frist_min=5.0,
+        git_lauf=git_attrappe,
+        gh_lauf=gh_attrappe,
+        schlafen=lambda _: None,
+        ausgabe=ausgabe,
+    )
+
+    assert code == 0, ausgabe.getvalue()
+    assert github_lauf.STANDARD_WATCH_INTERVALL_S == 30
+    assert watch_aufrufe == [["run", "watch", "98765", "--interval", "30", "--exit-status"]]
+
+
+def test_github_lauf_watch_intervall_ueberschreibbar_und_ungueltig_abgewiesen(tmp_path: Path) -> None:
+    repo = _python_repo(tmp_path / "repo-intervall-custom")
+    sha = _git(repo, "rev-parse", "HEAD")
+    watch_aufrufe: list[list[str]] = []
+
+    def git_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        if args[:2] == ["rev-parse", "HEAD"]:
+            return 0, sha + "\n", ""
+        return 0, "", ""
+
+    gestartet = False
+
+    def gh_attrappe(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        nonlocal gestartet
+        if args[:2] == ["workflow", "run"]:
+            gestartet = True
+            return 0, "", ""
+        if args[:2] == ["run", "list"]:
+            daten = [{"databaseId": 321, "headSha": sha, "status": "in_progress"}] if gestartet else []
+            return 0, json.dumps(daten), ""
+        if args[:2] == ["run", "watch"]:
+            watch_aufrufe.append(list(args))
+            return 0, "✓ test\n", ""
+        return 0, "", ""
+
+    ausgabe = io.StringIO()
+    code = github_lauf.starten(
+        repo,
+        workflow="pruef.yml",
+        teile=1,
+        frist_min=5.0,
+        watch_intervall_s=15,
+        git_lauf=git_attrappe,
+        gh_lauf=gh_attrappe,
+        schlafen=lambda _: None,
+        ausgabe=ausgabe,
+    )
+    assert code == 0, ausgabe.getvalue()
+    assert watch_aufrufe == [["run", "watch", "321", "--interval", "15", "--exit-status"]]
+
+    parser_args = github_lauf._parser().parse_args(["--intervall", "45"])
+    assert parser_args.intervall == 45
+    assert github_lauf._parser().parse_args([]).intervall == 30
+
+    aufgerufen: list[str] = []
+
+    def nie_aufrufen(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]:
+        aufgerufen.append(" ".join(args))
+        return 0, "", ""
+
+    for ungueltig in (0, -5, True):
+        err_out = io.StringIO()
+        rc = github_lauf.starten(
+            repo,
+            watch_intervall_s=ungueltig,  # type: ignore[arg-type]
+            git_lauf=nie_aufrufen,
+            gh_lauf=nie_aufrufen,
+            ausgabe=err_out,
+        )
+        assert rc == github_lauf.EXIT_GATE_FEHLER
+        assert "--intervall" in err_out.getvalue()
+    assert aufgerufen == []
+
+
 # --- 2. leiter.eigener_befehl: Gate-Exit → GATE_FEHLER statt ROT ---
 
 
