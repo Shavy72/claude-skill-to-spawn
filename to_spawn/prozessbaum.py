@@ -1891,6 +1891,88 @@ def ist_direktes_skript_ziel(zeile: str, skript_name: str, *, windows: bool = Tr
     return _dateiname(kopf.programm_pfad, windows=windows) == ziel or _dateiname(kopf.skript, windows=windows) == ziel
 
 
+_WACHE_NICHT_LAUF_FLAGS = frozenset({"-h", "--help", "--version", "--dry-run", "--print-prompt", "--abloesen"})
+_WACHE_WERT_FLAGS = frozenset({"--repo", "--model", "--takt", "--resume"})
+_LEITSTAND_NICHT_LAUF_FLAGS = frozenset({"-h", "--help", "--version", "--probe"})
+_LEITSTAND_WERT_FLAGS = frozenset({"--repo"})
+
+
+def _spec_aus_skript_tokens(tokens: Sequence[str], skript: str) -> int | None:
+    """Liest die Spec-Nummer aus zerlegten Argumenten eines direkten ``wache.py``-/``leitstand.py``-Tab-Laufs."""
+    if not tokens:
+        return None
+    if programm_name(tokens[0], windows=True) in SHELL_WRAPPER_NAMEN:
+        return None
+    kopf = befehlskopf_aus_argv(tokens, windows=True)
+    if kopf.ist_shell_wrapper:
+        return None
+    ziel = skript.lower()
+    if _dateiname(kopf.programm_pfad, windows=True) != ziel and _dateiname(kopf.skript, windows=True) != ziel:
+        return None
+    skript_ziel = kopf.skript or kopf.programm_pfad
+    idx = _launcher_skript_index(tokens, skript_ziel)
+    args = tokens[idx + 1 :]
+    if ziel == "wache.py":
+        nicht_lauf, wert_flags = _WACHE_NICHT_LAUF_FLAGS, _WACHE_WERT_FLAGS
+    else:
+        nicht_lauf, wert_flags = _LEITSTAND_NICHT_LAUF_FLAGS, _LEITSTAND_WERT_FLAGS
+    positionen: list[str] = []
+    i = 0
+    ende_optionen = False
+    while i < len(args):
+        tok = args[i]
+        if not ende_optionen:
+            if tok == "--":
+                ende_optionen = True
+                i += 1
+                continue
+            low = tok.lower()
+            basis = low.split("=", 1)[0]
+            if basis in nicht_lauf:
+                return None
+            if low in wert_flags:
+                i += 2
+                continue
+            if "=" in low and basis in wert_flags:
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+        positionen.append(tok)
+        i += 1
+    if not positionen or not (positionen[0].isascii() and positionen[0].isdigit()):
+        return None
+    if ziel == "leitstand.py" and (len(positionen) < 2 or positionen[1].lower() != "sitzung"):
+        return None
+    return int(positionen[0])
+
+
+def spec_skript_nummer(zeile: str, skript: str) -> int | None:
+    """Spec-Nummer aus direktem ``wache.py``-/``leitstand.py``-Tab-Ausführungskopf; sonst ``None``."""
+    if not zeile or not zeile.strip() or ist_wrapper_zeile(zeile):
+        return None
+    if not ist_direktes_skript_ziel(zeile, skript, windows=True):
+        return None
+    tokens = [tok for tok, _, _ in _tokens_mit_spannen(zeile, windows_erst_pfad=True)]
+    return _spec_aus_skript_tokens(tokens, skript)
+
+
+def tab_shell_passt_zu_spec(zeile: str, skript: str, spec: int) -> bool:
+    """True, wenn ``zeile`` eine Windows-Tab-Shell (``pwsh``/``powershell``) genau dieses Spec-Skripts ist."""
+    if not zeile or not zeile.strip():
+        return False
+    kopf = befehlskopf(zeile, windows=True)
+    if not kopf.ist_shell_wrapper or kopf.programm.lower() not in TAB_SHELL_NAMEN:
+        return False
+    innen = _entpacke_wrapper_text(kopf.wrapper_befehl)
+    for seg in _shell_segmente(innen, ps_quotes=True):
+        tokens = _segment_tokens(seg, ps_quotes=True)
+        if _spec_aus_skript_tokens(tokens, skript) == spec:
+            return True
+    return False
+
+
 def _ist_direktes_bau_ziel(kopf: BefehlsKopf, *, windows: bool) -> bool:
     if kopf.ist_shell_wrapper:
         return False

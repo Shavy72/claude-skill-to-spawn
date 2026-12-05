@@ -3441,13 +3441,23 @@ def _spec_ende_aufraeumen(repo: Path, spec: int) -> list[str]:
 
 def _spec_fenster_wegraeumen(repo: Path, spec: int) -> None:
     """Fenster der geschlossenen Spec wegräumen; Fehler nur loggen (Takt bleibt grün)."""
-    from to_spawn import tmux_aufruf  # spät: tmux_aufruf importiert capo
+    from to_spawn import pc_fenster, starter, tmux_aufruf  # spät: tmux_aufruf importiert capo
 
     try:
         tmux_aufruf.spec_session_schliessen(repo, spec)
+    except starter.StartGesperrt:
+        raise
     except Exception as fehler:  # der Takt endet nie rot am Aufräumen
         log.exception("Fenster der Spec #%s nicht geschlossen", spec)
         _werkzeug_fehler("capo.spec_fenster", "Spec-Fenster schließen: unerwarteter Fehler", fehler, spec=spec)
+    if pc_fenster.am_pc():
+        try:
+            pc_fenster.spec_tabs_schliessen(repo, spec)
+        except starter.StartGesperrt:
+            raise
+        except Exception as fehler:  # der Takt endet nie rot am Aufräumen
+            log.exception("PC-Spec-Tabs der Spec #%s nicht geschlossen", spec)
+            _werkzeug_fehler("capo.spec_tabs", "PC-Spec-Tabs schließen: unerwarteter Fehler", fehler, spec=spec)
 
 
 #: Ganzes Wort „passt“ (Groß/klein egal) — Abnahme-Freigabe des Menschen (#924).
