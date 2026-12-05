@@ -480,6 +480,8 @@ def _spec_aus_skript_tokens(tokens: Sequence[str], skript: str) -> int | None:
     """Liest die Spec-Nummer aus zerlegten Argumenten eines direkten ``wache.py``-/``leitstand.py``-Tab-Laufs."""
     if not tokens:
         return None
+    if prozessbaum.programm_name(tokens[0], windows=True) in prozessbaum.SHELL_WRAPPER_NAMEN:
+        return None
     kopf = prozessbaum.befehlskopf_aus_argv(tokens, windows=True)
     if kopf.ist_shell_wrapper:
         return None
@@ -782,7 +784,7 @@ def spec_tabs_schliessen(
             geschlossen.append(pid)
     if eigene_ziele:
         if verzoegert_fn(eigene_ziele, verzoegerung_s):
-            geschlossen.extend(pid for pid, _ in eigene_ziele)
+            geschlossen.extend(pid for pid, ft in eigene_ziele if pid > 0 and ft > 0)
     if geschlossen:
         log.info("PC-Spec-Tabs #%d (%s) geschlossen/geplant: %s", spec_nr, repo, geschlossen)
     return tuple(geschlossen)

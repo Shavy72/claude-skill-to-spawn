@@ -187,6 +187,23 @@ def test_spec_tabs_schliessen_schuetzt_geteilte_shell_mit_fremdem_nebenkind(tmp_
     )
     assert sofort == [701]
 
+    # Auch cmd.exe /k darf als Shell-Wrapper nicht direkt beendet werden, wenn ein fremdes Neben-Kind läuft (R2 H1)
+    prozesse_cmd: dict[int, tuple[int, str, int]] = {
+        710: (1, f'cmd.exe /k python C:\\skill\\skripte\\wache.py 5 --repo "{r}"', 71000),
+        711: (710, f'C:\\Python313\\python.exe C:\\skill\\skripte\\wache.py 5 --repo "{r}"', 71010),
+        712: (710, "notepad.exe wichtig.txt", 71020),
+    }
+    sofort_cmd: list[int] = []
+    pc_fenster.spec_tabs_schliessen(
+        repo,
+        5,
+        prozesse=prozesse_cmd,
+        eigene={9999},
+        beenden=_merker(sofort_cmd),
+        verzoegert_beenden=lambda *_a: True,
+    )
+    assert sofort_cmd == [711]
+
 
 def test_spec_tabs_schliessen_token_parser_repo_vor_spec_und_ohne_slash(tmp_path: Path) -> None:
     """Option ``--repo`` vor ``<S>``, pfadloser Aufruf und böswilliger ``--repo``-Wert werden exakt geparst (H2)."""
