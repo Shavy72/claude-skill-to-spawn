@@ -158,16 +158,28 @@ def wartet_auf_live(ticket: Mapping[str, Any], *, live_freigegeben: bool) -> boo
     return _staging_fertig(ticket) and not live_freigegeben
 
 
-def lesen(ticket: int | str, cwd: Path | None = None, *, mit_claim: bool = False) -> dict[str, Any] | None:
+def lesen(
+    ticket: int | str,
+    cwd: Path | None = None,
+    *,
+    mit_claim: bool = False,
+    gh_repo: str = "",
+) -> dict[str, Any] | None:
     """Ein Ticket mit allen Feldern holen, die die Fragen brauchen (``mit_claim``: dazu ``assignees``).
 
+    Ist ``gh_repo`` (``owner/name``) gesetzt, wird ``--repo <gh_repo>`` explizit an ``gh``
+    durchgereicht, sodass Abfragen unabhängig vom lokalen Git-Remote das richtige Repo lesen.
     ``None`` bei Fehler oder Zeitüberschreitung — der Aufrufer entscheidet dann
     vorsichtig (nichts starten, nichts wegwerfen).
     """
     from to_spawn import gh  # spät: gh fragt seinerseits diesen Baustein
 
+    befehl = ["issue", "view", str(ticket)]
+    if gh_repo:
+        befehl.extend(["--repo", gh_repo])
+    befehl.extend(["--json", _FELDER_CLAIM if mit_claim else _FELDER])
     daten = gh.json_lauf(
-        ["issue", "view", str(ticket), "--json", _FELDER_CLAIM if mit_claim else _FELDER],
+        befehl,
         cwd=cwd,
         timeout=gh.ticket_stand_timeout(),
     )

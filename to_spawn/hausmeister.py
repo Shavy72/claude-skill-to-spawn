@@ -5089,8 +5089,8 @@ class SpecAufraeumErgebnis:
     staging_aufgeraeumt: bool = False
     staging_aufraeumen_befehl: str = ""
     basis_ordner_entfernt: tuple[Path, ...] = ()
-    spuren_entfernt: tuple[Path, ...] = ()
     trocken: bool = False
+    spuren_entfernt: tuple[Path, ...] = ()
 
 
 def spec_aufraeumen_zeile(spec: int, erg: SpecAufraeumErgebnis) -> str:
@@ -5530,23 +5530,42 @@ def _worktree_gehoert_zu_spec(eintrag: _WorktreeEintrag, erlaubte_nummern: set[i
 
 
 def _spec_spuren_kandidaten(haupt: Path, spec: int, erlaubte_nummern: set[int] | None) -> list[Path]:
-    """Lokale ``.to-spawn``-Laufzeitspuren genau für ``spec`` (nie Config/Stand, nie fremde Specs)."""
+    """Lokale ``.to-spawn``-Laufzeitspuren genau für ``spec`` (nie Config/Stand, nie fremde Specs).
+
+    Weist Symlinks und Windows-NTFS-Junctions auf ``.to-spawn`` bzw. ``.to-spawn/sessions``
+    strikt ab und dedupliziert über den unaufgelösten Pfad, damit ein Geschwister-Symlink
+    keine echte Spurdatei verdeckt.
+    """
     from to_spawn import auswahl, sessions_datei  # spät: verhindert Top-Level-Kante
 
     lokal = haupt / ".to-spawn"
+    try:
+        if not lokal.is_dir() or lokal.is_symlink() or werkzeug._ist_junction(lokal):
+            return []
+    except OSError:
+        return []
+
     kandidaten: list[Path] = [
         lokal / f"wache_{spec}.log",
         lokal / f"fenster_wache_{spec}.log",
+        lokal / f"wecker-{spec}.json",
         auswahl.pfad(haupt, spec),
-        sessions_datei.pfad(haupt, f"wache-{spec}"),
     ]
-    if erlaubte_nummern is not None:
-        for nr in sorted(erlaubte_nummern):
-            kandidaten.append(sessions_datei.pfad(haupt, str(nr)))
+    sitzungen = lokal / "sessions"
+    try:
+        sitzungen_sicher = sitzungen.is_dir() and not (sitzungen.is_symlink() or werkzeug._ist_junction(sitzungen))
+    except OSError:
+        sitzungen_sicher = False
+    if sitzungen_sicher:
+        kandidaten.append(sessions_datei.pfad(haupt, f"wache-{spec}"))
+        if erlaubte_nummern is not None:
+            for nr in sorted(erlaubte_nummern):
+                kandidaten.append(sessions_datei.pfad(haupt, str(nr)))
+
     vorhanden: list[Path] = []
     gesehen: set[str] = set()
     for pfad in kandidaten:
-        schluessel = _pfad_schluessel(pfad)
+        schluessel = os.path.normcase(os.path.abspath(str(pfad)))
         if schluessel in gesehen:
             continue
         gesehen.add(schluessel)
@@ -5846,8 +5865,8 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         staging_aufgeraeumt=staging_aufgeraeumt,
         staging_aufraeumen_befehl=staging_befehl,
         basis_ordner_entfernt=basis_weg,
-        spuren_entfernt=tuple(spuren_weg),
         trocken=not loeschen,
+        spuren_entfernt=tuple(spuren_weg),
     )
 
 

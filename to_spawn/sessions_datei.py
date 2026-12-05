@@ -66,12 +66,30 @@ def lesen(repo: Path, name: str) -> dict | None:
 
 
 def loeschen(repo: Path, name: str) -> bool:
-    """Entfernt ``<repo>/.to-spawn/sessions/<name>.json``, falls vorhanden."""
+    """Entfernt ``<repo>/.to-spawn/sessions/<name>.json``, falls sicher vorhanden.
+
+    Weist Symlinks/NTFS-Junctions auf ``.to-spawn`` bzw. ``.to-spawn/sessions`` sowie
+    Verzeichnisse/Verzeichnis-Symlinks ab und schluckt ``OSError`` wie ``lesen``/``schreiben``
+    mit Warnung (``False``).
+    """
+    from to_spawn import werkzeug  # spät: verhindert unnötige Top-Level-Kante
+
     datei = pfad(repo, name)
-    if not (datei.is_symlink() or datei.is_file()):
-        return False
+    lokal = repo / ".to-spawn"
+    sitzungen = lokal / "sessions"
     try:
-        datei.unlink(missing_ok=True)
+        for eltern in (lokal, sitzungen):
+            if eltern.is_symlink() or werkzeug._ist_junction(eltern):
+                log.warning("Sessions-Ordner %s ist Symlink/Junction — %s nicht gelöscht", eltern, datei)
+                return False
+        if datei.is_dir():
+            log.warning("Sessions-Ziel %s ist Verzeichnis — nicht gelöscht", datei)
+            return False
+        if not (datei.is_symlink() or datei.is_file()):
+            return False
+        datei.unlink()
+    except FileNotFoundError:
+        return False
     except OSError as fehler:
         log.warning("Sessions-Datei %s nicht gelöscht: %s", datei, fehler)
         return False
