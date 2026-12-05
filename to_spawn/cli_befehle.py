@@ -438,12 +438,14 @@ def _spec_schliessen(args: argparse.Namespace) -> int:
             tmux_aufruf.spec_session_schliessen(repo, args.spec)
         except (OSError, RuntimeError, tmux_aufruf.TmuxFehler) as fehler:
             log.warning("Spec-Fenster nach spec-schliessen #%s nicht geschlossen: %s", args.spec, fehler)
-        from to_spawn import pc_fenster
+        from to_spawn import pc_fenster, starter
 
         if pc_fenster.am_pc():
             try:
                 pc_fenster.spec_tabs_schliessen(repo, args.spec)
-            except (OSError, RuntimeError) as fehler:
+            except starter.StartGesperrt:
+                raise
+            except (OSError, RuntimeError, ValueError) as fehler:
                 log.warning("PC-Spec-Tabs nach spec-schliessen #%s nicht geschlossen: %s", args.spec, fehler)
     return 0 if ergebnis.ok else 1
 
