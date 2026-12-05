@@ -612,12 +612,21 @@ def main() -> int:
         metavar="HANDOFF",
         help="aus dem laufenden Aufseher: Session beenden, Nachfolge-Aufseher mit diesem Handoff starten",
     )
+    ap.add_argument(
+        "--repo",
+        default=None,
+        metavar="PFAD",
+        help="Repo-Ordner ausdrücklich vorgeben (Vorrang vor TO_SPAWN_REPO und aktuellem Ordner)",
+    )
     a = ap.parse_args()
+    global REPO, REPO_ORDNER
+    repo_arg = (a.repo or "").strip()
+    if repo_arg:
+        REPO_ORDNER = Path(repo_arg).expanduser().resolve()
     if a.abloesen:
         return abloesung_anlegen(a.abloesen)
     logging_einrichten(REPO_ORDNER, a.spec, a.dry_run or a.print_prompt)
     # GitHub-Slug verbindlich (#257 F5): kein GitHub-Origin → Exit 2 mit Grund, kein Rückfall.
-    global REPO
     REPO = repo_slug_oder_abbruch()
     if not a.dry_run:  # Probelauf ohne Seiteneffekte (#205)
         config.sicherstellen(REPO_ORDNER)
@@ -631,7 +640,7 @@ def main() -> int:
         return 0
     # Startklar-Prüfung (#450): venv, Schlüssel, Werkzeuge vor dem Aufseher-Start;
     # nicht beim Probelauf und nicht beim Fortsetzen durch den Aufpasser (--resume).
-    ordner = start_ordner()  # vor dem Entfernen von TO_SPAWN_REPO unten (#542)
+    ordner = REPO_ORDNER if repo_arg else start_ordner()  # vor dem Entfernen von TO_SPAWN_REPO unten (#542)
     if not a.dry_run and not a.resume:
         startklar_code = startklar.gate(ordner, a.spec)  # Ordner wie fahre(cwd=…) (#450 F1)
         if startklar_code:

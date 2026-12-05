@@ -407,10 +407,12 @@ except subprocess.TimeoutExpired:
     kind_offen_datei = tmp_path / "kind_99702.pid"
     proc_zu = subprocess.Popen(
         [sys.executable, str(bau_attrappe), "99701", str(kind_zu_datei)],
+        cwd=tmp_path,
         **prozessbaum.fensterlos(),
     )
     proc_offen = subprocess.Popen(
         [sys.executable, str(bau_attrappe), "99702", str(kind_offen_datei)],
+        cwd=tmp_path,
         **prozessbaum.fensterlos(),
     )
     kind_zu_pid = 0

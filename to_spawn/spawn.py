@@ -278,7 +278,8 @@ def wt_tab_befehl(repo: Path, ticket: int, auftrag: str, *schalter: str) -> list
     """
     skript = capo._bau_skript(repo)
     skript_q = str(skript).replace("'", "''")
-    innen = f"python '{skript_q}' {ticket} --sofort"
+    repo_q = str(repo).replace("'", "''")
+    innen = f"python '{skript_q}' {ticket} --sofort --repo '{repo_q}'"
     if auftrag:
         # wt trennt Tabs an ';' — der Auftrag darf keins enthalten; ' für pwsh verdoppeln.
         innen += " --auftrag '" + auftrag.replace(";", ",").replace("'", "''") + "'"

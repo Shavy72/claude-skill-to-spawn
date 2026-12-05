@@ -20,6 +20,7 @@ import ctypes
 import functools
 import itertools
 import logging
+import ntpath
 import os
 import re
 import signal
@@ -30,7 +31,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, NamedTuple
 
 try:
@@ -553,8 +554,640 @@ SHELL_WRAPPER_NAMEN = frozenset({"pwsh", "powershell", "cmd", *("sh", "bash", "d
 TAB_SHELL_NAMEN = frozenset({"pwsh", "powershell"})
 #: Prozesse, die ein Windows-Tab-``pwsh`` neben ``bau.py``/``wache.py`` tragen darf (#782).
 TAB_BEIWERK = ("conhost.exe", "openconsole.exe")
-_BAU_SKRIPT_TICKET_RE = re.compile(r"(?:^|[\s\"'/\\])bau\.py[\"']?\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
-_TICKET_TAB_RE = re.compile(r"(?:bau\.py[\"']?|(?:^|[\s\"'])bau)\s+(\d+)(?:[\s\"']|$)", re.IGNORECASE)
+_BAU_SKRIPT_TICKET_RE = re.compile(
+    r"(?:^|[\s\"'/\\])bau\.py[\"']?\s+(?:--repo(?:=(?:'(?:[^']|'')*'|\"[^\"]*\"|\S+)|\s+(?:'(?:[^']|'')*'|\"[^\"]*\"|\S+))\s+)?(\d+)(?:[\s\"']|$)",
+    re.IGNORECASE,
+)
+_TICKET_TAB_RE = re.compile(
+    r"(?:bau\.py[\"']?|(?:^|[\s\"'])bau)\s+(?:--repo(?:=(?:'(?:[^']|'')*'|\"[^\"]*\"|\S+)|\s+(?:'(?:[^']|'')*'|\"[^\"]*\"|\S+))\s+)?(\d+)(?:[\s\"']|$)",
+    re.IGNORECASE,
+)
+_WIN_ABSOLUT_PFAD_RE = re.compile(r"^(?:[A-Za-z]:(?:[\\/]|$)|\\\\)")
+_LAUNCHER_SKRIPT_NAMEN = frozenset({"bau.py", "wache.py", "leitstand.py"})
+_REPO_WEITERLEITUNG_NAMEN = frozenset({"bau.py", "wache.py"})
+_LAUNCHER_WERT_FLAGS = frozenset(
+    {"--model", "--runner", "--takt", "--staffel-max", "--resume", "--umzug", "--auftrag", "--abloesen"}
+)
+
+
+def _strip_win_langpfad(text: str) -> str:
+    """Entfernt Windows-Langpfad-Vorsätze (``\\\\?\\`` bzw. ``\\\\?\\UNC\\``)."""
+    if text[:8].lower() in ("\\\\?\\unc\\", "//?/unc/"):
+        return "\\\\" + text[8:]
+    if text.startswith(("\\\\?\\", "//?/")):
+        return text[4:]
+    return text
+
+
+def _ist_windows_pfad_text(text: str) -> bool:
+    """True für Windows-Laufwerks- oder UNC-Pfade (plattformunabhängig für Tests unter Linux)."""
+    return _WIN_ABSOLUT_PFAD_RE.match(text) is not None
+
+
+def pfad_schluessel(pfad: Path | str) -> str:
+    """Kanonischer Vergleichsschlüssel (``resolve``, ``normcase``, ``\\\\?\\``-Strip, ``/`` vs ``\\``)."""
+    text = _strip_win_langpfad(str(pfad).strip())
+    if not text:
+        return ""
+    if _ist_windows_pfad_text(text):
+        if _WINDOWS:
+            try:
+                text = _strip_win_langpfad(str(Path(text).resolve()))
+            except OSError:
+                pass
+        norm = ntpath.normpath(text.replace("/", "\\"))
+        if len(norm) > 3:
+            norm = norm.rstrip("\\")
+        return norm.casefold()
+    try:
+        aufgeloest = _strip_win_langpfad(str(Path(text).expanduser().resolve()))
+    except OSError:
+        aufgeloest = text
+    if _ist_windows_pfad_text(aufgeloest):
+        norm = ntpath.normpath(aufgeloest.replace("/", "\\"))
+        if len(norm) > 3:
+            norm = norm.rstrip("\\")
+        return norm.casefold()
+    return os.path.normcase(os.path.normpath(aufgeloest))
+
+
+def _git_hauptrepo(pfad: Path) -> Path | None:
+    """Haupt-Repo-Wurzel eines realen Ordners (löst Git-Worktrees über ``.git``-Datei auf); sonst ``None``."""
+    text = str(pfad)
+    if not _WINDOWS and _ist_windows_pfad_text(text):
+        return None
+    try:
+        start = pfad.expanduser().resolve()
+        if not start.exists():
+            return None
+        if start.is_file():
+            start = start.parent
+    except OSError:
+        return None
+    for kandidat in (start, *start.parents):
+        git_eintrag = kandidat / ".git"
+        try:
+            if git_eintrag.is_dir():
+                return kandidat
+            if not git_eintrag.is_file():
+                continue
+            zeile = git_eintrag.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return kandidat
+        if zeile.lower().startswith("gitdir:"):
+            roh = zeile.split(":", 1)[1].strip()
+            gitdir = Path(roh)
+            if not gitdir.is_absolute():
+                gitdir = kandidat / gitdir
+            try:
+                gitdir = gitdir.resolve()
+            except OSError:
+                return kandidat
+            commondir_datei = gitdir / "commondir"
+            try:
+                if commondir_datei.is_file():
+                    common_roh = commondir_datei.read_text(encoding="utf-8", errors="replace").strip()
+                    common = Path(common_roh)
+                    if not common.is_absolute():
+                        common = gitdir / common
+                    common = common.resolve()
+                    if common.name.lower() == ".git":
+                        return common.parent
+            except OSError:
+                pass
+            if gitdir.parent.name.lower() == "worktrees" and gitdir.parent.parent.name.lower() == ".git":
+                return gitdir.parent.parent.parent
+        return kandidat
+    return None
+
+
+def gehoert_zu_repo(ermittelt: Path | None, ziel_repo: Path) -> bool:
+    """True, wenn ``ermittelt`` kanonisch oder als Git-Worktree zu ``ziel_repo`` gehört."""
+    if ermittelt is None:
+        return False
+    ziel_key = pfad_schluessel(ziel_repo)
+    if not ziel_key:
+        return False
+    if pfad_schluessel(ermittelt) == ziel_key:
+        return True
+    haupt_erm = _git_hauptrepo(ermittelt)
+    if haupt_erm is None:
+        return False
+    haupt_erm_key = pfad_schluessel(haupt_erm)
+    if haupt_erm_key == ziel_key:
+        return True
+    try:
+        ziel_hat_git = (ziel_repo / ".git").exists()
+    except OSError:
+        ziel_hat_git = False
+    if ziel_hat_git:
+        haupt_ziel = _git_hauptrepo(ziel_repo)
+        if haupt_ziel is not None and pfad_schluessel(haupt_ziel) == haupt_erm_key:
+            return True
+    return False
+
+
+def passt_zu_ziel_repo(
+    ermittelt: Path | None,
+    ziel_repo: Path | None,
+    *,
+    unbekannt_zulassen: bool = True,
+) -> bool:
+    """Filterregel für Multi-Repo-Schutz: ohne Ziel durch; fremdes Repo raus; unbekannt nach Vorgabe."""
+    if ziel_repo is None:
+        return True
+    if ermittelt is None:
+        return unbekannt_zulassen
+    return gehoert_zu_repo(ermittelt, ziel_repo)
+
+
+def _entpacke_wrapper_text(text: str) -> str:
+    """Entfernt eine umschließende äußere Anführung (``"…"`` / ``'…'``), sofern sie den ganzen Text trägt."""
+    sauber = text.strip()
+    if len(sauber) < 2 or sauber[0] not in ('"', "'") or sauber[-1] != sauber[0]:
+        return sauber
+    zitat = sauber[0]
+    i = 1
+    n = len(sauber)
+    while i < n:
+        ch = sauber[i]
+        if zitat == '"' and ch == "\\" and i + 1 < n and sauber[i + 1] == '"':
+            i += 2
+            continue
+        if ch == zitat:
+            if i == n - 1:
+                innen = sauber[1:-1]
+                return innen.replace('\\"', '"').strip() if zitat == '"' else innen.strip()
+            return sauber
+        i += 1
+    return sauber
+
+
+def _shell_segmente(text: str, *, ps_quotes: bool) -> list[str]:
+    """Zerlegt eine Shell-Befehlskette an unquotierten ``&&``, ``||`` oder ``;``."""
+    segmente: list[str] = []
+    puffer: list[str] = []
+    n = len(text)
+    i = 0
+    zitat = ""
+    nach_zitat = False
+    while i < n:
+        ch = text[i]
+        if zitat:
+            if zitat == "'" and ps_quotes and ch == "'" and i + 1 < n and text[i + 1] == "'":
+                puffer.append("''")
+                i += 2
+                continue
+            if zitat == '"' and ch == "\\" and i + 1 < n and text[i + 1] == '"':
+                puffer.append('\\"')
+                i += 2
+                continue
+            if ch == zitat:
+                zitat = ""
+                nach_zitat = True
+            puffer.append(ch)
+            i += 1
+            continue
+        if ch == '"' or (
+            ch == "'" and (i == 0 or nach_zitat or text[i - 1].isspace() or text[i - 1] in ("=", ";", "&", "|", ":"))
+        ):
+            zitat = ch
+            nach_zitat = False
+            puffer.append(ch)
+            i += 1
+            continue
+        nach_zitat = False
+        if ch == ";":
+            teil = "".join(puffer).strip()
+            if teil:
+                segmente.append(teil)
+            puffer.clear()
+            i += 1
+            continue
+        if ch in ("&", "|") and i + 1 < n and text[i + 1] == ch:
+            teil = "".join(puffer).strip()
+            if teil:
+                segmente.append(teil)
+            puffer.clear()
+            i += 2
+            continue
+        puffer.append(ch)
+        i += 1
+    rest = "".join(puffer).strip()
+    if rest:
+        segmente.append(rest)
+    return segmente
+
+
+def _segment_tokens(segment: str, *, ps_quotes: bool) -> list[str]:
+    """Zerlegt ein Shell-Segment in Tokens; unterstützt PowerShell-``''``-Escapes und ``&``-Aufrufoperator."""
+    if not ps_quotes:
+        return [tok for tok, _, _ in _tokens_mit_spannen(segment, windows_erst_pfad=True)]
+    tokens: list[str] = []
+    n = len(segment)
+    i = 0
+    while i < n:
+        while i < n and segment[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        puffer: list[str] = []
+        nach_zitat = False
+        while i < n and not segment[i].isspace():
+            ch = segment[i]
+            if ch == "'" and (i == start or nach_zitat or (puffer and puffer[-1] in ("=", ":"))):
+                i += 1
+                while i < n:
+                    if segment[i] == "'":
+                        if i + 1 < n and segment[i + 1] == "'":
+                            puffer.append("'")
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    puffer.append(segment[i])
+                    i += 1
+                nach_zitat = True
+                continue
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if segment[i] == "\\" and i + 1 < n and segment[i + 1] == '"':
+                        puffer.append('"')
+                        i += 2
+                        continue
+                    if segment[i] == '"':
+                        i += 1
+                        break
+                    puffer.append(segment[i])
+                    i += 1
+                nach_zitat = True
+                continue
+            puffer.append(ch)
+            nach_zitat = False
+            i += 1
+        tokens.append("".join(puffer))
+    if len(tokens) >= 2 and tokens[0] == "&":
+        return tokens[1:]
+    return tokens
+
+
+def _repo_flag_aus_tokens(tokens: Sequence[str], *, start_index: int = 0) -> Path | None:
+    """Liest ``--repo <pfad>`` oder ``--repo=<pfad>`` aus bereits zerlegten Launcher-Argumenten."""
+    i = start_index
+    anzahl = len(tokens)
+    while i < anzahl:
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "--repo":
+            if i + 1 < anzahl and tokens[i + 1].strip():
+                return Path(tokens[i + 1].strip())
+            return None
+        if tok.startswith("--repo="):
+            wert = tok.split("=", 1)[1].strip()
+            return Path(wert) if wert else None
+        if tok in _LAUNCHER_WERT_FLAGS:
+            i += 2
+            continue
+        i += 1
+    return None
+
+
+def _skript_repo(skript_pfad: str) -> Path | None:
+    """Ermittelt das Repo aus einem absoluten Weiterleitungs-Pfad unter ``<repo>/scripts/`` (nie ``skripte/``)."""
+    sauber = _strip_win_langpfad(skript_pfad.strip())
+    if not sauber:
+        return None
+    if _ist_windows_pfad_text(sauber):
+        pfad: PureWindowsPath | PurePosixPath = PureWindowsPath(sauber)
+    elif sauber.startswith("/"):
+        pfad = PurePosixPath(sauber)
+    else:
+        return None
+    if len(pfad.parts) < 4:
+        return None
+    if pfad.name.lower() not in _REPO_WEITERLEITUNG_NAMEN:
+        return None
+    if pfad.parent.name.lower() != "scripts":
+        return None
+    return Path(str(pfad.parent.parent))
+
+
+_ENV_ZUWEISUNG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _env_tokens_nach_flags(tokens: Sequence[str], start_index: int) -> Path | None:
+    """Liest ``TO_SPAWN_REPO`` aus führenden ``NAME=WERT``-Zuweisungen eines ``env``-Aufrufs (stoppt am Befehlswort)."""
+    strom: Iterator[str] = iter(tokens[start_index:])
+    flags_ende = False
+    split_rest = 4
+    gefunden: Path | None = None
+    while True:
+        tok = next(strom, None)
+        if tok is None:
+            return gefunden
+        if not flags_ende:
+            if tok == "--":
+                flags_ende = True
+                continue
+            if tok in _ENV_SPLIT_FLAGS:
+                wert = next(strom, None)
+                if wert is None or split_rest <= 0:
+                    return gefunden
+                strom = itertools.chain((t for t, _, _ in _tokens_mit_spannen(wert)), strom)
+                split_rest -= 1
+                continue
+            if tok.startswith("--split-string="):
+                if split_rest <= 0:
+                    return gefunden
+                strom = itertools.chain((t for t, _, _ in _tokens_mit_spannen(tok.split("=", 1)[1])), strom)
+                split_rest -= 1
+                continue
+            if tok in _ENV_WERT_FLAGS:
+                if next(strom, None) is None:
+                    return gefunden
+                continue
+            if tok.startswith("--"):
+                continue
+            if tok.startswith("-"):
+                rest = tok[1:]
+                for idx, ch in enumerate(rest):
+                    if ch == "S":
+                        if split_rest <= 0:
+                            return gefunden
+                        if idx == len(rest) - 1:
+                            wert = next(strom, None)
+                            if wert is None:
+                                return gefunden
+                            wert_text = wert
+                        else:
+                            wert_text = rest[idx + 1 :]
+                        strom = itertools.chain((t for t, _, _ in _tokens_mit_spannen(wert_text)), strom)
+                        split_rest -= 1
+                        break
+                    if ch in ("u", "C", "a"):
+                        if idx == len(rest) - 1 and next(strom, None) is None:
+                            return gefunden
+                        break
+                continue
+        if _ENV_ZUWEISUNG_RE.match(tok):
+            flags_ende = True
+            if tok.startswith("TO_SPAWN_REPO="):
+                wert = tok.split("=", 1)[1].strip()
+                gefunden = Path(wert) if wert else None
+            continue
+        return gefunden
+
+
+def _env_repo_aus_tokens(tokens: Sequence[str]) -> Path | None:
+    """Liest ``TO_SPAWN_REPO`` aus ``Set-Item Env:TO_SPAWN_REPO …``, ``$env:TO_SPAWN_REPO = …``, ``export`` oder führenden Zuweisungen."""
+    if not tokens:
+        return None
+    erst = tokens[0].lower()
+    if erst == "set-item":
+        ziel_gefunden = False
+        ziel_gesetzt = False
+        wert: str | None = None
+        naechst_rolle = ""
+        for tok in tokens[1:]:
+            tl = tok.lower()
+            if naechst_rolle == "path":
+                ziel_gefunden = tl == "env:to_spawn_repo"
+                ziel_gesetzt = True
+                naechst_rolle = ""
+                continue
+            if naechst_rolle == "value":
+                wert = tok.strip()
+                naechst_rolle = ""
+                continue
+            if tl in ("-path", "-literalpath"):
+                naechst_rolle = "path"
+                continue
+            if tl.startswith(("-path:", "-literalpath:")):
+                ziel_gefunden = tl.split(":", 1)[1].strip() == "env:to_spawn_repo"
+                ziel_gesetzt = True
+                continue
+            if tl == "-value":
+                naechst_rolle = "value"
+                continue
+            if tl.startswith("-value:"):
+                wert = tok.split(":", 1)[1].strip()
+                continue
+            if tok.startswith("-"):
+                continue
+            if not ziel_gesetzt:
+                ziel_gefunden = tl == "env:to_spawn_repo"
+                ziel_gesetzt = True
+                continue
+            if wert is None:
+                wert = tok.strip()
+        return Path(wert) if ziel_gefunden and wert else None
+    if erst == "$env:to_spawn_repo" and len(tokens) >= 3 and tokens[1] == "=":
+        wert = tokens[2].strip()
+        return Path(wert) if wert else None
+    if erst.startswith("$env:to_spawn_repo="):
+        wert = tokens[0].split("=", 1)[1].strip()
+        return Path(wert) if wert else None
+    if erst == "export":
+        gefunden: Path | None = None
+        for tok in tokens[1:]:
+            if tok == "--" or tok.startswith("-"):
+                continue
+            if not _ENV_ZUWEISUNG_RE.match(tok):
+                continue
+            if tok.startswith("TO_SPAWN_REPO="):
+                wert = tok.split("=", 1)[1].strip()
+                gefunden = Path(wert) if wert else None
+        return gefunden
+    if programm_name(tokens[0], windows=True) == "env":
+        return _env_tokens_nach_flags(tokens, 1)
+    gefunden = None
+    for idx, tok in enumerate(tokens):
+        if not _ENV_ZUWEISUNG_RE.match(tok):
+            if programm_name(tok, windows=True) == "env":
+                aus_env = _env_tokens_nach_flags(tokens, idx + 1)
+                if aus_env is not None:
+                    return aus_env
+            break
+        if tok.startswith("TO_SPAWN_REPO="):
+            wert = tok.split("=", 1)[1].strip()
+            gefunden = Path(wert) if wert else None
+    return gefunden
+
+
+def _launcher_skript_index(tokens: Sequence[str], skript: str) -> int:
+    """Index des Skript-Tokens in ``tokens``; Rückfall 0, falls nicht direkt gefunden."""
+    if not skript:
+        return 0
+    ziel_name = _dateiname(skript, windows=True)
+    for idx, tok in enumerate(tokens):
+        if tok == skript or _dateiname(tok, windows=True) == ziel_name:
+            return idx
+    return 0
+
+
+def _repo_aus_kommandozeile(zeile: str) -> Path | None:
+    """Liest die Repo-Spur aus einer Kommandozeile (Stufe 1: ``--repo``, Stufe 2: Repo-Skript, Shell-Env)."""
+    if not zeile or not zeile.strip():
+        return None
+    kopf = befehlskopf(zeile, windows=True)
+    if not kopf.programm:
+        return None
+    if not kopf.ist_shell_wrapper:
+        skript = kopf.skript or kopf.programm_pfad
+        if _dateiname(skript, windows=True) not in _LAUNCHER_SKRIPT_NAMEN:
+            return None
+        tokens = [tok for tok, _, _ in _tokens_mit_spannen(zeile, windows_erst_pfad=True)]
+        skript_idx = _launcher_skript_index(tokens, skript)
+        aus_flag = _repo_flag_aus_tokens(tokens, start_index=skript_idx + 1)
+        if aus_flag is not None:
+            return aus_flag
+        aus_skript = _skript_repo(skript)
+        if aus_skript is not None:
+            return aus_skript
+        return _env_repo_aus_tokens(tokens)
+
+    ps_quotes = kopf.programm.lower() in _PWSH_NAMEN
+    innen = _entpacke_wrapper_text(kopf.wrapper_befehl)
+    segmente = _shell_segmente(innen, ps_quotes=ps_quotes)
+    zerlegt = [_segment_tokens(seg, ps_quotes=ps_quotes) for seg in segmente]
+
+    # Stufe 1 im Wrapper: explizites ``--repo`` an einem Launcher-Aufruf.
+    for tokens in zerlegt:
+        if not tokens:
+            continue
+        seg_kopf = befehlskopf_aus_argv(tokens, windows=True)
+        seg_skript = seg_kopf.skript or seg_kopf.programm_pfad
+        if _dateiname(seg_skript, windows=True) in _LAUNCHER_SKRIPT_NAMEN:
+            idx = _launcher_skript_index(tokens, seg_skript)
+            aus_flag = _repo_flag_aus_tokens(tokens, start_index=idx + 1)
+            if aus_flag is not None:
+                return aus_flag
+
+    # Stufe 2 im Wrapper: repo-lokaler Skript-Pfad unter ``<repo>/scripts/``.
+    for tokens in zerlegt:
+        if not tokens:
+            continue
+        seg_kopf = befehlskopf_aus_argv(tokens, windows=True)
+        seg_skript = seg_kopf.skript or seg_kopf.programm_pfad
+        if _dateiname(seg_skript, windows=True) in _LAUNCHER_SKRIPT_NAMEN:
+            aus_skript = _skript_repo(seg_skript)
+            if aus_skript is not None:
+                return aus_skript
+
+    # Stufe 3 im Wrapper: ``TO_SPAWN_REPO`` (PowerShell ``Set-Item`` / ``$env:`` / POSIX ``export``).
+    for tokens in zerlegt:
+        aus_env = _env_repo_aus_tokens(tokens)
+        if aus_env is not None:
+            return aus_env
+    return None
+
+
+def _normalisiere_prozess_karte(
+    prozesse_quelle: Mapping[int, Any] | Sequence[Mapping[str, Any]],
+) -> Mapping[int, tuple[int, str, int]]:
+    """Normalisiert Prozessliste (Mapping oder Liste von Dicts) in ``PID → (ppid, cmd, start)``."""
+    if isinstance(prozesse_quelle, Mapping):
+        if not prozesse_quelle:
+            return {}
+        beispiel = next(iter(prozesse_quelle.values()))
+        if isinstance(beispiel, tuple) and len(beispiel) == 3:
+            return prozesse_quelle
+        karte: dict[int, tuple[int, str, int]] = {}
+        for k, eintrag in prozesse_quelle.items():
+            if isinstance(eintrag, Mapping):
+                ppid = int(eintrag.get("ppid", eintrag.get("ParentProcessId", 0)) or 0)
+                cmd = str(eintrag.get("cmd") or eintrag.get("cmdline") or eintrag.get("CommandLine") or "")
+                start = int(eintrag.get("start", eintrag.get("startzeit", 0)) or 0)
+                karte[int(k)] = (ppid, cmd, start)
+            elif isinstance(eintrag, tuple) and len(eintrag) >= 2:
+                karte[int(k)] = (int(eintrag[0]), str(eintrag[1]), int(eintrag[2]) if len(eintrag) > 2 else 0)
+        return karte
+    karte = {}
+    for eintrag in prozesse_quelle:
+        roh_pid = eintrag.get("pid", eintrag.get("ProcessId"))
+        if roh_pid is None:
+            continue
+        pid = int(roh_pid)
+        ppid = int(eintrag.get("ppid", eintrag.get("ParentProcessId", 0)) or 0)
+        cmd = str(eintrag.get("cmd") or eintrag.get("cmdline") or eintrag.get("CommandLine") or "")
+        start = int(eintrag.get("start", eintrag.get("startzeit", 0)) or 0)
+        karte[pid] = (ppid, cmd, start)
+    return karte
+
+
+def _prozess_cwd_lesen(pid: int) -> Path | None:
+    """Liest das Live-Arbeitsverzeichnis eines Prozesses (Windows: PEB, Linux: ``/proc/<pid>/cwd``)."""
+    if _WINDOWS:
+        try:
+            roh = _arbeitsordner_windows(pid)
+        except OSError:
+            return None
+        if not roh:
+            return None
+        sauber = _strip_win_langpfad(roh)
+        try:
+            return Path(sauber).resolve()
+        except OSError:
+            return Path(sauber)
+    try:
+        return Path(os.readlink(f"/proc/{pid}/cwd")).resolve()
+    except OSError:
+        return None
+
+
+def prozess_repo(
+    pid: int,
+    prozesse: Mapping[int, tuple[int, str, int]] | Sequence[Mapping[str, Any]],
+    *,
+    cwd_lesen: Callable[[int], Path | None] | None = None,
+    echte_prozesse: bool = False,
+) -> Path | None:
+    """Ermittelt das zugehörige Repo von ``pid`` gestuft (ohne Fremd-Repos zu verwechseln).
+
+    Reihenfolge:
+    1. Explizites ``--repo <pfad>`` (oder ``--repo=<pfad>``) in der eigenen Kommandozeile.
+    2. Absoluter repo-lokaler Weiterleitungs-Pfad unter ``<repo>/scripts/`` (nie ``skripte/``).
+    3. Vorfahren-Kette über ``ppid`` (mit Zyklen- und PID-Recycling-Schutz): ``--repo``,
+       ``<repo>/scripts/`` oder ``Set-Item Env:TO_SPAWN_REPO`` / ``TO_SPAWN_REPO=…``.
+    4. Optionaler Live-CWD-Fallback (nur bei übergebenem ``cwd_lesen`` oder ``echte_prozesse=True``).
+    """
+    karte = _normalisiere_prozess_karte(prozesse)
+    eintrag = karte.get(pid)
+    if eintrag is not None:
+        direkt = _repo_aus_kommandozeile(eintrag[1])
+        if direkt is not None:
+            return direkt
+        aktuell = pid
+        aktuell_start = eintrag[2]
+        besucht = {pid}
+        for _ in range(MAX_VORFAHREN):
+            eltern = karte[aktuell][0]
+            if eltern <= 0 or eltern in besucht or eltern not in karte:
+                break
+            eltern_eintrag = karte[eltern]
+            eltern_start = eltern_eintrag[2]
+            if aktuell_start and eltern_start and eltern_start > aktuell_start:
+                break  # recycelte PID
+            besucht.add(eltern)
+            aus_eltern = _repo_aus_kommandozeile(eltern_eintrag[1])
+            if aus_eltern is not None:
+                return aus_eltern
+            aktuell = eltern
+            aktuell_start = eltern_start
+
+    if cwd_lesen is not None or echte_prozesse:
+        leser = cwd_lesen if cwd_lesen is not None else _prozess_cwd_lesen
+        try:
+            cwd = leser(pid)
+        except OSError:
+            return None
+        if cwd is not None:
+            haupt = _git_hauptrepo(cwd)
+            return haupt if haupt is not None else cwd
+    return None
 
 
 @dataclass(frozen=True)
@@ -612,11 +1245,15 @@ def ticket_bau_prozesse(
     *,
     tickets: Iterable[int] | None = None,
     ausschliessen: Collection[int] = (),
+    repo: Path | None = None,
+    echte_prozesse: bool = False,
+    unbekannt_zulassen: bool = True,
 ) -> dict[int, TicketProzessGruppe]:
     """Ordnet laufende ``bau.py``-/``agy``-/``claude``-/Tab-Prozesse gezielt ihrem Ticket zu (#997).
 
     Reine Logik über eine Prozessliste ``PID → (Eltern-PID, Kommandozeile, Startzeit)`` (Linux +
-    Windows gleich). Schützt geteilte Shells, fremde Tickets, Aufseher/Leitstand und ``ausschliessen``.
+    Windows gleich). Schützt geteilte Shells, fremde Tickets, fremde Repos (wenn ``repo`` gesetzt),
+    Aufseher/Leitstand und ``ausschliessen``.
     """
     gesperrt = set(ausschliessen)
     erlaubt = {int(t) for t in tickets} if tickets is not None else None
@@ -647,12 +1284,23 @@ def ticket_bau_prozesse(
             offen.extend(sorted(kinder.get(aktuell, [])))
         return raus
 
+    def _passt_repo(pid: int) -> bool:
+        if repo is None:
+            return True
+        return passt_zu_ziel_repo(
+            prozess_repo(pid, prozesse_liste, echte_prozesse=echte_prozesse),
+            repo,
+            unbekannt_zulassen=unbekannt_zulassen,
+        )
+
     bau_je_ticket: dict[int, set[int]] = {}
     for pid, (_eltern, zeile, _start) in prozesse_liste.items():
         if pid in gesperrt:
             continue
         nr = bau_ticket_aus_zeile(zeile)
         if nr is None or (erlaubt is not None and nr not in erlaubt):
+            continue
+        if not _passt_repo(pid):
             continue
         bau_je_ticket.setdefault(nr, set()).add(pid)
 
@@ -662,6 +1310,8 @@ def ticket_bau_prozesse(
             continue
         nr = ticket_tab_aus_zeile(zeile)
         if nr is None or (erlaubt is not None and nr not in erlaubt):
+            continue
+        if not _passt_repo(pid):
             continue
         tabs_je_ticket.setdefault(nr, set()).add(pid)
 
@@ -697,6 +1347,7 @@ def ticket_bau_prozesse(
                 and eltern not in gesperrt
                 and b_pid in kinder.get(eltern, [])
                 and ticket_tab_aus_zeile(prozesse_liste[eltern][1]) == nr
+                and _passt_repo(eltern)
             ):
                 neben = [k for k in kinder.get(eltern, []) if k != b_pid and not _ist_beiwerk(k)]
                 if not neben:

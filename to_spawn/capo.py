@@ -1588,12 +1588,19 @@ def _oom_laeuft_noch(
     wt_zeit: float | None,
     jetzt: datetime,
     befund: OomBefund,
+    *,
+    repo: Path | None = None,
 ) -> str:
     """Prüft, ob ``ticket`` nach einem OOM-Befund noch/wieder läuft (Linux/tmux und Windows/lokal)."""
     if fenster is not None:
         return laeuft_noch(ticket, fenster, wt_zeit, jetzt)
     try:
-        aktiv = prozessbaum.ticket_bau_prozesse(prozessbaum.prozesse(), tickets=[ticket])
+        aktiv = prozessbaum.ticket_bau_prozesse(
+            prozessbaum.prozesse(),
+            tickets=[ticket],
+            repo=repo,
+            echte_prozesse=True,
+        )
     except (OSError, RuntimeError) as fehler:
         log.warning("#%s: Prozessliste für OOM-Prüfung nicht lesbar (%s) — nutze Worktree-Spur.", ticket, fehler)
         aktiv = {}
@@ -1646,7 +1653,7 @@ def _oom_neustart(
         log.warning("OOM-Neustart für #%s verweigert: %s", n, fremd)
         return [f"#{n} OOM-Neustart verweigert: {fremd}"], False
     fenster = _fenster_fuer_sitzung(spec, sitzung)
-    laeuft = _oom_laeuft_noch(n, fenster, wt_zeit, jetzt, befund)
+    laeuft = _oom_laeuft_noch(n, fenster, wt_zeit, jetzt, befund, repo=repo)
 
     if not gesperrt_grund and not laeuft:
         blocker = gh.blocked_by(gh_repo, str(n))
