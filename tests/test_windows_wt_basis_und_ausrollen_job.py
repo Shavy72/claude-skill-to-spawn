@@ -93,13 +93,14 @@ def test_worktree_aufruf_ergibt_identische_basis_wie_hauptrepo_h2(
     assert config.worktree_basis_vorgabe(wt7) == "~/wt-ausweich/sonder"
     assert config.worktree_pfad(9, haupt) == config.worktree_pfad(9, wt7)
 
-    # Fall B: Eingecheckte Fehlkonfig worktree_basis == Hauptrepo wirkt auch aus wt-7 heraus!
+    # Fall B: Eingecheckte Fehlkonfig worktree_basis == Hauptrepo (plattformneutral ~/wt/sonder) wirkt auch aus wt-7!
     (haupt / ".to-spawn").mkdir(exist_ok=True)
     (wt7 / ".to-spawn").mkdir(exist_ok=True)
-    konfig = json.dumps({"worktree_basis": haupt.as_posix()})
+    konfig = json.dumps({"worktree_basis": "~/wt/sonder"})
     (haupt / ".to-spawn" / "config.json").write_text(konfig, encoding="utf-8")
     (wt7 / ".to-spawn" / "config.json").write_text(konfig, encoding="utf-8")
     assert config.worktree_pfad(9, haupt) == config.worktree_pfad(9, wt7)
+    assert config.worktree_pfad(9, wt7).endswith("/wt-ausweich/sonder/wt-9")
     assert not config.worktree_pfad(9, wt7).startswith(haupt.resolve().as_posix() + "/")
 
 
@@ -136,9 +137,13 @@ def test_explizite_worktree_basis_im_hauptrepo_oder_unterordner_faellt_auf_bau_w
 
 
 def test_pfad_vergleich_und_ist_gleich_oder_darin_randfaelle_n1() -> None:
-    """Laufwerks-Wurzel C:/, Extended-Length \\\\?\\C:\\… und UNC-Pfade werden konsistent erkannt (N1)."""
+    """Laufwerks-Wurzel C:/ (inkl. PosixPath 'C:'), Extended-Length \\\\?\\C:\\… und UNC-Pfade (N1, N2)."""
     assert config._ist_gleich_oder_darin(Path("C:/dev/wt/foo"), Path("C:/")) is True
+    assert (
+        config._pfad_vergleich(Path("C:")) == "c:/" if os.name != "nt" else config._pfad_vergleich(Path("C:/")) == "c:/"
+    )
     assert config._ist_gleich_oder_darin(Path(r"\\?\C:\dev\app\sub"), Path("C:/dev/app")) is True
+    assert config._ist_gleich_oder_darin(Path(r"\\?\UNC\server\share\repo\sub"), Path(r"\\server\share\repo")) is True
     assert config._ist_gleich_oder_darin(Path(r"\\server\share\repo\sub"), Path(r"\\server\share\repo")) is True
     assert config._ist_gleich_oder_darin(Path(r"\\server\share\repo2"), Path(r"\\server\share\repo")) is False
 

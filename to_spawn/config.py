@@ -291,7 +291,9 @@ def _mische(vorgabe: dict[str, Any], eigen: dict[str, Any]) -> dict[str, Any]:
 def _ist_windows_pfad_text(text: str) -> bool:
     """``True``, wenn ``text`` nach Windows-Laufwerks-, Extended-Length- oder UNC-Pfad aussieht."""
     return bool(
-        re.match(r"^(?:\\\\\?\\|//\?/)?[A-Za-z]:[\\/]", text) or re.match(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+", text)
+        re.match(r"^(?:\\\\\?\\|//\?/)?[A-Za-z]:(?:[\\/]|$)", text)
+        or re.match(r"^(?:\\\\\?\\|//\?/)[Uu][Nn][Cc][\\/][^\\/]+[\\/][^\\/]+", text)
+        or re.match(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+", text)
     )
 
 
@@ -525,7 +527,9 @@ def _pfad_vergleich(pfad: Path) -> str:
         norm = roh.replace("\\", "/")
         if norm.startswith("//?/"):
             norm = norm[4:]
-        if re.match(r"^[A-Za-z]:/", norm):
+            if norm[:4].lower() == "unc/":
+                norm = "//" + norm[4:]
+        if re.match(r"^[A-Za-z]:(?:/|$)", norm):
             laufwerk, rest = norm[:2].lower(), norm[2:]
             teile: list[str] = []
             for teil in rest.split("/"):
@@ -753,9 +757,9 @@ def _hauptrepo_wurzel(wurzel: Path) -> Path:
             return wurzel
         if zeile.startswith("gitdir:"):
             gitdir = Path(zeile.removeprefix("gitdir:").strip())
-            gitdir = gitdir if gitdir.is_absolute() else wurzel / gitdir
+            gitdir = gitdir if gitdir.is_absolute() else (wurzel / gitdir).resolve()
             if gitdir.parent.name == "worktrees":
-                return gitdir.parent.parent.parent
+                return gitdir.parent.parent.parent.resolve()
     return wurzel
 
 
