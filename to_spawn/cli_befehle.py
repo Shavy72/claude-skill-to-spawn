@@ -410,6 +410,17 @@ def _spec_schliessen(args: argparse.Namespace) -> int:
     if not gh_repo:
         print("FEHLER: kein GitHub-Repo erkannt (origin fehlt oder zeigt nicht auf github.com)")
         return 2
+    konfig = config.lade(repo)
+    if not getattr(args, "ohne_live", False) and config.braucht_live_vor_schliessen(konfig):
+        from to_spawn import capo
+
+        if not capo.live_gelaufen(repo, args.spec, gh_repo):
+            print(
+                f"WEIGERUNG: Spec #{args.spec} nicht geschlossen — Live-Schritt noch nicht gelaufen "
+                f"(erst `to_spawn.py live {args.spec}` ausführen; Ausnahme nur mit `--ohne-live`).",
+                file=sys.stderr,
+            )
+            return 1
     ergebnis = befund.spec_schliessen(repo, gh_repo, args.spec)
     for zeile in ergebnis.zeilen:
         print(zeile)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +29,19 @@ import pytest
 from test_spec_ende_aufraeumen_951 import _git, _ticket_worktree_mit_merge
 from test_waechter_213 import SPEC, _konfig, welt  # noqa: F401
 
-from to_spawn import befund, cli_befehle, config, gh, hausmeister, tmux_aufruf, waechter_takt
+from to_spawn import (
+    befund,
+    capo,
+    cli_befehle,
+    cli_parser,
+    config,
+    gh,
+    hausmeister,
+    startstelle,
+    tmux_aufruf,
+    waechter_takt,
+    werkzeug,
+)
 
 SKILL = Path(__file__).resolve().parent.parent
 
@@ -433,3 +446,412 @@ def test_spec_aufraeumen_loescht_gemergte_spec_uebergabe_und_abschluss_zweige_un
     # Ungemergter Zweig bleibt lokal und remote geschützt.
     assert f"ticket/{s}-uebergabe-offen" in lokale
     assert any(z.endswith(f"refs/heads/ticket/{s}-uebergabe-offen") for z in remote.splitlines())
+
+
+# --- 5. Review-Härtung H1–H5 & Detail-Fixes (PR #1045) ---
+
+
+def test_h1_prompts_binden_spec_schliessen_an_live_nicht_abnahme() -> None:
+    wache = _lade_wache()
+    wache_text = wache.prompt_bauen(7, "test/wegwerf", 1800, {})
+    abschnitt = wache_text[wache_text.index("## Abschluss") :]
+    assert "NUR nach erfolgtem Live-Schritt" in abschnitt, abschnitt
+    assert "--stand abnahme" in abschnitt and "niemals" in abschnitt, abschnitt
+
+    takt_text = waechter_takt.baue_prompt(7, SKILL, ["- #7 SPEC FERTIG"], None)
+    assert "NUR nach erfolgtem Live-Schritt" in takt_text, takt_text
+    assert "--stand abnahme" in takt_text and "niemals" in takt_text, takt_text
+
+
+def test_h1_cli_spec_schliessen_blockt_vor_live_und_erlaubt_mit_ohne_live_oder_nach_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".to-spawn").mkdir()
+    konfig_datei = repo / ".to-spawn" / "config.json"
+    monkeypatch.setenv("TO_SPAWN_REPO", str(repo))
+    monkeypatch.setenv("TO_SPAWN_WAECHTER_ORDNER", str(tmp_path / "waechter"))
+    monkeypatch.setattr(gh, "repo_aus_origin", lambda _r: "test/wegwerf")
+
+    schritte: list[str] = []
+    monkeypatch.setattr(
+        befund,
+        "spec_schliessen",
+        lambda _r, _g, s: schritte.append(f"close:{s}") or befund.Ergebnis(ok=True, zeilen=[f"Spec #{s} geschlossen"]),
+    )
+    monkeypatch.setattr(
+        hausmeister,
+        "spec_aufraeumen",
+        lambda _r, s, loeschen=True: schritte.append(f"cleanup:{s}") or hausmeister.SpecAufraeumErgebnis(),
+    )
+    monkeypatch.setattr(tmux_aufruf, "spec_session_schliessen", lambda _r, s: schritte.append(f"tmux:{s}"))
+
+    ap = cli_parser.baue_parser()
+
+    # Fall A: Staging konfiguriert, Live noch NICHT gelaufen -> Exit 1, nichts geschlossen/aufgeräumt.
+    konfig_datei.write_text(json.dumps({"staging": {"url": "http://127.0.0.1:8001/"}}), encoding="utf-8")
+    code_block = cli_befehle._spec_schliessen(ap.parse_args(["spec-schliessen", "7"]))
+    err_block = capsys.readouterr().err
+    assert code_block == 1
+    assert "WEIGERUNG" in err_block and "Live-Schritt" in err_block
+    assert schritte == []
+
+    # Fall B: staging.ohne=true, aber live.befehl gesetzt -> ebenfalls vor Live blockiert.
+    konfig_datei.write_text(
+        json.dumps({"staging": {"ohne": True}, "live": {"befehl": "python deploy.py"}}),
+        encoding="utf-8",
+    )
+    code_live_block = cli_befehle._spec_schliessen(ap.parse_args(["spec-schliessen", "7"]))
+    err_live = capsys.readouterr().err
+    assert code_live_block == 1 and "Live-Schritt" in err_live and schritte == []
+
+    # Fall C: ausdrückliche Ausnahme --ohne-live -> erlaubt.
+    code_ausnahme = cli_befehle._spec_schliessen(ap.parse_args(["spec-schliessen", "7", "--ohne-live"]))
+    capsys.readouterr()
+    assert code_ausnahme == 0
+    assert schritte == ["close:7", "cleanup:7", "tmux:7"]
+
+    # Fall D: nach Live-Merker -> ohne --ohne-live erlaubt.
+    schritte.clear()
+    assert capo.live_merken(repo, 7, "test/wegwerf")
+    code_nach_live = cli_befehle._spec_schliessen(ap.parse_args(["spec-schliessen", "7"]))
+    capsys.readouterr()
+    assert code_nach_live == 0
+    assert schritte == ["close:7", "cleanup:7", "tmux:7"]
+
+    # Fall E: ohne Staging und ohne live.befehl (bzw. live.ohne=true) -> ohne Live-Merker erlaubt.
+    schritte.clear()
+    konfig_datei.write_text(
+        json.dumps({"staging": {"ohne": True}, "live": {"befehl": "python deploy.py", "ohne": True}}),
+        encoding="utf-8",
+    )
+    code_ohne = cli_befehle._spec_schliessen(ap.parse_args(["spec-schliessen", "9"]))
+    capsys.readouterr()
+    assert code_ohne == 0
+    assert schritte == ["close:9", "cleanup:9", "tmux:9"]
+
+
+def test_h2_hat_offene_spec_sitzung_windows_fail_closed_und_linux_to_spawn_tmux_und_sperren(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "probe-h2"
+    (repo / ".git").mkdir(parents=True)
+    kurz = config.repo_kurzname(repo)
+
+    # Windows: immer fail-closed (True), verlässt sich nie auf tmux.
+    monkeypatch.setattr(hausmeister, "_PLATTFORM", "win32")
+    monkeypatch.setattr(hausmeister, "_tmux_sitzungen", lambda: (_ for _ in ()).throw(AssertionError("kein tmux")))
+    assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is True
+
+    # Linux: nutzt TO_SPAWN_TMUX (über capo._tmux_befehl).
+    monkeypatch.undo()
+    monkeypatch.setattr(hausmeister, "_PLATTFORM", "linux")
+    monkeypatch.setenv("TO_SPAWN_START_SPERREN", str(tmp_path / "start-sperren"))
+
+    stub_status = tmp_path / "tmux_stub_status.txt"
+    stub_py = tmp_path / "tmux_stub_h2.py"
+    stub_py.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"daten = Path({str(stub_status)!r}).read_text(encoding='utf-8')\n"
+        "if daten == 'NO_SERVER':\n"
+        "    print('no server running on /tmp/tmux', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "print(daten, end='')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TO_SPAWN_TMUX", json.dumps([sys.executable, str(stub_py)]))
+
+    # (a) Aktive Spec-Sitzung über TO_SPAWN_TMUX -> True.
+    stub_status.write_text(f"spec-{kurz}-42\n", encoding="utf-8")
+    assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is True
+
+    # (b) Kein tmux-Server, keine Sperren -> False.
+    stub_status.write_text("NO_SERVER", encoding="utf-8")
+    assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is False
+
+    # (c) Ungehaltenes altes Sperrfile -> False; aktiv gehaltene Leitstand-Sperre -> True.
+    sperre_datei = repo / ".to-spawn" / "leitstand" / "sitzung-7.sperre"
+    sperre_datei.parent.mkdir(parents=True)
+    sperre_datei.write_text("", encoding="utf-8")
+    assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is False
+
+    halter_fertig = tmp_path / "sperre_aktiv.txt"
+    halter_stopp = tmp_path / "sperre_stopp.txt"
+    halter = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time; from pathlib import Path; "
+                f"sys.path.insert(0, {str(SKILL)!r}); from to_spawn import sperre; "
+                f"p = Path({str(sperre_datei)!r}); ready = Path({str(halter_fertig)!r}); "
+                f"stop = Path({str(halter_stopp)!r});\n"
+                "with sperre.halte(p, warten=2.0) as ok:\n"
+                "    assert ok\n"
+                "    ready.write_text('ok', encoding='utf-8')\n"
+                "    while not stop.exists():\n"
+                "        time.sleep(0.05)\n"
+            ),
+        ]
+    )
+    try:
+        for _ in range(100):
+            if halter_fertig.is_file():
+                break
+            import time
+
+            time.sleep(0.05)
+        assert halter_fertig.is_file()
+        assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is True
+    finally:
+        halter_stopp.write_text("1", encoding="utf-8")
+        halter.wait(timeout=10)
+
+    assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is False
+
+    # (d) Aktiv gehaltene wache-*-Start-Sperre -> True.
+    wache_sperre = startstelle.sperr_datei("wache-7", gh.repo_aus_origin(repo) or "")
+    wache_sperre.parent.mkdir(parents=True, exist_ok=True)
+    wache_fertig = tmp_path / "wache_aktiv.txt"
+    wache_stopp = tmp_path / "wache_stopp.txt"
+    wache_halter = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time; from pathlib import Path; "
+                f"sys.path.insert(0, {str(SKILL)!r}); from to_spawn import sperre; "
+                f"p = Path({str(wache_sperre)!r}); ready = Path({str(wache_fertig)!r}); "
+                f"stop = Path({str(wache_stopp)!r});\n"
+                "with sperre.halte(p, warten=2.0) as ok:\n"
+                "    assert ok\n"
+                "    ready.write_text('ok', encoding='utf-8')\n"
+                "    while not stop.exists():\n"
+                "        time.sleep(0.05)\n"
+            ),
+        ]
+    )
+    try:
+        for _ in range(100):
+            if wache_fertig.is_file():
+                break
+            import time
+
+            time.sleep(0.05)
+        assert wache_fertig.is_file()
+        assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is True
+    finally:
+        wache_stopp.write_text("1", encoding="utf-8")
+        wache_halter.wait(timeout=10)
+
+    # (e) tmux fehlt (FileNotFoundError) unter Linux -> fail-closed (True).
+    monkeypatch.setenv("TO_SPAWN_TMUX", str(tmp_path / "gibts-nicht-tmux"))
+    assert hausmeister._hat_offene_spec_sitzung_fuer_repo(repo) is True
+
+
+def test_h3_spec_aufraeumen_cross_spec_schutz_und_praefix_kollision_1_vs_10(welt: dict[str, Path]) -> None:
+    """Manifest für Spec #1 (Ticket #2) räumt nur #1/#2 auf; #10 (Präfix-Kollision!) bleibt lokal + remote + WT stehen."""
+    repo = welt["repo"]
+    wt_basis = welt["wt"] / repo.name
+    wt_basis.mkdir(parents=True, exist_ok=True)
+
+    manifest_datei = repo / "docs" / "agents" / "manifests" / "spec-1.json"
+    manifest_datei.parent.mkdir(parents=True, exist_ok=True)
+    manifest_datei.write_text(
+        json.dumps({"spec": 1, "tickets": {"2": {"title": "Eigenes Ticket"}}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "docs/agents/manifests/spec-1.json")
+    _git(repo, "commit", "-q", "-m", "docs: Manifest spec-1")
+    _git(repo, "push", "-q", "origin", "HEAD")
+
+    wt_eigen = _ticket_worktree_mit_merge(repo, wt_basis, 2, "ticket/2-eigen")
+    wt_fremd = _ticket_worktree_mit_merge(repo, wt_basis, 10, "ticket/10-fremd")
+
+    for zweig, datei in (("ticket/1-uebergabe", "docs/u1.md"), ("ticket/10-uebergabe", "docs/u10.md")):
+        _git(repo, "checkout", "-q", "-b", zweig)
+        (repo / datei).write_text(zweig + "\n", encoding="utf-8")
+        _git(repo, "add", datei)
+        _git(repo, "commit", "-q", "-m", f"docs: {zweig}")
+        _git(repo, "push", "-q", "origin", zweig)
+        _git(repo, "checkout", "-q", "-")
+        _git(repo, "merge", "-q", "--no-ff", zweig, "-m", f"merge {zweig}")
+        _git(repo, "push", "-q", "origin", "HEAD")
+
+    erg = hausmeister.spec_aufraeumen(repo, 1, loeschen=True)
+
+    assert not wt_eigen.exists()
+    assert wt_fremd.is_dir(), "Fremder Worktree wt-10 einer anderen Spec darf nicht gelöscht werden"
+
+    lokale = set(_git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/ticket/").splitlines())
+    remote = _git(repo, "ls-remote", "--heads", "origin", "refs/heads/ticket/*")
+
+    assert "ticket/2-eigen" in erg.lokale_zweige_geloescht and "ticket/2-eigen" in erg.remote_zweige_geloescht
+    assert "ticket/1-uebergabe" in erg.lokale_zweige_geloescht and "ticket/1-uebergabe" in erg.remote_zweige_geloescht
+    assert "ticket/10-fremd" in lokale and any(z.endswith("refs/heads/ticket/10-fremd") for z in remote.splitlines())
+    assert "ticket/10-uebergabe" in lokale and any(
+        z.endswith("refs/heads/ticket/10-uebergabe") for z in remote.splitlines()
+    )
+
+
+def test_h3_spec_aufraeumen_ausgecheckt_schuetzt_remote_und_force_with_lease_greift(
+    welt: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = welt["repo"]
+    wt_basis = welt["wt"] / repo.name
+    wt_basis.mkdir(parents=True, exist_ok=True)
+
+    # 1. Ausgecheckter Zweig im schmutzigen Worktree bleibt auch remote geschützt.
+    wt_schmutzig = _ticket_worktree_mit_merge(repo, wt_basis, 21, "ticket/21-ausgecheckt")
+    (wt_schmutzig / "wip.txt").write_text("offen\n", encoding="utf-8")
+
+    # 2. Gemergter Zweig für --force-with-lease-Prüfung (normal + Race-Simulation).
+    _ticket_worktree_mit_merge(repo, wt_basis, 22, "ticket/22-lease-ok")
+    _ticket_worktree_mit_merge(repo, wt_basis, 23, "ticket/23-lease-race")
+
+    echt_git = hausmeister._git_spec_aufraeumen
+    push_aufrufe: list[tuple[str, ...]] = []
+    race_ausgeloest = False
+
+    def ueberwacht(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal race_ausgeloest
+        if args[:1] == ("push",):
+            push_aufrufe.append(args)
+            if not race_ausgeloest and any("ticket/23-lease-race" in a for a in args):
+                # Simuliere parallelen Push eines neuen Commits auf origin/ticket/23-lease-race genau vor dem Delete!
+                race_ausgeloest = True
+                klon2 = welt["tmp"] / "klon2"
+                _git(welt["tmp"], "clone", "-q", str(welt["tmp"] / "fern.git"), str(klon2))
+                _git(klon2, "config", "user.email", "race@example.invalid")
+                _git(klon2, "config", "user.name", "Race")
+                _git(klon2, "checkout", "-q", "ticket/23-lease-race")
+                (klon2 / "neu_nach_pruefung.txt").write_text("wichtig\n", encoding="utf-8")
+                _git(klon2, "add", "neu_nach_pruefung.txt")
+                _git(klon2, "commit", "-q", "-m", "feat: neuer Commit im Race")
+                _git(klon2, "push", "-q", "origin", "ticket/23-lease-race")
+        return echt_git(cwd, *args)
+
+    monkeypatch.setattr(hausmeister, "_git_spec_aufraeumen", ueberwacht)
+
+    erg = hausmeister.spec_aufraeumen(repo, int(SPEC), loeschen=True)
+    remote = _git(repo, "ls-remote", "--heads", "origin", "refs/heads/ticket/*")
+
+    # Ausgecheckter Zweig wurde remote NICHT gelöscht.
+    assert any(z.endswith("refs/heads/ticket/21-ausgecheckt") for z in remote.splitlines())
+    assert "ticket/21-ausgecheckt" not in erg.remote_zweige_geloescht
+
+    # Normaler Zweig wurde mit --force-with-lease=refs/heads/...:<sha> :refs/heads/... gelöscht.
+    ok_pushes = [a for a in push_aufrufe if any("ticket/22-lease-ok" in t for t in a)]
+    assert len(ok_pushes) == 1
+    assert ok_pushes[0][0] == "push"
+    assert ok_pushes[0][1].startswith("--force-with-lease=refs/heads/ticket/22-lease-ok:")
+    assert ok_pushes[0][2:] == ("origin", ":refs/heads/ticket/22-lease-ok")
+    assert "ticket/22-lease-ok" in erg.remote_zweige_geloescht
+    assert not any(z.endswith("refs/heads/ticket/22-lease-ok") for z in remote.splitlines())
+
+    # Race-Zweig wurde durch --force-with-lease gerettet (neuer Commit auf origin überlebt!).
+    assert "ticket/23-lease-race" not in erg.remote_zweige_geloescht
+    assert any(z.endswith("refs/heads/ticket/23-lease-race") for z in remote.splitlines())
+    assert any("ticket/23-lease-race" in f for f in erg.fehler), erg.fehler
+
+
+def test_h4_tmux_socket_mismatch_session_id_fallback_custom_socket_und_o2_kein_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    repo = tmp_path / "probe-h4"
+    repo.mkdir()
+    eigen = tmux_aufruf.sitzung_name(repo, 7)
+
+    # 1. Socket-Mismatch (-L oder -S abweichend von $TMUX) -> _aktuelle_sitzung() liefert None ohne tmux-Aufruf.
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,123,5")
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.setattr(
+        tmux_aufruf, "aufrufen", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("darf nicht aufrufen"))
+    )
+
+    monkeypatch.setenv("TO_SPAWN_TMUX", json.dumps(["tmux", "-L", "fremder-server"]))
+    assert tmux_aufruf._aktuelle_sitzung() is None
+
+    monkeypatch.setenv("TO_SPAWN_TMUX", json.dumps(["tmux", "-S", "/tmp/tmux-1000/anderer-socket"]))
+    assert tmux_aufruf._aktuelle_sitzung() is None
+
+    # 2. Fehlendes TMUX_PANE -> nutzt $5 aus $TMUX (teile[2]) als -t-Ziel; Custom-Socket landet als -S in run-shell -b.
+    monkeypatch.delenv("TO_SPAWN_TMUX", raising=False)
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/custom-sock,123,5")
+    aufrufe: list[tuple[str, ...]] = []
+
+    def ersatz(*args: str, **_kwargs: object) -> str:
+        aufrufe.append(args)
+        if args[:2] == ("display-message", "-p"):
+            return f"{eigen}\n"
+        if args[0] == "list-panes":
+            if args[args.index("-t") + 1] == f"={eigen}":
+                return f"{repo}\n"
+            raise tmux_aufruf.TmuxFehler("list-panes", "can't find session")
+        return ""
+
+    monkeypatch.setattr(tmux_aufruf, "aufrufen", ersatz)
+    tmux_aufruf.spec_session_schliessen(repo, 7)
+
+    assert ("display-message", "-p", "-t", "$5", "#{session_name}") in aufrufe
+    run_shell = [a for a in aufrufe if a[0] == "run-shell"]
+    assert len(run_shell) == 1
+    assert "-S /tmp/tmux-1000/custom-sock" in run_shell[0][2], run_shell[0][2]
+
+    # 3. O2: „nicht aufrufbar“ (z. B. Windows ohne tmux) erzeugt kein WARNING-Rauschen.
+    def kein_tmux(*_args: str, **_kwargs: object) -> str:
+        raise tmux_aufruf.TmuxFehler("list-panes", "nicht aufrufbar ([WinError 2] Datei nicht gefunden)")
+
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(tmux_aufruf, "aufrufen", kein_tmux)
+    with caplog.at_level(logging.WARNING, logger="to_spawn.tmux_aufruf"):
+        tmux_aufruf.spec_session_schliessen(repo, 7)
+    assert caplog.records == [], [r.getMessage() for r in caplog.records]
+
+
+def test_h5_leere_repo_wt_ordner_schuetzt_ntfs_junction_und_windows_case_und_o3_o4(
+    welt: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = welt["repo"]
+    heim = welt["tmp"] / "heim-h5"
+    (heim / "wt").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(heim))
+    monkeypatch.setenv("USERPROFILE", str(heim))
+
+    # H5-a: NTFS-Junction bleibt unberührt, auch wenn leer.
+    junction_ordner = heim / "wt" / repo.name
+    junction_ordner.mkdir()
+    _konfig(welt, worktree_basis=junction_ordner.as_posix())
+    echt_junction = werkzeug._ist_junction
+    monkeypatch.setattr(
+        werkzeug,
+        "_ist_junction",
+        lambda p: True if Path(p).resolve() == junction_ordner.resolve() else echt_junction(p),
+    )
+    erg_j = hausmeister.spec_aufraeumen(repo, int(SPEC), loeschen=True)
+    assert junction_ordner.is_dir() and erg_j.basis_ordner_entfernt == ()
+
+    # H5-b: Unter Windows case-insensitiver Vergleich von eltern.name gegen repo_namen.
+    monkeypatch.setattr(werkzeug, "_ist_junction", echt_junction)
+    monkeypatch.setattr(hausmeister, "_PLATTFORM", "win32")
+    gross_ordner = welt["tmp"] / "wt-gross" / repo.name.upper()
+    gross_ordner.mkdir(parents=True)
+    entfernt = hausmeister._leere_repo_wt_ordner_entfernen(repo, [gross_ordner / "wt-99"])
+    assert not gross_ordner.exists()
+    assert gross_ordner in entfernt
+
+    # O3: worktree_pfad nutzt dieselbe Basis-Logik wie worktree_basis.
+    assert Path(config.worktree_pfad(7, repo)).parent == config.worktree_basis(repo)
+
+    # O4: spec_aufraeumen_zeile meldet im Trockenlauf nie „fehlgeschlagen“.
+    trocken_erg = hausmeister.SpecAufraeumErgebnis(
+        staging_aufraeumen_befehl="stop-staging",
+        live_aufraeumen_befehl="stop-live",
+        trocken=True,
+    )
+    zeile = hausmeister.spec_aufraeumen_zeile(7, trocken_erg)
+    assert "fehlgeschlagen" not in zeile, zeile
+    assert "Übungs-Staging geplant [trocken]" in zeile
+    assert "Übungs-Live geplant [trocken]" in zeile

@@ -399,6 +399,11 @@ def baue_parser() -> _Parser:
         "spec-schliessen", help="Spec schließen, nur wenn alle Folge-Tickets erledigt sind (E2-4)"
     )
     p_schliessen.add_argument("spec", type=int)
+    p_schliessen.add_argument(
+        "--ohne-live",
+        action="store_true",
+        help="Spec trotz konfiguriertem Staging/Live ohne Live-Merker schließen (Ausnahme)",
+    )
     # Umzug einer Bau-Session auf den Bau-Server (/to-spawn-of, #212).
     p_umzug = unter.add_parser("umzug", help="diese Bau-Session auf den Bau-Server umziehen")
     p_umzug.add_argument("ticket")
