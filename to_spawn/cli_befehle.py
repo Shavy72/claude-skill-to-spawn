@@ -417,10 +417,16 @@ def _spec_schliessen(args: argparse.Namespace) -> int:
         from to_spawn import hausmeister, tmux_aufruf
 
         try:
-            hausmeister.spec_aufraeumen(repo, args.spec, loeschen=True)
+            erg = hausmeister.spec_aufraeumen(repo, args.spec, loeschen=True)
+            print(hausmeister.spec_aufraeumen_zeile(args.spec, erg))
+        except (OSError, RuntimeError) as fehler:
+            log.warning("Spec-Ende-Aufräumen nach spec-schliessen #%s gescheitert: %s", args.spec, fehler)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
             tmux_aufruf.spec_session_schliessen(repo, args.spec)
         except (OSError, RuntimeError, tmux_aufruf.TmuxFehler) as fehler:
-            log.warning("Spec-Ende-Aufräumen nach spec-schliessen #%s gescheitert: %s", args.spec, fehler)
+            log.warning("Spec-Fenster nach spec-schliessen #%s nicht geschlossen: %s", args.spec, fehler)
     return 0 if ergebnis.ok else 1
 
 

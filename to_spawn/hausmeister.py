@@ -5051,6 +5051,30 @@ class SpecAufraeumErgebnis:
     fehler: tuple[str, ...] = ()
     live_aufgeraeumt: bool = False
     live_aufraeumen_befehl: str = ""
+    staging_aufgeraeumt: bool = False
+    staging_aufraeumen_befehl: str = ""
+    basis_ordner_entfernt: tuple[Path, ...] = ()
+
+
+def spec_aufraeumen_zeile(spec: int, erg: SpecAufraeumErgebnis) -> str:
+    """Lesbare Kurz-Zusammenfassung von :func:`spec_aufraeumen` (einzige Quelle für capo und CLI)."""
+    zusaetze: list[str] = []
+    if erg.basis_ordner_entfernt:
+        zusaetze.append(f"{len(erg.basis_ordner_entfernt)} Basis-Ordner entfernt")
+    if erg.staging_aufgeraeumt:
+        zusaetze.append("Übungs-Staging aufgeräumt")
+    elif erg.staging_aufraeumen_befehl:
+        zusaetze.append("Übungs-Staging-Aufräumen fehlgeschlagen")
+    if erg.live_aufgeraeumt:
+        zusaetze.append("Übungs-Live aufgeräumt")
+    elif erg.live_aufraeumen_befehl:
+        zusaetze.append("Übungs-Live-Aufräumen fehlgeschlagen")
+    zusatz_text = f", {', '.join(zusaetze)}" if zusaetze else ""
+    return (
+        f"Spec-Aufräumen #{spec}: {len(erg.worktrees_entfernt)} Worktree(s), "
+        f"{len(erg.lokale_zweige_geloescht)} lokale + {len(erg.remote_zweige_geloescht)} remote Zweige, "
+        f"{len(erg.locks_entfernt)} Lock(s) entfernt ({len(erg.worktrees_behalten)} behalten){zusatz_text}."
+    )
 
 
 def _live_aufraeumen_befehl(haupt: Path) -> str:
@@ -5067,10 +5091,28 @@ def _live_aufraeumen_befehl(haupt: Path) -> str:
     return config.live_schritt(konfig)["aufraeumen"].strip()
 
 
-def _live_aufraeumen_ausfuehren(
-    haupt: Path, befehl: str, *, zeitlimit_s: float = LIVE_AUFRAEUMEN_ZEITLIMIT_S
+def _staging_aufraeumen_befehl(haupt: Path) -> str:
+    """Liest den opt-in Aufräum-Befehl ``staging.aufraeumen`` aus ``.to-spawn/config.json``.
+
+    Schutzregel: Ohne ausdrücklich konfiguriertes ``staging.aufraeumen`` (leer, ``staging.ohne: true``
+    oder Lesefehler) kommt ``""`` zurück — Produktiv-Staging-Server bleiben zwingend unangetastet.
+    """
+    try:
+        konfig = config.lade(haupt)
+    except OSError as err:
+        log.warning("staging.aufraeumen: Konfig in %s unlesbar (%s) — übersprungen", haupt, err)
+        return ""
+    return config.staging_aufraeumen(konfig)
+
+
+def _umgebung_aufraeumen_ausfuehren(
+    haupt: Path,
+    befehl: str,
+    *,
+    feld: str,
+    zeitlimit_s: float = LIVE_AUFRAEUMEN_ZEITLIMIT_S,
 ) -> str | None:
-    """Führt konfiguriertes ``live.aufraeumen`` im Repo aus (#981); ``None`` = ok, sonst Fehlertext."""
+    """Führt einen opt-in Aufräum-Befehl (``staging.aufraeumen`` / ``live.aufraeumen``) im Repo aus; ``None`` = ok."""
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     try:
         erg = bash_wahl.lauf(
@@ -5086,14 +5128,28 @@ def _live_aufraeumen_ausfuehren(
             errors="replace",
         )
     except subprocess.TimeoutExpired:
-        return f"live.aufraeumen Zeitüberschreitung ({zeitlimit_s:.0f} s)"
+        return f"{feld} Zeitüberschreitung ({zeitlimit_s:.0f} s)"
     except (OSError, subprocess.SubprocessError) as err:
-        return f"live.aufraeumen nicht ausführbar: {err}"
+        return f"{feld} nicht ausführbar: {err}"
     if erg.returncode != 0:
         ausgabe = (erg.stdout or "").strip()[:160]
         suffix = f": {ausgabe}" if ausgabe else ""
-        return f"live.aufraeumen fehlgeschlagen (Exit {erg.returncode}){suffix}"
+        return f"{feld} fehlgeschlagen (Exit {erg.returncode}){suffix}"
     return None
+
+
+def _live_aufraeumen_ausfuehren(
+    haupt: Path, befehl: str, *, zeitlimit_s: float = LIVE_AUFRAEUMEN_ZEITLIMIT_S
+) -> str | None:
+    """Führt konfiguriertes ``live.aufraeumen`` im Repo aus (#981); ``None`` = ok, sonst Fehlertext."""
+    return _umgebung_aufraeumen_ausfuehren(haupt, befehl, feld="live.aufraeumen", zeitlimit_s=zeitlimit_s)
+
+
+def _staging_aufraeumen_ausfuehren(
+    haupt: Path, befehl: str, *, zeitlimit_s: float = LIVE_AUFRAEUMEN_ZEITLIMIT_S
+) -> str | None:
+    """Führt konfiguriertes ``staging.aufraeumen`` im Repo aus; ``None`` = ok, sonst Fehlertext."""
+    return _umgebung_aufraeumen_ausfuehren(haupt, befehl, feld="staging.aufraeumen", zeitlimit_s=zeitlimit_s)
 
 
 def _hat_offene_spec_sitzung_fuer_repo(repo: Path) -> bool:
@@ -5117,11 +5173,11 @@ def _hat_offene_spec_sitzung_fuer_repo(repo: Path) -> bool:
 
 
 def _uebungs_live_im_takt(*, loeschen: bool) -> None:
-    """#981: Hausmeister-Fangnetz für stehen gebliebene Übungs-Live-Prozesse; wirft nie.
+    """#981: Hausmeister-Fangnetz für stehen gebliebene Übungs-Staging-/-Live-Prozesse; wirft nie.
 
-    Räumt nur bekannte Hauptrepos auf, die ausdrücklich ``live.aufraeumen`` konfiguriert haben
-    und für die aktuell keine ``spec-*``-tmux-Sitzung läuft. Echte Produktiv-Live-Server ohne
-    ``live.aufraeumen`` bleiben zwingend unangetastet.
+    Räumt nur bekannte Hauptrepos auf, die ausdrücklich ``staging.aufraeumen`` oder
+    ``live.aufraeumen`` konfiguriert haben und für die aktuell keine ``spec-*``-tmux-Sitzung läuft.
+    Echte Produktiv-Server ohne diese Konfig-Felder bleiben zwingend unangetastet.
     """
     try:
         repos = _hauptrepos()
@@ -5131,20 +5187,129 @@ def _uebungs_live_im_takt(*, loeschen: bool) -> None:
     for repo in repos:
         if not repo.is_dir():
             continue
-        befehl = _live_aufraeumen_befehl(repo)
-        if not befehl:
+        staging_befehl = _staging_aufraeumen_befehl(repo)
+        live_befehl = _live_aufraeumen_befehl(repo)
+        if not staging_befehl and not live_befehl:
             continue
         if _hat_offene_spec_sitzung_fuer_repo(repo):
-            log.info("Hausmeister: Übungs-Live in %s bleibt (offene spec-*-Sitzung)", repo)
+            log.info("Hausmeister: Übungs-Instanz in %s bleibt (offene spec-*-Sitzung)", repo)
             continue
-        if not loeschen:
-            log.info("Hausmeister [trocken]: würde live.aufraeumen ausführen (%s): %s", repo, befehl)
+        for feld, label, befehl in (
+            ("staging.aufraeumen", "Übungs-Staging", staging_befehl),
+            ("live.aufraeumen", "Übungs-Live", live_befehl),
+        ):
+            if not befehl:
+                continue
+            if not loeschen:
+                log.info("Hausmeister [trocken]: würde %s ausführen (%s): %s", feld, repo, befehl)
+                continue
+            fehler_text = _umgebung_aufraeumen_ausfuehren(repo, befehl, feld=feld)
+            if fehler_text is None:
+                log.info("Hausmeister: %s in %s aufgeräumt", label, repo)
+            else:
+                log.warning("Hausmeister: %s-Fangnetz in %s: %s", label, repo, fehler_text)
+
+
+def _allgemeine_wt_wurzeln(heim: Path | None) -> set[str]:
+    """Aufgelöste Pfad-Schlüssel allgemeiner Worktree-Wurzeln (z. B. ``~/wt``, ``C:/dev``), die nie gelöscht werden."""
+    wurzeln: set[str] = set()
+
+    def _hinzu(pfad: Path) -> None:
+        try:
+            wurzeln.add(_pfad_schluessel(pfad.resolve()))
+        except OSError:
+            wurzeln.add(_pfad_schluessel(pfad))
+
+    if heim is not None:
+        _hinzu(heim / "wt")
+    _hinzu(Path("C:/dev"))
+    bau_wt = os.environ.get("BAU_WT_DIR", "").strip()
+    if bau_wt:
+        try:
+            _hinzu(config.expand_heim(bau_wt))
+        except (OSError, config.KeinHeimOrdner):
+            pass
+
+    muster_liste: list[str] = list(config.MASCHINE_DEFAULTS["hausmeister"]["wurzeln"])
+    try:
+        maschine_wurzeln = config.maschine()["hausmeister"]["wurzeln"]
+        if isinstance(maschine_wurzeln, list):
+            muster_liste.extend(m for m in maschine_wurzeln if isinstance(m, str))
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    env_wurzeln = os.environ.get("TO_SPAWN_HAUSMEISTER_WURZELN", "").strip()
+    if env_wurzeln:
+        muster_liste.extend(m for m in env_wurzeln.split(os.pathsep) if m.strip())
+
+    for roh in muster_liste:
+        text = roh.strip()
+        if not text:
             continue
-        fehler_text = _live_aufraeumen_ausfuehren(repo, befehl)
-        if fehler_text is None:
-            log.info("Hausmeister: Übungs-Live in %s aufgeräumt", repo)
-        else:
-            log.warning("Hausmeister: Übungs-Live-Fangnetz in %s: %s", repo, fehler_text)
+        try:
+            aufgeloest = config.expand_heim(text)
+        except (OSError, config.KeinHeimOrdner):
+            continue
+        basis = aufgeloest.parent if any(ch in aufgeloest.name for ch in ("*", "?", "[")) else aufgeloest
+        _hinzu(basis)
+    return wurzeln
+
+
+def _leere_repo_wt_ordner_entfernen(haupt: Path, entfernte_wt: Sequence[Path]) -> tuple[Path, ...]:
+    """Entfernt den vollständig leeren Repo-Worktree-Unterordner (z. B. ``~/wt/<repo>``), nie allgemeine Wurzeln, Heimordner oder Symlinks."""
+    try:
+        heim: Path | None = config.heim_ordner().resolve()
+    except (OSError, config.KeinHeimOrdner):
+        heim = None
+    allgemeine = _allgemeine_wt_wurzeln(heim)
+
+    kandidaten: list[Path] = []
+    konfig_basis: Path | None = None
+    try:
+        konfig_basis = config.worktree_basis(haupt)
+        kandidaten.append(konfig_basis)
+    except (OSError, config.KeinHeimOrdner):
+        pass
+
+    repo_namen = {config._hauptrepo_name(haupt), config.repo_kurzname(haupt)}
+    konfig_schluessel = _pfad_schluessel(konfig_basis) if konfig_basis is not None else None
+    for wt in entfernte_wt:
+        eltern = wt.parent
+        if eltern.name in repo_namen or (konfig_schluessel and _pfad_schluessel(eltern) == konfig_schluessel):
+            kandidaten.append(eltern)
+
+    gesehen: set[str] = set()
+    entfernt: list[Path] = []
+    for ordner in kandidaten:
+        schluessel = _pfad_schluessel(ordner)
+        if schluessel in gesehen:
+            continue
+        gesehen.add(schluessel)
+        # Symlink-Prüfung zuerst: niemals Symlinks folgen oder entfernen.
+        try:
+            if ordner.is_symlink() or not ordner.is_dir():
+                continue
+            echt = ordner.resolve()
+        except OSError:
+            continue
+        if echt == echt.parent or len(echt.parts) <= 2:
+            continue
+        if heim is not None and (echt == heim or echt in heim.parents):
+            continue
+        if echt == haupt or echt in haupt.parents:
+            continue
+        if _pfad_schluessel(echt) in allgemeine:
+            continue
+        ziel_os = hausmeister_windows.langpfad(ordner)
+        try:
+            with os.scandir(ziel_os) as it:
+                if next(it, None) is not None:
+                    continue
+            os.rmdir(ziel_os)
+        except OSError as err:
+            log.warning("Leerer Repo-Worktree-Ordner %s nicht entfernt: %s", ordner, err)
+            continue
+        entfernt.append(ordner)
+    return tuple(entfernt)
 
 
 def _git_spec_aufraeumen(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -5196,14 +5361,16 @@ def _ist_ticket_worktree(eintrag: _WorktreeEintrag) -> bool:
 
 
 def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufraeumErgebnis:
-    """Räumt am Spec-Ende genau für ``repo`` auf (#951, #981): saubere gemergte Ticket-Worktrees,
-    gemergte ``ticket/*``-Zweige (lokal + remote), ungespeicherte ``.lock``-Reste unter ``docs/``
-    und — nur wenn ``live.aufraeumen`` ausdrücklich in ``.to-spawn/config.json`` konfiguriert
-    ist — den Übungs-Live-Prozess.
+    """Räumt am Spec-Ende genau für ``repo`` auf (#951, #981): Übungs-Staging (opt-in über
+    ``staging.aufraeumen``, VOR Worktree-Löschung), saubere gemergte Ticket-Worktrees,
+    vollständig leerer Repo-Worktree-Unterordner (z. B. ``~/wt/<repo>``), gemergte
+    ``ticket/*``-Zweige (lokal + remote, einschließlich ``ticket/<S>-uebergabe`` und
+    ``ticket/<S>-abschluss-*``), ungespeicherte ``.lock``-Reste unter ``docs/`` und — nur wenn
+    ``live.aufraeumen`` ausdrücklich konfiguriert ist — den Übungs-Live-Prozess.
 
     Schmutzige Worktrees, gesperrte Worktrees und ungemergte Commits/Zweige bleiben unangetastet.
-    Echte Produktiv-Live-Server (ohne ``live.aufraeumen``) und andere Repos werden nie angefasst.
-    Wirft nie.
+    Echte Produktiv-Server (ohne ``staging.aufraeumen`` / ``live.aufraeumen``) und andere Repos
+    werden nie angefasst. Wirft nie.
     """
     haupt = repo.resolve()
     wt_weg: list[Path] = []
@@ -5212,6 +5379,21 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
     remote_weg: list[str] = []
     locks_weg: list[Path] = []
     fehler: list[str] = []
+
+    # 0. Übungs-Staging VOR der Worktree-Löschung über opt-in staging.aufraeumen beenden (fail-open).
+    #    Ein laufender Staging-Prozess im Worktree (z. B. wt-4/staging) blockiert sonst worktree remove.
+    staging_befehl = _staging_aufraeumen_befehl(haupt)
+    staging_aufgeraeumt = False
+    if staging_befehl:
+        if loeschen:
+            staging_fehler = _staging_aufraeumen_ausfuehren(haupt, staging_befehl)
+            if staging_fehler is None:
+                staging_aufgeraeumt = True
+            else:
+                fehler.append(staging_fehler)
+                log.warning("Spec #%s: %s (%s)", spec, staging_fehler, haupt)
+        else:
+            log.info("Spec #%s [trocken]: würde staging.aufraeumen ausführen (%s): %s", spec, haupt, staging_befehl)
 
     ziel_ref, hat_origin = _spec_haupt_ref(haupt)
 
@@ -5266,13 +5448,16 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
             continue
         wt_weg.append(wt_pfad)
 
+    basis_weg: tuple[Path, ...] = ()
     if loeschen:
         try:
             _git_spec_aufraeumen(haupt, "worktree", "prune")
         except (OSError, subprocess.SubprocessError):
             pass
+        # 1b. Vollständig leeren Repo-Worktree-Unterordner (z. B. ~/wt/<repo>) entfernen.
+        basis_weg = _leere_repo_wt_ordner_entfernen(haupt, wt_weg)
 
-    # 2. Gemergte lokale ticket/*-Zweige löschen (nie ausgecheckte Zweige).
+    # 2. Gemergte lokale ticket/*-Zweige löschen (einschließlich ticket/<S>-uebergabe/abschluss; nie ausgecheckte).
     ausgecheckt: set[str] = set()
     try:
         ausgecheckt = {e.zweig for e in _worktree_eintraege(haupt) if e.zweig}
@@ -5280,7 +5465,7 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         pass
 
     try:
-        lokale = _git_spec_aufraeumen(haupt, "for-each-ref", "--format=%(refname:short)", "refs/heads/ticket/*")
+        lokale = _git_spec_aufraeumen(haupt, "for-each-ref", "--format=%(refname:short)", "refs/heads/ticket/")
         lokale_liste = [z.strip() for z in lokale.stdout.splitlines() if z.strip()] if lokale.returncode == 0 else []
     except (OSError, subprocess.SubprocessError) as err:
         fehler.append(f"lokale Zweige nicht lesbar: {err}")
@@ -5308,11 +5493,11 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         else:
             fehler.append(f"branch -D {zweig}: {del_erg.stderr.strip()[:160]}")
 
-    # 3. Gemergte Remote-Zweige origin/ticket/* löschen.
+    # 3. Gemergte Remote-Zweige origin/ticket/* löschen (einschließlich origin/ticket/<S>-uebergabe/abschluss).
     if hat_origin:
         try:
             ferne = _git_spec_aufraeumen(
-                haupt, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/ticket/*"
+                haupt, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/ticket/"
             )
             ferne_liste = [z.strip() for z in ferne.stdout.splitlines() if z.strip()] if ferne.returncode == 0 else []
         except (OSError, subprocess.SubprocessError) as err:
@@ -5379,21 +5564,28 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         else:
             log.info("Spec #%s [trocken]: würde live.aufraeumen ausführen (%s): %s", spec, haupt, live_befehl)
 
+    staging_status = (
+        "Übungs-Staging aufgeräumt"
+        if staging_aufgeraeumt
+        else ("Übungs-Staging geplant [trocken]" if staging_befehl and not loeschen else "Staging unverändert")
+    )
     live_status = (
         "Übungs-Live aufgeräumt"
         if live_aufgeraeumt
         else ("Übungs-Live geplant [trocken]" if live_befehl and not loeschen else "Live unverändert")
     )
     log.info(
-        "Spec #%s aufgeräumt (%s): %s Worktrees weg (%s behalten), "
-        "%s lokale + %s remote ticket/*-Zweige, %s Locks, %s, %s Fehler",
+        "Spec #%s aufgeräumt (%s): %s Worktrees weg (%s behalten), %s Basis-Ordner weg, "
+        "%s lokale + %s remote ticket/*-Zweige, %s Locks, %s, %s, %s Fehler",
         spec,
         haupt,
         len(wt_weg),
         len(wt_bleibt),
+        len(basis_weg),
         len(lokal_weg),
         len(remote_weg),
         len(locks_weg),
+        staging_status,
         live_status,
         len(fehler),
     )
@@ -5406,6 +5598,9 @@ def spec_aufraeumen(repo: Path, spec: int, *, loeschen: bool = True) -> SpecAufr
         fehler=tuple(fehler),
         live_aufgeraeumt=live_aufgeraeumt,
         live_aufraeumen_befehl=live_befehl,
+        staging_aufgeraeumt=staging_aufgeraeumt,
+        staging_aufraeumen_befehl=staging_befehl,
+        basis_ordner_entfernt=basis_weg,
     )
 
 

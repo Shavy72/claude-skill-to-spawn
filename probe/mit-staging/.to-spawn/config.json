@@ -12,6 +12,7 @@
   "staging_start": "python skripte/ausrollen.py staging",
   "staging": {
     "url": "http://127.0.0.1:@@STAGING_PORT@@/",
+    "aufraeumen": "python skripte/ausrollen.py staging --aufraeumen",
     "ohne": false
   }
 }

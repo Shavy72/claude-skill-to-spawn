@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -228,7 +229,29 @@ def sitzung_aufloesen(
     return neu, None
 
 
-def _schliesse_wenn_eigen(repo: Path, name: str) -> None:
+#: Verzögerung (Sekunden), wenn eine Session sich selbst per ``run-shell -b`` schließt,
+#: damit ``to_spawn.py spec-schliessen`` / ``capo.py`` noch sauber Exit 0 zurückmelden kann.
+EIGENE_SITZUNG_VERZOEGERUNG_S = 10
+
+
+def _aktuelle_sitzung() -> str | None:
+    """Name der tmux-Sitzung, in der dieser Prozess läuft; ``None`` außerhalb von tmux."""
+    if not os.environ.get("TMUX", "").strip():
+        return None
+    pane = os.environ.get("TMUX_PANE", "").strip()
+    args = (
+        ("display-message", "-p", "-t", pane, "#{session_name}")
+        if pane
+        else ("display-message", "-p", "#{session_name}")
+    )
+    try:
+        name = aufrufen(*args).strip()
+    except TmuxFehler:
+        return None
+    return name.splitlines()[0].strip() if name else None
+
+
+def _schliesse_wenn_eigen(repo: Path, name: str, *, verzoegert: bool = False) -> None:
     """Schließt genau die tmux-Session ``name``, wenn mindestens ein Pane in ``repo`` startet."""
     ziel = f"={name}"
     try:
@@ -242,6 +265,15 @@ def _schliesse_wenn_eigen(repo: Path, name: str) -> None:
     if not any(p == wurzel or wurzel in p.parents for p in pfade):
         log.warning("Session %s nicht geschlossen: kein Fenster startet in %s", name, wurzel)
         return
+    if verzoegert:
+        from to_spawn import capo  # spät: capo nutzt sitzung_* aus diesem Modul
+
+        kill_befehl = shlex.join([*capo._tmux_befehl(), "kill-session", "-t", ziel])
+        try:
+            aufrufen("run-shell", "-b", f"sleep {EIGENE_SITZUNG_VERZOEGERUNG_S} && {kill_befehl}")
+            return
+        except TmuxFehler as fehler:
+            log.warning("Verzögertes Schließen von %s gescheitert (%s) — schließe sofort", name, fehler)
     try:
         aufrufen("kill-session", "-t", ziel)
     except FensterWeg:
@@ -253,9 +285,15 @@ def spec_session_schliessen(repo: Path, spec: int) -> None:
 
     Prüft sowohl den eindeutigen Namen ``spec-<kurz>-<S>`` als auch eine noch laufende alte
     ``spec-<S>`` — erst die Startpfade der Fenster abfragen, mindestens einer muss im
-    Repo-Ordner liegen. Nicht belegbar → nichts schließen, eine Log-Zeile. Fehlt die Session,
-    ist das kein Fehler. Windows-Terminal: ohne tmux scheitert die Abfrage → nichts geschlossen.
+    Repo-Ordner liegen. Läuft dieser Aufruf selbst in der Ziel-Session (z. B. Aufseher ruft
+    ``to_spawn.py spec-schliessen <S>``), wird sie als Letzte verzögert über ``run-shell -b``
+    beendet, damit der Befehl noch sauber mit Exit 0 endet. Nicht belegbar → nichts schließen,
+    eine Log-Zeile. Fehlt die Session, ist das kein Fehler. Windows-Terminal: ohne tmux
+    scheitert die Abfrage → nichts geschlossen.
     """
     kandidaten = list(dict.fromkeys((sitzung_name(repo, spec), sitzung_alt(spec))))
+    aktuell = _aktuelle_sitzung()
+    if aktuell and aktuell in kandidaten:
+        kandidaten.sort(key=lambda n: n == aktuell)
     for name in kandidaten:
-        _schliesse_wenn_eigen(repo, name)
+        _schliesse_wenn_eigen(repo, name, verzoegert=bool(aktuell and name == aktuell))

@@ -441,7 +441,7 @@ E Dich selbst ablösen (deine Handoff-Grenze ist erreicht) — Selbstneustart na
 
 ## Abschluss
 ABSCHLUSS schon vor Live: {ABSCHLUSS}
-ENDE erst bei „SPEC FERTIG“ (alle Tickets zu; capo schreibt dann docs/agents/entscheidungen_{S}.md noch einmal neu). Übersichten + Abschluss + docs/agents/rundschau_{S}.html + docs/agents/selbstpruefung_{S}.md + docs/agents/entscheidungen_{S}.md + docs/agents/thermo_{S}.md + docs/agents/rueckblick_{S}.md mit Pathspec + [skip ci] committen + `python {SKILL}/to_spawn.py einreichen {S}`, Abschlussbericht als Kommentar auf #{S} (max. 10 Zeilen, die Links); bei „SPEC FERTIG“ stop: true.
+ENDE erst bei „SPEC FERTIG“ (alle Tickets zu; capo schreibt dann docs/agents/entscheidungen_{S}.md noch einmal neu). Übersichten + Abschluss + docs/agents/rundschau_{S}.html + docs/agents/selbstpruefung_{S}.md + docs/agents/entscheidungen_{S}.md + docs/agents/thermo_{S}.md + docs/agents/rueckblick_{S}.md mit Pathspec + [skip ci] committen + `python {SKILL}/to_spawn.py einreichen {S}`, Abschlussbericht als Kommentar auf #{S} (max. 10 Zeilen, die Links); danach als letzten Pflichtbefehl `python {SKILL}/to_spawn.py spec-schliessen {S}` (schließt Spec #{S} und räumt Worktrees, gemergte Zweige, Übungs-Staging/-Live und Spec-Fenster auf); erst danach bei „SPEC FERTIG“ stop: true. Am Spec-Ende nie eine Rückfrage an den Menschen stellen (kein „Soll ich ein Ticket anlegen?“ o. ä.); Skill-Befunde nur knapp melden.
 
 Erste Zeile jeder Antwort: 🧭 Opus · medium · Aufseher #{S}"""
 

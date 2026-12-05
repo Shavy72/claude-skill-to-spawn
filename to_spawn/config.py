@@ -144,6 +144,8 @@ DEFAULTS: dict[str, Any] = {
         "zugang_datei": "",
         #: ``True`` = Repo arbeitet bewusst ohne Staging: kein Einrichtungs-Ticket dafür (#410).
         "ohne": False,
+        #: Optionaler Aufräum-Befehl für Übungs-/Probe-Staging am Spec-Ende; leer = Staging bleibt unberührt.
+        "aufraeumen": "",
         #: Schalter-Skript im App-Repo, relativ zur Repo-Wurzel (L1 #46).
         "schalter": vorgaben.STAGING_SCHALTER,
     },
@@ -484,6 +486,21 @@ def worktree_basis_fuer(konfig: Mapping[str, Any], plattform: str | None = None)
             )
         return ""
     return kandidat
+
+
+def worktree_basis(repo: Path | None = None) -> Path:
+    """Basis-Ordner der Ticket-Worktrees dieses Repos (``worktree_basis``, ``BAU_WT_DIR`` oder Plattform-Vorgabe).
+
+    Einzige Quelle für den repo-eigenen Worktree-Unterordner (z. B. ``~/wt/<repo>``).
+    """
+    if repo is None and os.environ.get("TO_SPAWN_REPO"):
+        repo = Path(os.environ["TO_SPAWN_REPO"]).expanduser()
+    basis = worktree_basis_fuer(lade(repo))
+    if basis:
+        return expand_heim(basis)
+    if os.environ.get("BAU_WT_DIR"):
+        return expand_heim(os.environ["BAU_WT_DIR"])
+    return expand_heim(worktree_basis_vorgabe(repo or Path.cwd()))
 
 
 def worktree_pfad(ticket: str | int, repo: Path | None = None) -> str:
@@ -1070,6 +1087,13 @@ def live_bewusst_ohne(konfig: dict[str, Any]) -> bool:
 def staging_bewusst_ohne(konfig: dict[str, Any]) -> bool:
     """``staging.ohne: true`` — das Repo arbeitet bewusst ohne Staging-App (#410)."""
     return _staging_gruppe(konfig).get("ohne") is True
+
+
+def staging_aufraeumen(konfig: Mapping[str, Any]) -> str:
+    """Optionaler Aufräum-Befehl ``staging.aufraeumen``; ``""`` = nicht eingerichtet (Staging bleibt unberührt)."""
+    if _staging_gruppe(konfig).get("ohne") is True:
+        return ""
+    return _text(_staging_gruppe(konfig), "aufraeumen")
 
 
 def hat_staging(konfig: dict[str, Any]) -> bool:
