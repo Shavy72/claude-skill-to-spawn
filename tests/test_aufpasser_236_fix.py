@@ -884,8 +884,25 @@ def test_f13_alt_zeile_ohne_marke_wird_ersetzt(tmp_path: Path, monkeypatch: pyte
     zeilen = datei.read_text(encoding="utf-8").splitlines()
     treffer = [z for z in zeilen if "aufpasser.py" in z]
     assert len(treffer) == 1 and treffer[0].endswith(aufpasser.CRON_MARKE), zeilen
+    assert treffer[0].startswith("*/5 * * * * "), zeilen
     assert "/home/bau/aufpasser" not in treffer[0]
     assert str(SKRIPTE / "aufpasser.py") in treffer[0]
+    assert "0 3 * * * /usr/bin/backup.sh" in zeilen and len(zeilen) == 2
+
+
+def test_f13_alt_15min_zeile_mit_marke_wird_auf_5min_umgestellt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bestehende ``*/15``-Cron-Zeile mit Marke wird beim nächsten ``--cron-einrichten`` auf ``*/5`` umgestellt."""
+    zustand = tmp_path / "zustand"
+    alt_15 = f"*/15 * * * * {sys.executable} {SKRIPTE / 'aufpasser.py'} >> {zustand}/{aufpasser.CRON_LOG} 2>&1  {aufpasser.CRON_MARKE}"
+    datei = _crontab_fake(tmp_path, monkeypatch, f"0 3 * * * /usr/bin/backup.sh\n{alt_15}\n")
+    assert aufpasser.main(["--zustand", str(zustand), "--cron-einrichten"]) == 0
+    zeilen = datei.read_text(encoding="utf-8").splitlines()
+    treffer = [z for z in zeilen if aufpasser.CRON_MARKE in z]
+    assert len(treffer) == 1, zeilen
+    assert treffer[0].startswith("*/5 * * * * "), treffer[0]
+    assert "*/15" not in treffer[0]
     assert "0 3 * * * /usr/bin/backup.sh" in zeilen and len(zeilen) == 2
 
 

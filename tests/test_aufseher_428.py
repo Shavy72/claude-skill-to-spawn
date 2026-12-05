@@ -186,8 +186,8 @@ def test_install_ps1_registriert_aufseher_neben_wache() -> None:
     assert m, "function aufseher fehlt in install.ps1"
     assert 'python "./scripts/wache.py" @args' in m.group(1)
     assert re.search(r"function wache \{", text), "wache muss als Alias bleiben"
-    # eigener Block, damit Profile mit bau/wache/sessions aufseher trotzdem bekommen
-    assert '$profil -match "function aufseher\\b"' in text
+    # eigener Block (per PowerShell-AST), damit Profile mit bau/wache/sessions aufseher trotzdem bekommen
+    assert "FunctionDefinitionAst" in text and '$n.Name -eq "aufseher"' in text
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh fehlt")

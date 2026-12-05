@@ -37,7 +37,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, overload
 
@@ -81,6 +81,118 @@ def finde(name: str) -> str:
         if (ordner / name).is_file():  # Attrappe ohne Endung (Windows übersieht sie)
             return str(ordner / name)
     return shutil.which(name) or name
+
+
+def ist_fluechtiges_python(pfad: str | Path) -> bool:
+    """True, wenn ``pfad`` in einer virtuellen oder Wegwerf-Umgebung liegt (``uv\\cache``, ``Temp``, ``.venv``)."""
+    teile = [t for t in re.split(r"[\\/]+", str(pfad).strip().lower()) if t]
+    if any(t in (".venv", "venv", "temp", "tmp") for t in teile):
+        return True
+    return any(teile[i] == "uv" and teile[i + 1] == "cache" for i in range(len(teile) - 1))
+
+
+def _pfad_aufgeloest(pfad: str | Path) -> Path:
+    """Löst relative Pfade (z. B. ``.\\pythonw.exe`` in ``Temp``) gegen das Dateisystem auf."""
+    text = str(pfad).strip()
+    if os.name != "nt" and (re.match(r"^[a-zA-Z]:[\\/]", text) or text.startswith("\\\\")):
+        return Path(text)
+    p = Path(text)
+    try:
+        return p.resolve()
+    except OSError:
+        return p.absolute()
+
+
+def _stabiles_python_aus_path(
+    programm: str = "pythonw.exe",
+    *,
+    ist_fluechtig: Callable[[str | Path], bool] = ist_fluechtiges_python,
+) -> str | None:
+    """Sucht ``programm`` im ``PATH`` außerhalb von Wegwerf-/venv-Ordnern.
+
+    Löst Funde und ``PATH``-Einträge vor der Flüchtigkeits-Prüfung auf, damit auch ein
+    relatives ``.\\pythonw.exe`` in ``Temp`` oder ``.venv\\Scripts`` erkannt wird.
+    """
+    fund = shutil.which(programm)
+    if fund is None:
+        return None
+    aufgeloest = _pfad_aufgeloest(fund)
+    if not ist_fluechtig(aufgeloest):
+        return str(aufgeloest)
+    eintraege = [
+        e for e in os.environ.get("PATH", "").split(os.pathsep) if e.strip() and not ist_fluechtig(_pfad_aufgeloest(e))
+    ]
+    if not eintraege:
+        return None
+    zweiter = shutil.which(programm, path=os.pathsep.join(eintraege))
+    if zweiter:
+        zweiter_aufgeloest = _pfad_aufgeloest(zweiter)
+        if not ist_fluechtig(zweiter_aufgeloest):
+            return str(zweiter_aufgeloest)
+    # Unter Windows stellt ``shutil.which`` selbst bei gefiltertem ``path`` das aktuelle
+    # Arbeitsverzeichnis (``.``) vorn an; liegt darin ein flüchtiges ``.\\pythonw.exe``,
+    # liefert auch der zweite ``which``-Aufruf wieder ``.\\pythonw.exe``. Dann direkt in
+    # den gefilterten stabilen ``PATH``-Ordnern nachschlagen.
+    for eintrag in eintraege:
+        kandidat = _pfad_aufgeloest(eintrag) / programm
+        if kandidat.is_file():
+            kandidat_aufgeloest = _pfad_aufgeloest(kandidat)
+            if not ist_fluechtig(kandidat_aufgeloest):
+                return str(kandidat_aufgeloest)
+    return None
+
+
+def stabiles_windows_python(
+    python: str | None = None,
+    *,
+    konsole: bool = False,
+    _ist_fluechtig: Callable[[str | Path], bool] | None = None,
+) -> str:
+    """Stabiler Python-Interpreter für dauerhafte Windows-Einträge (Aufgabenplanung, Hooks).
+
+    Vermeidet Wegwerf-/venv-Interpreter (``uv\\cache``, ``Temp``, ``.venv``), wenn ``python``
+    nicht explizit übergeben wurde: prüft zuerst ``sys.base_prefix``, dann ``PATH``, erst
+    zuletzt ``sys.executable``. Mit ``konsole=True`` wird Konsolen-``python.exe`` statt
+    ``pythonw.exe`` gewählt (z. B. für Claude-Code-Hooks und CLI-Wrapper).
+    """
+    if python:
+        return python
+    fluechtig = _ist_fluechtig or ist_fluechtiges_python
+    aktuell = sys.executable
+    in_venv = bool(sys.base_prefix) and sys.prefix != sys.base_prefix
+    if not in_venv and not fluechtig(_pfad_aufgeloest(aktuell)):
+        if konsole and Path(aktuell).name.lower() == "pythonw.exe":
+            konsolen_py = Path(aktuell).with_name("python.exe")
+            if konsolen_py.is_file():
+                return str(konsolen_py)
+        return aktuell
+    basis = Path(sys.base_prefix) if sys.base_prefix else None
+    basis_stabil = basis is not None and not fluechtig(_pfad_aufgeloest(basis))
+    if konsole:
+        if basis_stabil and basis is not None:
+            basis_py = basis / "python.exe"
+            if basis_py.is_file():
+                return str(basis_py)
+        aus_path = _stabiles_python_aus_path("python.exe", ist_fluechtig=fluechtig)
+        if aus_path:
+            return aus_path
+        if Path(aktuell).name.lower() == "pythonw.exe":
+            konsolen_py = Path(aktuell).with_name("python.exe")
+            if konsolen_py.is_file():
+                return str(konsolen_py)
+        return aktuell
+    if basis_stabil and basis is not None:
+        basis_pyw = basis / "pythonw.exe"
+        if basis_pyw.is_file():
+            return str(basis_pyw)
+    aus_path = _stabiles_python_aus_path("pythonw.exe", ist_fluechtig=fluechtig)
+    if aus_path:
+        return aus_path
+    if basis_stabil and basis is not None:
+        basis_py = basis / "python.exe"
+        if basis_py.is_file():
+            return str(basis_py)
+    return aktuell
 
 
 def _windows_skript(pfad: Path) -> list[str]:

@@ -1,6 +1,6 @@
 """Aufpasser (Hausmeister) für Bau-Sessions im tmux — Ebene 3 über Aufseher und Bau-Sessions.
 
-Läuft per Cron alle 15 Minuten (0 Token, reines Skript) und sieht je tmux-Sitzung
+Läuft per Cron alle 5 Minuten (0 Token, reines Skript) und sieht je tmux-Sitzung
 ``spec-<S>`` nach den Fenstern ``bau <N>`` und ``wache <S>``:
 
 0. **Deploy-Wache (#262):** läuft ein Deploy (``--deploy-muster`` plus die Skripte aus
@@ -167,7 +167,7 @@ START_NACHWEIS_S = 5.0
 STUPSER_MAX = 3
 STUPSER_FENSTER_S = 24 * 3600
 #: Limit-Probe (#1453, #892) höchstens einmal je so viele Sekunden je (Programm, Modell);
-#: der Zeitstempel liegt in ``stand.json`` und überlebt so den 15-min-Cron-Neustart.
+#: der Zeitstempel liegt in ``stand.json`` und überlebt so den 5-min-Cron-Neustart.
 LIMIT_PROBE_ABSTAND_S = 30 * 60
 #: Takt (Sekunden) für die Auslastungszeile im Ereignis-Protokoll (#904 / App #1399).
 AUSLASTUNG_TAKT_S = 15 * 60
@@ -392,7 +392,8 @@ EXIT_WARTEN_S = 30
 KETTE_RUHE_S = 1.0
 STOPP_LABELS = frozenset({"ready-for-human", "needs-info", "bau:lokal"}) | ticket_zustand.BAU_SPERR_LABELS
 CRON_MARKE = "# to-spawn aufpasser"
-CRON_TAKT = "*/15 * * * *"
+#: Linux-Cron-Takt alle 5 min (sichert M5 ≤ 15 min auch im Worst-Case, wie WINDOWS_TAKT_MIN = 5).
+CRON_TAKT = "*/5 * * * *"
 #: Datei im Zustandsordner, in die der Cron-Lauf schreibt (Aufpasser-Log für Menschen).
 CRON_LOG = "cron.out"
 #: Name der wiederkehrenden Windows-PC-Aufgabe in der Aufgabenplanung (#999).
@@ -1988,9 +1989,19 @@ def windows_aufgabe_argumente(
     return basis
 
 
+def _ist_fluechtiges_python(pfad: str | Path) -> bool:
+    """Alias auf :func:`to_spawn.starter.ist_fluechtiges_python`."""
+    return starter.ist_fluechtiges_python(pfad)
+
+
+def _stabile_pythonw_aus_path() -> str | None:
+    """Sucht ``pythonw.exe`` im ``PATH`` außerhalb von Wegwerf-/venv-Ordnern."""
+    return starter._stabiles_python_aus_path("pythonw.exe", ist_fluechtig=_ist_fluechtiges_python)
+
+
 def _windows_python(python: str | None = None) -> str:
-    """Python-Interpreter für die Windows-Aufgabenplanung (eigene Naht für Tests, #999)."""
-    return python or sys.executable
+    """Stabiler Python-Interpreter für die Windows-Aufgabenplanung (eigene Naht für Tests, #999)."""
+    return starter.stabiles_windows_python(python, _ist_fluechtig=_ist_fluechtiges_python)
 
 
 def windows_aufgabe_pruefen(
@@ -3598,7 +3609,7 @@ class Aufpasser:
         return 1
 
     def platz_schaffen(self) -> int:
-        """Nur die Schließ-Regel über alle Fenster, sofort statt im 15-min-Cron (#624/#460).
+        """Nur die Schließ-Regel über alle Fenster, sofort statt im 5-min-Cron (#624/#460).
 
         Wartende Starts rufen das bei voller Gesamtgrenze. Schließt sowohl fertige stille
         ``bau``-Fenster als auch stille ``leitstand``-/``wache``-Fenster abgeschlossener Specs
@@ -5513,7 +5524,7 @@ def parser_fuellen(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
     ap.add_argument(
         "--cron-einrichten",
         action="store_true",
-        help="Cron-Zeile (alle 15 min) anlegen/ersetzen",
+        help="Cron-Zeile (alle 5 min) anlegen/ersetzen",
     )
     return ap
 

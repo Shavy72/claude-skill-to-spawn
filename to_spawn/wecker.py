@@ -176,7 +176,7 @@ class SystemWecker(Protocol):
         *,
         takt_min: int = CRON_TAKT_MIN,
         trocken: bool = False,
-        python: str = sys.executable,
+        python: str | None = None,
     ) -> str: ...
 
 
@@ -489,9 +489,9 @@ class LinuxTmuxWecker:
         *,
         takt_min: int = CRON_TAKT_MIN,
         trocken: bool = False,
-        python: str = sys.executable,
+        python: str | None = None,
     ) -> str:
-        befehl = cron_befehl(zustand, takt_min=takt_min, python=python)
+        befehl = cron_befehl(zustand, takt_min=takt_min, python=python or sys.executable)
         alt = aufpasser._crontab("-l")
         zeilen = alt.stdout.splitlines() if alt.returncode == 0 else []
         neu = cron_zeilen(zeilen, befehl)
@@ -946,10 +946,11 @@ class WindowsWecker:
         *,
         takt_min: int = CRON_TAKT_MIN,
         trocken: bool = False,
-        python: str = sys.executable,
+        python: str | None = None,
     ) -> str:
         windows_aufgabe_intervall(takt_min)  # prüft 1–60 Minuten
-        pythonw = Path(python).with_name("pythonw.exe")
+        py = starter.stabiles_windows_python(python)
+        pythonw = Path(py).with_name("pythonw.exe")
         argumente = windows_aufgabe_argumente(zustand)
         befehl = f'"{pythonw}" {argumente}'
         try:
@@ -964,7 +965,7 @@ class WindowsWecker:
             return f"[trocken] Wecker-Aufgabe würde eingerichtet: alle {takt_min} min {befehl}"
         if not pythonw.is_file():
             raise RuntimeError(
-                f"pythonw.exe fehlt neben {python} — ohne sie öffnet die geplante Aufgabe bei jedem Takt ein Fenster."
+                f"pythonw.exe fehlt neben {py} — ohne sie öffnet die geplante Aufgabe bei jedem Takt ein Fenster."
             )
         zustand.mkdir(parents=True, exist_ok=True)
         lauf = self._schtasks(
