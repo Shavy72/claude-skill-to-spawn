@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -228,13 +229,100 @@ def sitzung_aufloesen(
     return neu, None
 
 
-def _schliesse_wenn_eigen(repo: Path, name: str) -> None:
+#: Verzögerung (Sekunden), wenn eine Session sich selbst per ``run-shell -b`` schließt,
+#: damit ``to_spawn.py spec-schliessen`` / ``capo.py`` noch sauber Exit 0 zurückmelden kann.
+EIGENE_SITZUNG_VERZOEGERUNG_S = 10
+
+
+def _tmux_env_teile() -> tuple[str, str]:
+    """Extrahiert ``(socket_pfad, session_id)`` aus ``$TMUX`` (``<socket>,<pid>,<session_id>``)."""
+    roh = os.environ.get("TMUX", "").strip()
+    if not roh:
+        return "", ""
+    teile = roh.split(",")
+    env_socket = teile[0].strip()
+    session_id = teile[2].strip() if len(teile) >= 3 else ""
+    return env_socket, session_id
+
+
+def _tmux_befehl_socket_flags(befehl: Sequence[str]) -> tuple[str | None, str | None]:
+    """Liest explizite ``-S <pfad>``- und ``-L <name>``-Optionen aus ``capo._tmux_befehl()``."""
+    socket_s: str | None = None
+    socket_l: str | None = None
+    i = 1
+    while i < len(befehl):
+        teil = befehl[i]
+        if teil == "--":
+            break
+        if teil == "-S" and i + 1 < len(befehl):
+            socket_s = befehl[i + 1]
+            i += 2
+            continue
+        if teil.startswith("-S") and len(teil) > 2:
+            socket_s = teil[2:]
+            i += 1
+            continue
+        if teil == "-L" and i + 1 < len(befehl):
+            socket_l = befehl[i + 1]
+            i += 2
+            continue
+        if teil.startswith("-L") and len(teil) > 2:
+            socket_l = teil[2:]
+            i += 1
+            continue
+        i += 1
+    return socket_s, socket_l
+
+
+def _socket_passt_zu_env(befehl: Sequence[str], env_socket: str) -> bool:
+    """Prüft, ob ``capo._tmux_befehl()`` denselben tmux-Server anspricht wie ``$TMUX``."""
+    socket_s, socket_l = _tmux_befehl_socket_flags(befehl)
+    if socket_s is None and socket_l is None:
+        return True
+    if not env_socket:
+        return False
+    if socket_s is not None and os.path.normcase(os.path.realpath(socket_s)) != os.path.normcase(
+        os.path.realpath(env_socket)
+    ):
+        return False
+    if socket_l is not None and Path(env_socket).name != socket_l:
+        return False
+    return True
+
+
+def _aktuelle_sitzung() -> str | None:
+    """Name der tmux-Sitzung, in der dieser Prozess läuft; ``None`` außerhalb von tmux oder bei fremdem Socket."""
+    env_socket, session_id = _tmux_env_teile()
+    if not env_socket:
+        return None
+    from to_spawn import capo  # spät: capo nutzt sitzung_* aus diesem Modul
+
+    if not _socket_passt_zu_env(capo._tmux_befehl(), env_socket):
+        return None
+    pane = os.environ.get("TMUX_PANE", "").strip()
+    if pane:
+        ziel = pane
+    elif session_id:
+        ziel = session_id if session_id.startswith("$") else f"${session_id}"
+    else:
+        return None
+    try:
+        name = aufrufen("display-message", "-p", "-t", ziel, "#{session_name}").strip()
+    except TmuxFehler:
+        return None
+    return name.splitlines()[0].strip() if name else None
+
+
+def _schliesse_wenn_eigen(repo: Path, name: str, *, verzoegert: bool = False) -> None:
     """Schließt genau die tmux-Session ``name``, wenn mindestens ein Pane in ``repo`` startet."""
     ziel = f"={name}"
     try:
         roh = aufrufen("list-panes", "-s", "-t", ziel, "-F", "#{pane_start_path}")
     except TmuxFehler as fehler:
-        if "can't find session" not in fehler.stderr and "no server running" not in fehler.stderr:
+        klein = fehler.stderr.lower()
+        if not any(
+            m in klein for m in ("can't find session", "no server running", "error connecting", "nicht aufrufbar")
+        ):
             log.warning("Session %s nicht geschlossen: Pfade nicht abfragbar (%s)", name, fehler)
         return
     wurzel = repo.resolve()
@@ -242,6 +330,20 @@ def _schliesse_wenn_eigen(repo: Path, name: str) -> None:
     if not any(p == wurzel or wurzel in p.parents for p in pfade):
         log.warning("Session %s nicht geschlossen: kein Fenster startet in %s", name, wurzel)
         return
+    if verzoegert:
+        from to_spawn import capo  # spät: capo nutzt sitzung_* aus diesem Modul
+
+        tmux_cmd = list(capo._tmux_befehl())
+        socket_s, socket_l = _tmux_befehl_socket_flags(tmux_cmd)
+        env_socket, _ = _tmux_env_teile()
+        if socket_s is None and socket_l is None and env_socket:
+            tmux_cmd.extend(["-S", env_socket])
+        kill_befehl = shlex.join([*tmux_cmd, "kill-session", "-t", ziel])
+        try:
+            aufrufen("run-shell", "-b", f"sleep {EIGENE_SITZUNG_VERZOEGERUNG_S} && {kill_befehl}", start=True)
+            return
+        except TmuxFehler as fehler:
+            log.warning("Verzögertes Schließen von %s gescheitert (%s) — schließe sofort", name, fehler)
     try:
         aufrufen("kill-session", "-t", ziel)
     except FensterWeg:
@@ -253,9 +355,15 @@ def spec_session_schliessen(repo: Path, spec: int) -> None:
 
     Prüft sowohl den eindeutigen Namen ``spec-<kurz>-<S>`` als auch eine noch laufende alte
     ``spec-<S>`` — erst die Startpfade der Fenster abfragen, mindestens einer muss im
-    Repo-Ordner liegen. Nicht belegbar → nichts schließen, eine Log-Zeile. Fehlt die Session,
-    ist das kein Fehler. Windows-Terminal: ohne tmux scheitert die Abfrage → nichts geschlossen.
+    Repo-Ordner liegen. Läuft dieser Aufruf selbst in der Ziel-Session (z. B. Aufseher ruft
+    ``to_spawn.py spec-schliessen <S>``), wird sie als Letzte verzögert über ``run-shell -b``
+    beendet, damit der Befehl noch sauber mit Exit 0 endet. Nicht belegbar → nichts schließen,
+    eine Log-Zeile. Fehlt die Session, ist das kein Fehler. Windows-Terminal: ohne tmux
+    scheitert die Abfrage → nichts geschlossen.
     """
     kandidaten = list(dict.fromkeys((sitzung_name(repo, spec), sitzung_alt(spec))))
+    aktuell = _aktuelle_sitzung()
+    if aktuell and aktuell in kandidaten:
+        kandidaten.sort(key=lambda n: n == aktuell)
     for name in kandidaten:
-        _schliesse_wenn_eigen(repo, name)
+        _schliesse_wenn_eigen(repo, name, verzoegert=bool(aktuell and name == aktuell))

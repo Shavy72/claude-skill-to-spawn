@@ -410,6 +410,17 @@ def _spec_schliessen(args: argparse.Namespace) -> int:
     if not gh_repo:
         print("FEHLER: kein GitHub-Repo erkannt (origin fehlt oder zeigt nicht auf github.com)")
         return 2
+    konfig = config.lade(repo)
+    if not getattr(args, "ohne_live", False) and config.braucht_live_vor_schliessen(konfig):
+        from to_spawn import capo
+
+        if not capo.live_gelaufen(repo, args.spec, gh_repo):
+            print(
+                f"WEIGERUNG: Spec #{args.spec} nicht geschlossen — Live-Schritt noch nicht gelaufen "
+                f"(erst `to_spawn.py live {args.spec}` ausführen; Ausnahme nur mit `--ohne-live`).",
+                file=sys.stderr,
+            )
+            return 1
     ergebnis = befund.spec_schliessen(repo, gh_repo, args.spec)
     for zeile in ergebnis.zeilen:
         print(zeile)
@@ -417,10 +428,16 @@ def _spec_schliessen(args: argparse.Namespace) -> int:
         from to_spawn import hausmeister, tmux_aufruf
 
         try:
-            hausmeister.spec_aufraeumen(repo, args.spec, loeschen=True)
+            erg = hausmeister.spec_aufraeumen(repo, args.spec, loeschen=True)
+            print(hausmeister.spec_aufraeumen_zeile(args.spec, erg))
+        except (OSError, RuntimeError) as fehler:
+            log.warning("Spec-Ende-Aufräumen nach spec-schliessen #%s gescheitert: %s", args.spec, fehler)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
             tmux_aufruf.spec_session_schliessen(repo, args.spec)
         except (OSError, RuntimeError, tmux_aufruf.TmuxFehler) as fehler:
-            log.warning("Spec-Ende-Aufräumen nach spec-schliessen #%s gescheitert: %s", args.spec, fehler)
+            log.warning("Spec-Fenster nach spec-schliessen #%s nicht geschlossen: %s", args.spec, fehler)
     return 0 if ergebnis.ok else 1
 
 

@@ -3412,12 +3412,11 @@ def _darf_spec_schliessen(repo: Path, spec: int, gh_repo: str, konfig: dict[str,
       (und nicht ``live.ohne: true``) — dann ebenfalls erst nach :func:`live_gelaufen`.
     - Ohne Staging-Eintrag oder bei kaputter Konfig: nie von selbst.
     """
-    if config.hat_staging(konfig):
+    if not (config.hat_staging(konfig) or config.staging_bewusst_ohne(konfig)):
+        return False
+    if config.braucht_live_vor_schliessen(konfig):
         return live_gelaufen(repo, spec, gh_repo)
-    if config.staging_bewusst_ohne(konfig):
-        live_pflicht = bool(config.live_schritt(konfig)["befehl"]) and not config.live_bewusst_ohne(konfig)
-        return live_gelaufen(repo, spec, gh_repo) if live_pflicht else True
-    return False
+    return True
 
 
 def _spec_ende_aufraeumen(repo: Path, spec: int) -> list[str]:
@@ -3430,17 +3429,7 @@ def _spec_ende_aufraeumen(repo: Path, spec: int) -> list[str]:
         log.exception("Spec-Ende-Aufräumen Spec #%s gescheitert", spec)
         _werkzeug_fehler("capo.spec_aufraeumen", "Spec-Ende-Aufräumen: unerwarteter Fehler", fehler, spec=spec)
         return []
-    live_zusatz = ""
-    if erg.live_aufgeraeumt:
-        live_zusatz = ", Übungs-Live aufgeräumt"
-    elif erg.live_aufraeumen_befehl:
-        live_zusatz = ", Übungs-Live-Aufräumen fehlgeschlagen"
-    zeile = (
-        f"Spec-Aufräumen #{spec}: {len(erg.worktrees_entfernt)} Worktree(s), "
-        f"{len(erg.lokale_zweige_geloescht)} lokale + {len(erg.remote_zweige_geloescht)} remote Zweige, "
-        f"{len(erg.locks_entfernt)} Lock(s) entfernt ({len(erg.worktrees_behalten)} behalten){live_zusatz}."
-    )
-    return [zeile]
+    return [hausmeister.spec_aufraeumen_zeile(spec, erg)]
 
 
 def _spec_fenster_wegraeumen(repo: Path, spec: int) -> None:
@@ -3707,8 +3696,8 @@ def _spec_schliessen_schritt(
 ) -> list[str]:
     """Spec nach SPEC FERTIG über den vorhandenen Weg schließen (#543, ``befund.spec_schliessen``).
 
-    Die Regel „darf zu?“ (alle Folge-/Spec-Tickets erledigt) steht allein dort; Der Tick ruft nur bei
-    ``staging.ohne: true`` auf, weil ``spec_offen`` Live nicht kennt. Abbruch dort ist kein Fehler: Grund ins Log, der nächste Takt versucht es erneut.
+    Die Regel „darf zu?“ (alle Folge-/Spec-Tickets erledigt) steht allein dort; der Tick ruft nur bei
+    :func:`_darf_spec_schliessen` auf (Live gelaufen bzw. bewusst ohne Staging und ohne Live-Schritt). Abbruch dort ist kein Fehler: Grund ins Log, der nächste Takt versucht es erneut.
     """
     if dry_run:
         return [f"[Probe] Spec #{spec} schließen: spec-schliessen {spec}"]

@@ -195,6 +195,7 @@ def test_hausmeister_fangnetz_uebungs_live_nur_ohne_offene_spec_sitzung(
         encoding="utf-8",
     )
     monkeypatch.setenv("TO_SPAWN_HAUSMEISTER_HAUPTREPOS", str(haupt))
+    monkeypatch.setattr(hausmeister, "_PLATTFORM", "linux")
 
     # Offene Spec-Sitzung für dieses Repo → Fangnetz darf live.aufraeumen NICHT starten.
     kurz = config.repo_kurzname(haupt)

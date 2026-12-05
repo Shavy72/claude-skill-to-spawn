@@ -144,6 +144,8 @@ DEFAULTS: dict[str, Any] = {
         "zugang_datei": "",
         #: ``True`` = Repo arbeitet bewusst ohne Staging: kein Einrichtungs-Ticket dafür (#410).
         "ohne": False,
+        #: Optionaler Aufräum-Befehl für Übungs-/Probe-Staging am Spec-Ende; leer = Staging bleibt unberührt.
+        "aufraeumen": "",
         #: Schalter-Skript im App-Repo, relativ zur Repo-Wurzel (L1 #46).
         "schalter": vorgaben.STAGING_SCHALTER,
     },
@@ -486,6 +488,37 @@ def worktree_basis_fuer(konfig: Mapping[str, Any], plattform: str | None = None)
     return kandidat
 
 
+def _pfad_erweitern(pfad: str | Path) -> Path:
+    """Löst ``~`` über :func:`expand_heim` auf; ohne ``HOME``/``USERPROFILE`` Rückfall auf ``Path.expanduser`` (#212)."""
+    try:
+        return expand_heim(pfad)
+    except KeinHeimOrdner:
+        try:
+            return Path(pfad).expanduser()
+        except RuntimeError:
+            return Path(pfad)
+
+
+def _worktree_basis_mit_quelle(repo: Path | None = None) -> tuple[Path, bool]:
+    """``(basis_pfad, explizit)`` — einzige 3-Stufen-Regel für :func:`worktree_basis` und :func:`worktree_pfad`."""
+    if repo is None and os.environ.get("TO_SPAWN_REPO"):
+        repo = _pfad_erweitern(os.environ["TO_SPAWN_REPO"])
+    basis = worktree_basis_fuer(lade(repo))
+    if basis:
+        return _pfad_erweitern(basis), True
+    if os.environ.get("BAU_WT_DIR"):
+        return _pfad_erweitern(os.environ["BAU_WT_DIR"]), True
+    return _pfad_erweitern(worktree_basis_vorgabe(repo or Path.cwd())), False
+
+
+def worktree_basis(repo: Path | None = None) -> Path:
+    """Basis-Ordner der Ticket-Worktrees dieses Repos (``worktree_basis``, ``BAU_WT_DIR`` oder Plattform-Vorgabe).
+
+    Einzige Quelle für den repo-eigenen Worktree-Unterordner (z. B. ``~/wt/<repo>``).
+    """
+    return _worktree_basis_mit_quelle(repo)[0]
+
+
 def worktree_pfad(ticket: str | int, repo: Path | None = None) -> str:
     """Wohin der Worktree eines Tickets gehört — unter ``$BAU_WT_DIR``, sonst Windows ``C:/dev``, Linux ``~/wt``.
 
@@ -496,22 +529,16 @@ def worktree_pfad(ticket: str | int, repo: Path | None = None) -> str:
     hier (#204). ``repo`` = Repo-Wurzel (sonst ``TO_SPAWN_REPO`` bzw. der aktuelle Ordner).
     """
     if repo is None and os.environ.get("TO_SPAWN_REPO"):
-        repo = Path(os.environ["TO_SPAWN_REPO"]).expanduser()
-    basis = worktree_basis_fuer(lade(repo))
-    if basis:
-        return f"{Path(basis).expanduser().as_posix().rstrip('/')}/wt-{ticket}"
-    # Gesetztes BAU_WT_DIR gilt auf jeder Plattform (Tests/Leiter/Aufpasser auf dem PC
-    # sähen sonst C:/dev statt des vorgegebenen Ordners); ohne es die Plattform-Vorgabe.
-    if os.environ.get("BAU_WT_DIR"):
-        return f"{Path(os.environ['BAU_WT_DIR']).expanduser().as_posix().rstrip('/')}/wt-{ticket}"
+        repo = _pfad_erweitern(os.environ["TO_SPAWN_REPO"])
+    basis, explizit = _worktree_basis_mit_quelle(repo)
+    ziel = basis / f"wt-{ticket}"
+    if explizit or ziel.is_dir():
+        return ziel.as_posix()
     # Plattform-Vorgabe (#641, #951): immer ``<basis>/<Repo-Name>/wt-<N>`` (= ``worktree_basis_vorgabe``),
     # nie flach ``~/wt/wt-<N>`` (Namens-Kollision mit anderen Repos). Ein schon vorhandener flacher
     # Altbestand desselben Repos bleibt weiter auffindbar; neu angelegt wird aber immer mit Repo-Namen.
     eigen = repo or Path.cwd()
-    ziel = Path(worktree_basis_vorgabe(eigen)).expanduser() / f"wt-{ticket}"
-    if ziel.is_dir():
-        return ziel.as_posix()
-    flach = Path("C:/dev" if sys.platform == "win32" else "~/wt").expanduser() / f"wt-{ticket}"
+    flach = _pfad_erweitern("C:/dev" if sys.platform == "win32" else "~/wt") / f"wt-{ticket}"
     if flach.is_dir() and _fremder_besitzer(flach, eigen) is None and _repo_kennung(flach) == _repo_kennung(eigen):
         return flach.as_posix()
     return ziel.as_posix()
@@ -573,7 +600,7 @@ def repo_kurzname(repo: Path) -> str:
             if teile:
                 roh = teile[-1]
     if not roh:
-        roh = _hauptrepo_name(wurzel)
+        roh = hauptrepo_name(wurzel)
     sauber = re.sub(r"[^a-z0-9_-]+", "-", roh.lower()).strip("-_")
     sauber = re.sub(r"-{2,}", "-", sauber)[:40].rstrip("-_")
     return sauber or "repo"
@@ -637,11 +664,11 @@ def worktree_fremd(ticket: str | int, repo: Path | None = None) -> str | None:
 def worktree_basis_vorgabe(repo: Path) -> str:
     """Startwert für ``worktree_basis`` beim Anlegen der Konfig: ``~/wt/<Repo-Name>``
     (Windows ``C:/dev/<Repo-Name>``) — nur ein Vorschlag, die Datei darf ihn ändern."""
-    name = _hauptrepo_name(repo_wurzel(repo))
+    name = hauptrepo_name(repo_wurzel(repo))
     return f"C:/dev/{name}" if sys.platform == "win32" else f"~/wt/{name}"
 
 
-def _hauptrepo_name(wurzel: Path) -> str:
+def hauptrepo_name(wurzel: Path) -> str:
     """Name des Hauptrepos — auch, wenn ``wurzel`` ein Worktree ist (``.git``-Datei mit
     ``gitdir: <haupt>/.git/worktrees/<x>``); sonst der Ordnername (#641)."""
     git = wurzel / ".git"
@@ -657,6 +684,9 @@ def _hauptrepo_name(wurzel: Path) -> str:
             if gitdir.parent.name == "worktrees":
                 return gitdir.parent.parent.parent.name
     return wurzel.name
+
+
+_hauptrepo_name = hauptrepo_name
 
 
 def _fremder_besitzer(wt: Path, repo: Path) -> tuple[str, str] | None:
@@ -1072,6 +1102,13 @@ def staging_bewusst_ohne(konfig: dict[str, Any]) -> bool:
     return _staging_gruppe(konfig).get("ohne") is True
 
 
+def staging_aufraeumen(konfig: Mapping[str, Any]) -> str:
+    """Optionaler Aufräum-Befehl ``staging.aufraeumen``; ``""`` = nicht eingerichtet (Staging bleibt unberührt)."""
+    if _staging_gruppe(konfig).get("ohne") is True:
+        return ""
+    return _text(_staging_gruppe(konfig), "aufraeumen")
+
+
 def hat_staging(konfig: dict[str, Any]) -> bool:
     """Hat dieses Repo eine Staging-App? Einzige Stelle dieser Regel (#410, #425).
 
@@ -1082,6 +1119,17 @@ def hat_staging(konfig: dict[str, Any]) -> bool:
         return False
     url = str(_staging_gruppe(konfig).get("url") or "").strip()
     return bool(url or str(konfig.get("staging_start") or "").strip())
+
+
+def braucht_live_vor_schliessen(konfig: dict[str, Any]) -> bool:
+    """Einzige Regel, ob ``spec-schliessen`` vor dem Schließen einen Live-Merker verlangt (#546, #951).
+
+    - Mit Staging (:func:`hat_staging`): immer erst nach Live (damit Staging nicht vor Live abgebaut wird).
+    - Ohne Staging: nur wenn ``live.befehl`` gesetzt und nicht ``live.ohne: true`` ist.
+    """
+    if hat_staging(konfig):
+        return True
+    return bool(live_schritt(konfig)["befehl"]) and not live_bewusst_ohne(konfig)
 
 
 def staffel_modus(konfig: dict[str, Any]) -> str:
