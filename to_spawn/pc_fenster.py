@@ -469,90 +469,7 @@ def abloesen(a: Auftrag, w: PcWerkzeug) -> Ergebnis:
 #: damit ``to_spawn.py spec-schliessen`` sauber mit Exit 0 zurückkehren kann.
 EIGENER_TAB_VERZOEGERUNG_S = 10
 
-_WACHE_NICHT_LAUF_FLAGS = frozenset({"-h", "--help", "--version", "--dry-run", "--print-prompt", "--abloesen"})
-_WACHE_WERT_FLAGS = frozenset({"--repo", "--model", "--takt", "--resume"})
-_LEITSTAND_NICHT_LAUF_FLAGS = frozenset({"-h", "--help", "--version", "--probe"})
-_LEITSTAND_WERT_FLAGS = frozenset({"--repo"})
 _TAB_BEIWERK_PROGRAMME = frozenset({"conhost", "openconsole"})
-
-
-def _spec_aus_skript_tokens(tokens: Sequence[str], skript: str) -> int | None:
-    """Liest die Spec-Nummer aus zerlegten Argumenten eines direkten ``wache.py``-/``leitstand.py``-Tab-Laufs."""
-    if not tokens:
-        return None
-    if prozessbaum.programm_name(tokens[0], windows=True) in prozessbaum.SHELL_WRAPPER_NAMEN:
-        return None
-    kopf = prozessbaum.befehlskopf_aus_argv(tokens, windows=True)
-    if kopf.ist_shell_wrapper:
-        return None
-    ziel = skript.lower()
-    if (
-        prozessbaum._dateiname(kopf.programm_pfad, windows=True) != ziel
-        and prozessbaum._dateiname(kopf.skript, windows=True) != ziel
-    ):
-        return None
-    skript_ziel = kopf.skript or kopf.programm_pfad
-    idx = prozessbaum._launcher_skript_index(tokens, skript_ziel)
-    args = tokens[idx + 1 :]
-    if ziel == "wache.py":
-        nicht_lauf, wert_flags = _WACHE_NICHT_LAUF_FLAGS, _WACHE_WERT_FLAGS
-    else:
-        nicht_lauf, wert_flags = _LEITSTAND_NICHT_LAUF_FLAGS, _LEITSTAND_WERT_FLAGS
-    positionen: list[str] = []
-    i = 0
-    ende_optionen = False
-    while i < len(args):
-        tok = args[i]
-        if not ende_optionen:
-            if tok == "--":
-                ende_optionen = True
-                i += 1
-                continue
-            low = tok.lower()
-            basis = low.split("=", 1)[0]
-            if basis in nicht_lauf:
-                return None
-            if low in wert_flags:
-                i += 2
-                continue
-            if "=" in low and basis in wert_flags:
-                i += 1
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-        positionen.append(tok)
-        i += 1
-    if not positionen or not (positionen[0].isascii() and positionen[0].isdigit()):
-        return None
-    if ziel == "leitstand.py" and (len(positionen) < 2 or positionen[1].lower() != "sitzung"):
-        return None
-    return int(positionen[0])
-
-
-def _pc_spec_skript_nummer(zeile: str, skript: str) -> int | None:
-    """Spec-Nummer aus direktem ``wache.py``-/``leitstand.py``-Tab-Ausführungskopf; sonst ``None``."""
-    if not zeile or not zeile.strip() or prozessbaum.ist_wrapper_zeile(zeile):
-        return None
-    if not prozessbaum.ist_direktes_skript_ziel(zeile, skript, windows=True):
-        return None
-    tokens = [tok for tok, _, _ in prozessbaum._tokens_mit_spannen(zeile, windows_erst_pfad=True)]
-    return _spec_aus_skript_tokens(tokens, skript)
-
-
-def _pc_tab_shell_passt_zu_spec(zeile: str, skript: str, spec: int) -> bool:
-    """True, wenn ``zeile`` eine Windows-Tab-Shell (``pwsh``/``powershell``) genau dieses Spec-Skripts ist."""
-    if not zeile or not zeile.strip():
-        return False
-    kopf = prozessbaum.befehlskopf(zeile, windows=True)
-    if not kopf.ist_shell_wrapper or kopf.programm.lower() not in prozessbaum.TAB_SHELL_NAMEN:
-        return False
-    innen = prozessbaum._entpacke_wrapper_text(kopf.wrapper_befehl)
-    for seg in prozessbaum._shell_segmente(innen, ps_quotes=True):
-        tokens = prozessbaum._segment_tokens(seg, ps_quotes=True)
-        if _spec_aus_skript_tokens(tokens, skript) == spec:
-            return True
-    return False
 
 
 def _pc_hat_nachfahren_in(wurzel: int, kinder: Mapping[int, list[int]], menge: set[int]) -> bool:
@@ -612,7 +529,7 @@ def _pc_spec_tab_wurzeln(
     gefunden: dict[int, str] = {}
     for pid, (_eltern, zeile, _start) in prozesse.items():
         for skript in ("wache.py", "leitstand.py"):
-            if _pc_spec_skript_nummer(zeile, skript) != spec:
+            if prozessbaum.spec_skript_nummer(zeile, skript) != spec:
                 continue
             if prozessbaum.passt_zu_ziel_repo(
                 prozessbaum.prozess_repo(pid, prozesse, echte_prozesse=echte_prozesse),
@@ -646,7 +563,7 @@ def _pc_spec_tab_wurzeln(
         if (
             eltern in prozesse
             and pid in kinder.get(eltern, [])
-            and _pc_tab_shell_passt_zu_spec(prozesse[eltern][1], skript, spec)
+            and prozessbaum.tab_shell_passt_zu_spec(prozesse[eltern][1], skript, spec)
             and prozessbaum.passt_zu_ziel_repo(
                 prozessbaum.prozess_repo(eltern, prozesse, echte_prozesse=echte_prozesse),
                 repo,
