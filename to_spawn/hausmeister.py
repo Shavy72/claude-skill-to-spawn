@@ -2486,10 +2486,16 @@ def _origin_baeume(repo: Path) -> tuple[str, dict[str, str], list[str]]:
         except RuntimeError as fehler:
             raise _Bleibt(f"git fetch origin gescheitert: {_kurz(fehler)}", fehler=True) from None
     baeume: dict[str, str] = {}
-    for i in range(0, len(server_shas), _REFLOG_HAPPEN):
-        happen = server_shas[i : i + _REFLOG_HAPPEN]
+    if server_shas:
         try:
-            roh = aufpasser.git_lauf(repo, "rev-list", "--ignore-missing", "--format=%T %H", *happen)
+            roh = aufpasser.git_lauf(
+                repo,
+                "rev-list",
+                "--ignore-missing",
+                "--format=%T %H",
+                "--stdin",
+                eingabe=_rev_stdin(server_shas),
+            )
         except RuntimeError as fehler:
             raise _Bleibt(f"origin-Commits nicht lesbar: {_kurz(fehler)}", fehler=True) from None
         for zeile in roh.splitlines():
@@ -3710,7 +3716,7 @@ def _ungesichertes(
         raise _Bleibt("Stash vorhanden (git stash list)", fuer_mensch=True)
     server_zweige = _server_zweige(repo)
     sicherung_vorher = _sicherung_stand_holen(repo, ticket, server_zweige) if ticket is not None else None
-    auf_server = list(server_zweige.values())
+    auf_server = list(dict.fromkeys(server_zweige.values()))
     if _nur_im_reflog(repo, ist_worktree, auf_server):
         raise _Bleibt("ungesicherte Commits im Verlauf (Reflog, auf keinem Zweig)", fuer_mensch=True)
     for zeile in aufpasser.git_lauf(repo, *_win_git_args("ls-files", "-s")).splitlines():
@@ -3743,14 +3749,22 @@ def _ungesichertes(
 
     koepfe = _ungepushte_koepfe(repo, ist_worktree, auf_server)
     if koepfe:
-        gegen = ["--not", *auf_server] if auf_server else []
-        leck = _geheimnis_pfade(repo, "--ignore-missing", *koepfe, *gegen)
+        leck = _geheimnis_pfade(repo, "--ignore-missing", "--stdin", eingabe=_rev_stdin(koepfe, auf_server))
         if leck:
             raise _Bleibt(f"Geheimnis-Datei {leck[0]} in ungepushtem Commit", fuer_mensch=True)
     return koepfe, zu_sichern, alle, sicherung_vorher
 
 
-def _geheimnis_pfade(cwd: Path, *rev_args: str) -> list[str]:
+def _rev_stdin(positiv: Iterable[str], negativ: Iterable[str] = ()) -> str:
+    """Baut ``--stdin``-Eingabe für ``git rev-list``/``git log`` (umgeht die Windows-32-KiB-Befehlszeile)."""
+    zeilen = [
+        *dict.fromkeys(s for s in positiv if s),
+        *(f"^{s}" for s in dict.fromkeys(s for s in negativ if s)),
+    ]
+    return "\n".join(zeilen) + "\n" if zeilen else ""
+
+
+def _geheimnis_pfade(cwd: Path, *rev_args: str, eingabe: str | None = None) -> list[str]:
     """Geheimnis-Pfade (``SICHERUNG_AUSSCHLUSS``) in Commits von ``rev_args`` per ``-z`` (#215).
 
     Trennt NUL-getrennt über :func:`to_spawn.uebergabe_sichern.pfade_aus_nul`, damit Pfade
@@ -3766,6 +3780,7 @@ def _geheimnis_pfade(cwd: Path, *rev_args: str) -> list[str]:
         *rev_args,
         "--",
         *_glob(aufpasser.SICHERUNG_AUSSCHLUSS),
+        eingabe=eingabe,
     )
     return uebergabe_sichern.pfade_aus_nul(aus)
 
@@ -4160,17 +4175,24 @@ def _nur_im_reflog(repo: Path, ist_worktree: bool, auf_server: list[str] | None 
                 raise _Bleibt(f"unlesbare Reflog-Zeile in {datei.name}", fehler=True)
             staende |= {f.decode() for f in felder[:2] if f.strip(b"0")}
     server = _server_koepfe(repo) if auf_server is None else auf_server
-    sicher = ("--not", "--exclude=refs/remotes/*", "--all", *server)
     liste = sorted(staende)
-    verwaist: set[str] = set()
-    for i in range(0, len(liste), _REFLOG_HAPPEN):
-        happen = liste[i : i + _REFLOG_HAPPEN]
-        try:  # ohne --ignore-missing: ein fehlendes Objekt ist ein Fehler
-            aufpasser.git_lauf(repo, "rev-list", "--no-walk", *happen)
-        except RuntimeError as fehler:
-            raise _Bleibt(f"Reflog verweist auf fehlendes Objekt: {_kurz(fehler)}", fuer_mensch=True) from None
-        aus = aufpasser.git_lauf(repo, "rev-list", "--ignore-missing", *happen, *sicher)
-        verwaist.update(aus.split())
+    if not liste:
+        return False
+    try:  # ohne --ignore-missing: ein fehlendes Objekt ist ein Fehler
+        aufpasser.git_lauf(repo, "rev-list", "--no-walk", "--stdin", eingabe=_rev_stdin(liste))
+    except RuntimeError as fehler:
+        raise _Bleibt(f"Reflog verweist auf fehlendes Objekt: {_kurz(fehler)}", fuer_mensch=True) from None
+    aus = aufpasser.git_lauf(
+        repo,
+        "rev-list",
+        "--ignore-missing",
+        "--stdin",
+        "--not",
+        "--exclude=refs/remotes/*",
+        "--all",
+        eingabe=_rev_stdin(liste, server),
+    )
+    verwaist = set(aus.split())
     if not verwaist:
         return False
     return not _verwaist_auf_server(repo, verwaist, server)
@@ -4179,10 +4201,19 @@ def _nur_im_reflog(repo: Path, ist_worktree: bool, auf_server: list[str] | None 
 def _ungepushte_koepfe(repo: Path, ist_worktree: bool, auf_server: list[str] | None = None) -> list[str]:
     """#179: Refs mit Commits auf keinem erreichbaren Remote-Kopf (``ls-remote origin``)."""
     server = _server_koepfe(repo) if auf_server is None else auf_server
+    neg = _rev_stdin((), server)
     return [
         ref
         for ref in _lokale_koepfe(repo, ist_worktree)
-        if aufpasser.git_lauf(repo, "rev-list", "--ignore-missing", "-n", "1", ref, "--not", *server).strip()
+        if aufpasser.git_lauf(
+            repo,
+            "rev-list",
+            "--ignore-missing",
+            "-n",
+            "1",
+            "--stdin",
+            eingabe=f"{ref}\n{neg}",
+        ).strip()
     ]
 
 
@@ -4253,12 +4284,9 @@ def _sicherung_stand_holen(repo: Path, ticket: int, server_zweige: dict[str, str
 
 
 def _server_koepfe(repo: Path) -> list[str]:
-    """SHAs aller Zweig-Köpfe von ``origin`` laut Server (``ls-remote --heads``); nicht
-    erreichbar oder unlesbare Zeile ⇒ ``_Bleibt``.
-
-    ponytail: ein ls-remote je Aufrufer (ohne Nummer zwei je Ordner), alle Köpfe auf einer
-    Kommandozeile; zwischenspeichern bzw. in Happen, wenn Zweig-Zahl oder Laufzeit stört."""
-    return list(_server_zweige(repo).values())
+    """Deduplizierte SHAs aller Zweig-Köpfe von ``origin`` laut Server (``ls-remote --heads``);
+    nicht erreichbar oder unlesbare Zeile ⇒ ``_Bleibt``."""
+    return list(dict.fromkeys(_server_zweige(repo).values()))
 
 
 def _sicherung_auf_server(repo: Path, ticket: int, sha: str) -> None:
