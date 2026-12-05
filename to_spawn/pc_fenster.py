@@ -21,6 +21,7 @@ import shutil
 import subprocess as _subprocess
 import sys
 import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
 
@@ -460,3 +461,247 @@ def abloesen(a: Auftrag, w: PcWerkzeug) -> Ergebnis:
                 f"nach {int(frist)} s nicht in der Prozessliste",
             )
         w.schlafen(BELEG_TAKT_S)
+
+
+# --- Spec-Ende unter Windows: wache/leitstand-Tabs schließen (M6, L6) -------------
+
+#: Verzögerung (Sekunden) beim verzögerten Schließen des eigenen Spec-Tabs,
+#: damit ``to_spawn.py spec-schliessen`` sauber mit Exit 0 zurückkehren kann.
+EIGENER_TAB_VERZOEGERUNG_S = 10
+
+_SPEC_SKRIPT_RE: dict[str, re.Pattern[str]] = {
+    "wache.py": re.compile(r"(?:^|[/\\])wache\.py[\"']?\s+(\d+)\b", re.IGNORECASE),
+    "leitstand.py": re.compile(r"(?:^|[/\\])leitstand\.py[\"']?\s+(\d+)\b", re.IGNORECASE),
+}
+_SPEC_TAB_NICHT_LAUF_RE = re.compile(r"(?:^|\s)(?:-h|--help|--version)\b", re.IGNORECASE)
+
+
+def _pc_spec_skript_nummer(zeile: str, skript: str) -> int | None:
+    """Spec-Nummer aus direktem ``wache.py <S>``-/``leitstand.py <S>``-Ausführungskopf; sonst ``None``."""
+    if not zeile or not zeile.strip() or prozessbaum.ist_wrapper_zeile(zeile) or _SPEC_TAB_NICHT_LAUF_RE.search(zeile):
+        return None
+    erstes = prozessbaum.erstes_befehlswort(zeile)
+    if prozessbaum.programm_name(erstes, windows=True) in prozessbaum.SHELL_WRAPPER_NAMEN:
+        return None
+    if not prozessbaum.ist_direktes_skript_ziel(zeile, skript, windows=True):
+        return None
+    treffer = _SPEC_SKRIPT_RE[skript].search(zeile)
+    return int(treffer.group(1)) if treffer else None
+
+
+def _pc_tab_shell_passt_zu_spec(zeile: str, skript: str, spec: int) -> bool:
+    if not zeile or not zeile.strip():
+        return False
+    erstes = prozessbaum.erstes_befehlswort(zeile)
+    if prozessbaum.programm_name(erstes, windows=True) not in prozessbaum.TAB_SHELL_NAMEN:
+        return False
+    treffer = _SPEC_SKRIPT_RE[skript].search(zeile)
+    return treffer is not None and int(treffer.group(1)) == spec
+
+
+def _pc_kinder_karte(prozesse: Mapping[int, tuple[int, str, int]]) -> dict[int, list[int]]:
+    kinder: dict[int, list[int]] = {}
+    for pid, (eltern, _zeile, start) in prozesse.items():
+        if pid == eltern or eltern not in prozesse:
+            continue
+        eltern_start = prozesse[eltern][2]
+        if start and eltern_start and eltern_start > start:
+            continue
+        kinder.setdefault(eltern, []).append(pid)
+    return kinder
+
+
+def _pc_hat_nachfahren_in(wurzel: int, kinder: Mapping[int, list[int]], menge: set[int]) -> bool:
+    offen = [wurzel]
+    gesehen: set[int] = set()
+    while offen:
+        aktuell = offen.pop(0)
+        if aktuell in gesehen:
+            continue
+        gesehen.add(aktuell)
+        if aktuell in menge:
+            return True
+        offen.extend(kinder.get(aktuell, []))
+    return False
+
+
+def _pc_spec_tab_wurzeln(
+    prozesse: Mapping[int, tuple[int, str, int]],
+    repo: Path,
+    spec: int,
+    *,
+    eigene: set[int],
+    echte_prozesse: bool = False,
+) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
+    """Liefert ``(fremde_wurzeln, eigene_wurzeln_mit_start)`` für ``wache <S>`` + ``leitstand <S>`` eines Repos.
+
+    Multi-Repo-Schutz: ``unbekannt_zulassen=False`` (fail-closed) — nur eindeutig zu ``repo``
+    gehörende Prozesse werden erfasst; fremde Repos und geteilte Shells bleiben unberührt.
+    """
+    kinder = _pc_kinder_karte(prozesse)
+
+    def _ist_beiwerk(k_pid: int) -> bool:
+        zeile = prozesse.get(k_pid, (0, "", 0))[1].lower()
+        return any(b in zeile for b in prozessbaum.TAB_BEIWERK)
+
+    gefunden: dict[int, str] = {}
+    for pid, (_eltern, zeile, _start) in prozesse.items():
+        for skript in ("wache.py", "leitstand.py"):
+            if _pc_spec_skript_nummer(zeile, skript) != spec:
+                continue
+            if prozessbaum.passt_zu_ziel_repo(
+                prozessbaum.prozess_repo(pid, prozesse, echte_prozesse=echte_prozesse),
+                repo,
+                unbekannt_zulassen=False,
+            ):
+                gefunden[pid] = skript
+            break
+
+    # Nur äußerste Prozess-Wurzeln behalten (venv-Launcher → Kind-Python nicht doppelt)
+    aussen: list[tuple[int, str]] = []
+    for pid, skript in sorted(gefunden.items()):
+        hat_vorfahr = False
+        aktuell = pid
+        besucht = {pid}
+        while aktuell in prozesse:
+            eltern = prozesse[aktuell][0]
+            if eltern in besucht or eltern not in prozesse:
+                break
+            besucht.add(eltern)
+            if eltern in gefunden:
+                hat_vorfahr = True
+                break
+            aktuell = eltern
+        if not hat_vorfahr:
+            aussen.append((pid, skript))
+
+    wurzeln: list[int] = []
+    for pid, skript in aussen:
+        eltern = prozesse[pid][0]
+        if (
+            eltern in prozesse
+            and pid in kinder.get(eltern, [])
+            and _pc_tab_shell_passt_zu_spec(prozesse[eltern][1], skript, spec)
+            and prozessbaum.passt_zu_ziel_repo(
+                prozessbaum.prozess_repo(eltern, prozesse, echte_prozesse=echte_prozesse),
+                repo,
+                unbekannt_zulassen=False,
+            )
+        ):
+            neben = [k for k in kinder.get(eltern, []) if k != pid and not _ist_beiwerk(k)]
+            if not neben:
+                if eltern not in wurzeln:
+                    wurzeln.append(eltern)
+                continue
+        if pid not in wurzeln:
+            wurzeln.append(pid)
+
+    fremde: list[int] = []
+    eigene_ziele: list[tuple[int, int]] = []
+    for wurzel in wurzeln:
+        if _pc_hat_nachfahren_in(wurzel, kinder, eigene):
+            eigene_ziele.append((wurzel, int(prozesse[wurzel][2] or 0)))
+        else:
+            fremde.append(wurzel)
+    return tuple(fremde), tuple(eigene_ziele)
+
+
+def _verzoegert_beenden_windows(ziele: Sequence[tuple[int, int]], verzoegerung_s: int) -> bool:
+    """Plant verzögertes Beenden eigener Spec-Tabs außerhalb des Session-Jobs via ``Win32_Process.Create``.
+
+    Prüft vor ``taskkill`` zusätzlich die Prozess-Startzeit (FILETIME ±2 s), damit PID-Recycling
+    innerhalb der Wartezeit niemals einen fremden neuen Prozess treffen kann.
+    """
+    if not ziele:
+        return True
+    sek = max(1, int(verzoegerung_s))
+    paare = ",".join(f"@({int(pid)},{int(ft)})" for pid, ft in ziele if int(pid) > 0)
+    if not paare:
+        return True
+    innere_ps = (
+        f"Start-Sleep -Seconds {sek}; "
+        f"foreach ($z in @({paare})) {{ "
+        "$p = [int]$z[0]; $ft = [int64]$z[1]; "
+        "$pr = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p) -ErrorAction SilentlyContinue; "
+        "if (-not $pr) { continue }; "
+        "if ($ft -gt 0) { "
+        "if (-not $pr.CreationDate) { continue }; "
+        "$ist = [int64]$pr.CreationDate.ToUniversalTime().ToFileTimeUtc(); "
+        "if ([Math]::Abs($ist - $ft) -gt 20000000) { continue } "
+        "} elseif ($pr.CommandLine -notmatch 'wache\\.py|leitstand\\.py') { continue }; "
+        "& taskkill /PID $p /T /F *> $null "
+        "}"
+    )
+    helfer_cmd = subprocess.list2cmdline(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", innere_ps]
+    )
+    starter_ps = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly; "
+        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ "
+        "CommandLine = $env:_TO_SPAWN_TAB_STOP; "
+        "ProcessStartupInformation = $si }; "
+        "if ($r.ReturnValue -ne 0) { exit 1 }"
+    )
+    try:
+        erg = starter.starte(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", starter_ps],
+            warten=True,
+            notnagel=None,
+            env={**os.environ, "_TO_SPAWN_TAB_STOP": helfer_cmd},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            **konsole.UNTERPROZESS_TEXT,
+            check=False,
+            timeout=20,
+            **prozessbaum.ohne_fenster(),
+        )
+    except (OSError, subprocess.SubprocessError) as fehler:
+        log.warning("Verzögertes Schließen eigener PC-Spec-Tabs fehlgeschlagen: %s", fehler)
+        return False
+    return erg.returncode == 0
+
+
+def spec_tabs_schliessen(
+    repo: Path,
+    spec: int | str,
+    *,
+    prozesse: Mapping[int, tuple[int, str, int]] | None = None,
+    eigene: set[int] | None = None,
+    beenden: Callable[[int], bool] | None = None,
+    verzoegert_beenden: Callable[[Sequence[tuple[int, int]], int], bool] | None = None,
+    verzoegerung_s: int = EIGENER_TAB_VERZOEGERUNG_S,
+) -> tuple[int, ...]:
+    """Schließt unter Windows die offenen ``wache <S>``- und ``leitstand <S>``-Tabs nach ``spec-schliessen``.
+
+    Windows-Gegenstück zu :func:`to_spawn.tmux_aufruf.spec_session_schliessen` (L6):
+    - Fremde Spec-Tabs (z. B. ``leitstand <S>`` oder Aufruf von außen) werden sofort sauber beendet.
+    - Der eigene Spec-Tab (falls aus ``wache <S>`` heraus aufgerufen) wird verzögert über
+      ``Win32_Process.Create`` mit Startzeit-Prüfung geschlossen, damit Exit 0 ankommt.
+    - Multi-Repo-fail-closed: fremde Repos und unzuordenbare Prozesse werden nie angefasst.
+    """
+    if prozesse is None and not am_pc():
+        return ()
+    echt = prozesse is None
+    liste = prozesse if prozesse is not None else prozessbaum.prozesse()
+    eigene_menge = eigene if eigene is not None else prozessbaum.eigene_pids()
+    spec_nr = int(spec)
+    fremde, eigene_ziele = _pc_spec_tab_wurzeln(
+        liste,
+        repo.resolve(),
+        spec_nr,
+        eigene=eigene_menge,
+        echte_prozesse=echt,
+    )
+    beende_fn = beenden or baum_beenden
+    verzoegert_fn = verzoegert_beenden or _verzoegert_beenden_windows
+    geschlossen: list[int] = []
+    for pid in fremde:
+        if beende_fn(pid):
+            geschlossen.append(pid)
+    if eigene_ziele:
+        if verzoegert_fn(eigene_ziele, verzoegerung_s):
+            geschlossen.extend(pid for pid, _ in eigene_ziele)
+    if geschlossen:
+        log.info("PC-Spec-Tabs #%d (%s) geschlossen/geplant: %s", spec_nr, repo, geschlossen)
+    return tuple(geschlossen)
