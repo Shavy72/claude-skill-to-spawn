@@ -1,6 +1,6 @@
 """Aufpasser (Hausmeister) für Bau-Sessions im tmux — dünner Starter (#236).
 
-Aufruf (Cron alle 15 min oder von Hand):
+Aufruf (Cron alle 5 min oder von Hand):
 ``python3 "$TO_SPAWN_HOME/skripte/aufpasser.py" [--trocken] [--tmux-socket NAME]
 [--zustand DIR] [--hang-min N] [--bau-vorlage "…"] [--deploy-muster REGEX] [--cron-einrichten]``
 
@@ -17,7 +17,7 @@ from pathlib import Path
 _SKILL = str(Path(__file__).resolve().parent.parent)
 if _SKILL not in sys.path:
     sys.path.insert(0, _SKILL)
-from to_spawn import aufpasser
+from to_spawn import aufpasser  # noqa: E402
 
 if __name__ == "__main__":
     sys.exit(aufpasser.main(sys.argv[1:]))

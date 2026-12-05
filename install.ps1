@@ -163,13 +163,9 @@ if ([regex]::IsMatch($profil, $markerMuster)) {
     }
 }
 # aufseher <S>: startet den Aufseher der Spec (#428, gleiches Ziel wie wache — wache bleibt Alias).
-# Eigener Block, weil Profile mit bau/wache/sessions sonst nichts Neues bekommen.
-$profil = Get-Content $profilPfad -Raw
-if ($profil -match "function aufseher\b") {
-    Write-Host "Profil: function aufseher existiert schon — unverändert"
-} else {
-    Add-Content -Path $profilPfad -Value @'
-
+# Eigener Block, weil Profile mit bau/wache/sessions sonst nichts Neues bekommen; veraltete
+# function aufseher ohne Skill-Rückfall wird sauber per AST aktualisiert (idempotent).
+$aufseherBlock = @'
 # --- to-spawn Aufseher: aufseher <S> startet den Aufseher der Spec (wache <S> = alter Alias) ---
 function aufseher {
     # Rückfall ohne Repo-Weiterleitung: Skill-Skript direkt (L1 P4b).
@@ -179,6 +175,39 @@ function aufseher {
     python "./scripts/wache.py" @args
 }
 '@
+$profil = Get-Content $profilPfad -Raw
+if ($null -eq $profil) { $profil = "" }
+if ($profil -match "function aufseher\b") {
+    $aufAst = [System.Management.Automation.Language.Parser]::ParseInput($profil, [ref]$null, [ref]$null)
+    $aufFns = @($aufAst.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "aufseher"
+    }, $false)) | Sort-Object { $_.Extent.StartOffset } -Descending
+    $aufBrauchtUpdate = $false
+    foreach ($fnAst in $aufFns) {
+        if ($fnAst.Extent.Text -notmatch 'to-spawn\\skripte\\wache\.py') { $aufBrauchtUpdate = $true }
+    }
+    if ($aufBrauchtUpdate) {
+        $bereinigtAuf = $profil
+        foreach ($fnAst in $aufFns) {
+            $s = $fnAst.Extent.StartOffset
+            $e = $fnAst.Extent.EndOffset
+            if ($e -lt $bereinigtAuf.Length -and $bereinigtAuf[$e] -eq "`r") { $e++ }
+            if ($e -lt $bereinigtAuf.Length -and $bereinigtAuf[$e] -eq "`n") { $e++ }
+            $bereinigtAuf = $bereinigtAuf.Substring(0, $s) + $bereinigtAuf.Substring($e)
+        }
+        $bereinigtAuf = [regex]::Replace($bereinigtAuf, "(?m)^# --- to-spawn Aufseher:[^\r\n]*\r?\n?", "")
+        $bereinigtAuf = [regex]::Replace($bereinigtAuf, "(\r?\n){3,}", "`n`n").TrimEnd("`r", "`n")
+        $profilNeuAuf = if ($bereinigtAuf.Length -gt 0) { $bereinigtAuf + "`n`n" + $aufseherBlock + "`n" } else { $aufseherBlock + "`n" }
+        Set-Content -Path $profilPfad -Value $profilNeuAuf -Encoding utf8 -NoNewline
+        Write-Host "Profil aktualisiert (function aufseher auf Skill-Rückfall umgestellt): $profilPfad"
+    } else {
+        Write-Host "Profil: function aufseher existiert schon — unverändert"
+    }
+} else {
+    $bereinigtAuf = $profil.TrimEnd("`r", "`n")
+    $profilNeuAuf = if ($bereinigtAuf.Length -gt 0) { $bereinigtAuf + "`n`n" + $aufseherBlock + "`n" } else { $aufseherBlock + "`n" }
+    Set-Content -Path $profilPfad -Value $profilNeuAuf -Encoding utf8 -NoNewline
     Write-Host "Profil ergänzt: function aufseher"
 }
 # leitstand <S> [unterbefehl]: Bau-Leitstand-Session der Spec in diesem Fenster (eigener Block, weil
@@ -199,6 +228,39 @@ function leitstand {
 }
 '@
     Write-Host "Profil ergänzt: function leitstand"
+}
+# Schatten-Profil prüfen: $PROFILE.CurrentUserCurrentHost überschreibt $PROFILE.CurrentUserAllHosts.
+# Enthält es veraltete bau/wache/aufseher/sessions-Funktionen ohne Skill-Rückfall, klar warnen (nie fremde Zeilen löschen).
+$schattenProfil = if ($env:TO_SPAWN_SCHATTEN_PROFIL) { $env:TO_SPAWN_SCHATTEN_PROFIL } else { $PROFILE.CurrentUserCurrentHost }
+if ($schattenProfil -and (Test-Path -LiteralPath $schattenProfil)) {
+    $schattenVoll = (Resolve-Path -LiteralPath $schattenProfil).Path
+    $profilVoll = (Resolve-Path -LiteralPath $profilPfad).Path
+    if ($schattenVoll -ne $profilVoll) {
+        $schattenText = Get-Content -LiteralPath $schattenVoll -Raw
+        if ($schattenText) {
+            $schattenAst = [System.Management.Automation.Language.Parser]::ParseInput($schattenText, [ref]$null, [ref]$null)
+            $schattenFns = @($schattenAst.FindAll({
+                param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -in @("bau", "wache", "aufseher", "sessions")
+            }, $false))
+            $veraltet = @()
+            foreach ($fnAst in $schattenFns) {
+                $erwartetSkript = switch ($fnAst.Name) {
+                    "bau" { 'to-spawn\\skripte\\bau\.py' }
+                    "sessions" { 'to-spawn\\skripte\\sessions_stand\.py' }
+                    default { 'to-spawn\\skripte\\wache\.py' }
+                }
+                if ($fnAst.Extent.Text -notmatch $erwartetSkript) {
+                    $veraltet += $fnAst.Name
+                }
+            }
+            $veraltet = @($veraltet | Sort-Object -Unique)
+            if ($veraltet.Count -gt 0) {
+                Write-Warning ("Schatten-Profil erkannt ($schattenVoll): veraltete Funktion(en) ohne Skill-Rückfall ($($veraltet -join ', ')) überschreiben $profilVoll — bitte dort entfernen oder aktualisieren.")
+            }
+        }
+    }
 }
 
 # Repo-Weiterleitungen (die Logik bleibt im Skill unter skripte/)

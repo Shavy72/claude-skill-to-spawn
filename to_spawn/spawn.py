@@ -276,7 +276,9 @@ def wt_tab_befehl(repo: Path, ticket: int, auftrag: str, *schalter: str) -> list
     ``schalter`` hängt weitere ``bau.py``-Schalter an (respawn am PC: ``--remote-control``).
     Bei Exit 0 schließt der Tab von selbst; bei Fehler ≠ 0 hält ``-NoExit`` ihn offen (#782).
     """
-    innen = f"python '{capo._bau_skript(repo)}' {ticket} --sofort"
+    skript = capo._bau_skript(repo)
+    skript_q = str(skript).replace("'", "''")
+    innen = f"python '{skript_q}' {ticket} --sofort"
     if auftrag:
         # wt trennt Tabs an ';' — der Auftrag darf keins enthalten; ' für pwsh verdoppeln.
         innen += " --auftrag '" + auftrag.replace(";", ",").replace("'", "''") + "'"
@@ -284,9 +286,14 @@ def wt_tab_befehl(repo: Path, ticket: int, auftrag: str, *schalter: str) -> list
         innen += " " + " ".join(schalter)
     # Kein ';' im -Command-Text (wt trennt Tabs an ';'); wie spawn_local.ps1 (#282/#782).
     innen += " && & { if ($LASTEXITCODE -eq 0) { exit 0 } }"
+    vorspann_teile: list[str] = []
+    if not (repo / "scripts" / "bau.py").is_file():
+        vorspann_teile.append(sitzung_env._pwsh_env_setzen("TO_SPAWN_REPO", str(repo)))
     vorspann = sitzung_env.pwsh_vorspann(repo)
     if vorspann:
-        innen = f"{vorspann} && {innen}"
+        vorspann_teile.append(vorspann)
+    if vorspann_teile:
+        innen = " && ".join([*vorspann_teile, innen])
     return [
         "wt",
         "-w",

@@ -83,7 +83,7 @@ if ($Tickets.Count -eq 0) {
 # Schon laufende Prozesse nie doppelt starten (Duplikat auf demselben Worktree = Gefahr, 17.09.2026 #187).
 # Worktree-Name wt-<N> wie config.worktree_pfad (L1 P7b, #79).
 $laufend = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='claude.exe'" |
-    Where-Object { $_.CommandLine -match 'bau\.py (\d+)|wache\.py (\d+)|[\\/]wt-(\d+)\b' } |
+    Where-Object { $_.CommandLine -match 'bau\.py["'']?\s+(\d+)|wache\.py["'']?\s+(\d+)|[\\/]wt-(\d+)\b' } |
     ForEach-Object { [int]($Matches[1] + $Matches[2] + $Matches[3]) } | Sort-Object -Unique
 # Fertig gebaute Tickets nicht mehr starten (bau.py würde sofort enden, der Tab bliebe als Leiche).
 # Regel nur in to_spawn/ticket_zustand.py (#279): `zu-bauen` nennt, was noch zu bauen ist; unbekannter Stand fehlt dort.
@@ -135,12 +135,52 @@ if (-not $DryRun) {
 }
 if ($cmds.Count -eq 0) { Write-Host "Nichts zu starten."; exit 0 }
 
-# WICHTIG: keine Umgebungs-Variablen und keine ';' in den -Command-Text (wt liest ';' als Tab-Trenner).
-# Env (Transkript-Persistenz) setzt bau.py/wache.py selbst.
+# Direkter Python-Start je Tab (nie über fragile Shell-Profil-Funktionen bau/wache/leitstand).
+# Wie Linux spawn_srv.sh und aufpasser.pc_wache_wt_befehl: Repo-Weiterleitung falls vorhanden,
+# sonst Skill-Skript direkt mit Set-Item Env:TO_SPAWN_REPO (ohne ';', weil wt Tabs an ';' trennt).
+function _PsQuote([string]$wert) {
+    return "'" + ($wert -replace "'", "''") + "'"
+}
+
+function _Skript-Pfad([string]$name) {
+    $imRepo = Join-Path (Join-Path $repo "scripts") $name
+    if (Test-Path -LiteralPath $imRepo) { return @{ Pfad = $imRepo; IstRepo = $true } }
+    return @{ Pfad = (Join-Path (Join-Path $PSScriptRoot "skripte") $name); IstRepo = $false }
+}
+
+function _Tab-Befehl([string]$titel) {
+    $teile = @()
+    if ($titel -match '^wache\s+(\d+)$') {
+        $nr = $Matches[1]
+        $ziel = _Skript-Pfad "wache.py"
+        $aufruf = "$py $(_PsQuote $ziel.Pfad) $nr"
+        if (-not $ziel.IstRepo) { $teile += "Set-Item Env:TO_SPAWN_REPO $(_PsQuote $repo)" }
+    } elseif ($titel -match '^leitstand\s+(\d+)$') {
+        $nr = $Matches[1]
+        $skript = Join-Path (Join-Path $PSScriptRoot "skripte") "leitstand.py"
+        $aufruf = "$py $(_PsQuote $skript) $nr sitzung"
+        $teile += "Set-Item Env:PYTHONIOENCODING 'utf-8'"
+        $teile += "Set-Item Env:TO_SPAWN_REPO $(_PsQuote $repo)"
+    } elseif ($titel -match '^bau\s+(\d+)$') {
+        $nr = $Matches[1]
+        $ziel = _Skript-Pfad "bau.py"
+        $aufruf = "$py $(_PsQuote $ziel.Pfad) $nr"
+        if (-not $ziel.IstRepo) { $teile += "Set-Item Env:TO_SPAWN_REPO $(_PsQuote $repo)" }
+    } else {
+        throw "Unbekannter Tab-Eintrag: $titel"
+    }
+    if ($env:TO_SPAWN_HOME -and $env:TO_SPAWN_HOME.Trim()) { $teile += "Set-Item Env:TO_SPAWN_HOME $(_PsQuote $env:TO_SPAWN_HOME.Trim())" }
+    if ($env:TO_SPAWN_MASCHINE -and $env:TO_SPAWN_MASCHINE.Trim()) { $teile += "Set-Item Env:TO_SPAWN_MASCHINE $(_PsQuote $env:TO_SPAWN_MASCHINE.Trim())" }
+    $teile += $aufruf
+    return ($teile -join " && ")
+}
+
+# WICHTIG: keine ';' in den -Command-Text (wt liest ';' als Tab-Trenner).
 # Teil C (#282): bei Exit 0 (z. B. „nichts zu tun“) schließt der Tab von selbst; bei Fehler bleibt -NoExit offen.
 $parts = @()
 foreach ($c in $cmds) {
-    $parts += @("new-tab", "--title", "`"$c`"", "-d", "`"$repo`"", "pwsh", "-NoExit", "-Command", "`"$c && & { if (`$LASTEXITCODE -eq 0) { exit 0 } }`"")
+    $tabBefehl = _Tab-Befehl $c
+    $parts += @("new-tab", "--title", "`"$c`"", "-d", "`"$repo`"", "pwsh", "-NoExit", "-Command", "`"$tabBefehl && & { if (`$LASTEXITCODE -eq 0) { exit 0 } }`"")
     $parts += ";"
 }
 $parts = $parts[0..($parts.Count - 2)]
@@ -152,5 +192,5 @@ if ($DryRun) { Write-Host "wt $argLine"; exit 0 }
 Start-Process wt -ArgumentList $argLine
 Start-Sleep -Seconds 10
 $env:PYTHONIOENCODING = "utf-8"
-if (-not (Test-Path "./scripts/sessions_stand.py")) { python "$PSScriptRoot/skripte/sessions_stand.py" $Spec; exit 0 }
-python ./scripts/sessions_stand.py $Spec
+if (-not (Test-Path "./scripts/sessions_stand.py")) { & $py "$PSScriptRoot/skripte/sessions_stand.py" $Spec; exit 0 }
+& $py ./scripts/sessions_stand.py $Spec

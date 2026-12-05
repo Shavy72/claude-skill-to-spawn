@@ -32,10 +32,10 @@ HILFEN = SKILL / "tests" / "hilfen"
 SKRIPTE = SKILL / "skripte"
 sys.path.insert(0, str(SKILL))
 
-from to_spawn import aufpasser
+from to_spawn import aufpasser  # noqa: E402
 
 pytestmark = pytest.mark.braucht("tmux")  # (#68)
-from to_spawn.waechter_lauf import transkript_ordner
+from to_spawn.waechter_lauf import transkript_ordner  # noqa: E402
 
 SOCKET = f"aufpasser-test-{os.getpid()}"
 #: Deploy-Muster, das nie trifft — sonst würde ein echter Deploy/Gate auf dem
@@ -695,7 +695,7 @@ def test_cron_einrichten_ersetzt_alte_zeile(
     assert len(aufpasser_zeilen) == 1
     assert "/home/x/aufpasser" not in aufpasser_zeilen[0]
     assert str(SKRIPTE / "aufpasser.py") in aufpasser_zeilen[0]
-    assert aufpasser_zeilen[0].startswith("*/15 * * * * ")
+    assert aufpasser_zeilen[0].startswith("*/5 * * * * ")
     assert f"{zustand}/cron.out" in aufpasser_zeilen[0]
     assert "0 3 * * * /usr/bin/backup.sh" in zeilen
     assert 'MAILTO=""' in zeilen

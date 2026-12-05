@@ -171,7 +171,7 @@ def test_trockenlauf_mehrere_tabs_nur_ein_semikolon_als_tab_trenner(tmp_path: Pa
     befehle = _command_werte(wt_zeile)
     assert len(befehle) == 2, wt_zeile
     for nr, befehl in zip((TICKET_A, TICKET_B), befehle, strict=True):
-        assert befehl.startswith(f"bau {nr} "), befehl
+        assert re.search(rf"python3?\s+'.*bau\.py'\s+{nr}\s+&&", befehl), befehl
         assert ";" not in befehl, befehl
         assert "$LASTEXITCODE -eq 0" in befehl, befehl
         assert "exit 0" in befehl, befehl
@@ -195,23 +195,25 @@ def test_pwsh_tab_schliesst_bei_exit_0_und_bleibt_bei_fehler(tmp_path: Path) -> 
     befehle = _command_werte(wt_zeile)
     assert len(befehle) == 1, wt_zeile
     tab_befehl = befehle[0]
+    bau_skript = tmp_path / "repo" / "scripts" / "bau.py"
 
-    py_pfad = str(PY).replace("'", "''")
-    # 1) Exit 0 („nichts zu tun“) → pwsh endet von selbst mit 0 (Tab schließt).
-    fn_ok = f"function bau {{ & '{py_pfad}' -c \"import sys; print('bau {TICKET_A}: nichts zu tun'); sys.exit(0)\" }}"
-    beendet, rc = _pwsh_tab_probe(f"{fn_ok}\n{tab_befehl}", warte_s=6.0)
+    # 1) Exit 0 („nichts zu tun“) → pwsh endet von selbst mit 0 (Tab schließt), auch bei kaputter Profil-Funktion.
+    bau_skript.write_text(f"import sys\nprint('bau {TICKET_A}: nichts zu tun')\nsys.exit(0)\n", encoding="utf-8")
+    gift_profil = 'function bau { Write-Error "ALT_PROFIL_KAPUTT"; exit 99 }'
+    beendet, rc = _pwsh_tab_probe(f"{gift_profil}\n{tab_befehl}", warte_s=6.0)
     assert beendet and rc == 0, f"Exit 0 muss Tab schließen (beendet={beendet}, rc={rc}, cmd={tab_befehl})"
 
     # 2) Exit 0 mit stderr-Ausgabe → schließt ebenfalls sauber.
-    fn_stderr = f"function bau {{ & '{py_pfad}' -c \"import sys; sys.stderr.write('info\\n'); sys.exit(0)\" }}"
-    beendet, rc = _pwsh_tab_probe(f"{fn_stderr}\n{tab_befehl}", warte_s=6.0)
+    bau_skript.write_text("import sys\nsys.stderr.write('info\\n')\nsys.exit(0)\n", encoding="utf-8")
+    beendet, rc = _pwsh_tab_probe(tab_befehl, warte_s=6.0)
     assert beendet and rc == 0, f"Exit 0 mit stderr muss Tab schließen (beendet={beendet}, rc={rc})"
 
-    # 3) Exit 2 (z. B. gh-Fehler fail-closed, mit `return` wie im Profil aus install.ps1) → Tab bleibt offen.
-    fn_err2 = f"function bau {{ & '{py_pfad}' -c 'import sys; sys.exit(2)'; return }}"
-    beendet, rc = _pwsh_tab_probe(f"{fn_err2}\n{tab_befehl}", warte_s=2.0)
+    # 3) Exit 2 (z. B. gh-Fehler fail-closed) → Tab bleibt offen.
+    bau_skript.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
+    beendet, rc = _pwsh_tab_probe(tab_befehl, warte_s=2.0)
     assert not beendet, f"Exit 2 muss Tab offen halten (beendet={beendet}, rc={rc})"
 
-    # 4) Fehlende Profil-Funktion (PowerShell-Fehler) → Tab bleibt offen.
+    # 4) Fehlendes Skript (Python/Start-Fehler) → Tab bleibt offen.
+    bau_skript.unlink()
     beendet, rc = _pwsh_tab_probe(tab_befehl, warte_s=2.0)
-    assert not beendet, f"PowerShell-Fehler muss Tab offen halten (beendet={beendet}, rc={rc})"
+    assert not beendet, f"Start-Fehler muss Tab offen halten (beendet={beendet}, rc={rc})"
