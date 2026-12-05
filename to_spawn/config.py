@@ -488,16 +488,27 @@ def worktree_basis_fuer(konfig: Mapping[str, Any], plattform: str | None = None)
     return kandidat
 
 
+def _pfad_erweitern(pfad: str | Path) -> Path:
+    """Löst ``~`` über :func:`expand_heim` auf; ohne ``HOME``/``USERPROFILE`` Rückfall auf ``Path.expanduser`` (#212)."""
+    try:
+        return expand_heim(pfad)
+    except KeinHeimOrdner:
+        try:
+            return Path(pfad).expanduser()
+        except RuntimeError:
+            return Path(pfad)
+
+
 def _worktree_basis_mit_quelle(repo: Path | None = None) -> tuple[Path, bool]:
     """``(basis_pfad, explizit)`` — einzige 3-Stufen-Regel für :func:`worktree_basis` und :func:`worktree_pfad`."""
     if repo is None and os.environ.get("TO_SPAWN_REPO"):
-        repo = expand_heim(os.environ["TO_SPAWN_REPO"])
+        repo = _pfad_erweitern(os.environ["TO_SPAWN_REPO"])
     basis = worktree_basis_fuer(lade(repo))
     if basis:
-        return expand_heim(basis), True
+        return _pfad_erweitern(basis), True
     if os.environ.get("BAU_WT_DIR"):
-        return expand_heim(os.environ["BAU_WT_DIR"]), True
-    return expand_heim(worktree_basis_vorgabe(repo or Path.cwd())), False
+        return _pfad_erweitern(os.environ["BAU_WT_DIR"]), True
+    return _pfad_erweitern(worktree_basis_vorgabe(repo or Path.cwd())), False
 
 
 def worktree_basis(repo: Path | None = None) -> Path:
@@ -518,7 +529,7 @@ def worktree_pfad(ticket: str | int, repo: Path | None = None) -> str:
     hier (#204). ``repo`` = Repo-Wurzel (sonst ``TO_SPAWN_REPO`` bzw. der aktuelle Ordner).
     """
     if repo is None and os.environ.get("TO_SPAWN_REPO"):
-        repo = expand_heim(os.environ["TO_SPAWN_REPO"])
+        repo = _pfad_erweitern(os.environ["TO_SPAWN_REPO"])
     basis, explizit = _worktree_basis_mit_quelle(repo)
     ziel = basis / f"wt-{ticket}"
     if explizit or ziel.is_dir():
@@ -527,7 +538,7 @@ def worktree_pfad(ticket: str | int, repo: Path | None = None) -> str:
     # nie flach ``~/wt/wt-<N>`` (Namens-Kollision mit anderen Repos). Ein schon vorhandener flacher
     # Altbestand desselben Repos bleibt weiter auffindbar; neu angelegt wird aber immer mit Repo-Namen.
     eigen = repo or Path.cwd()
-    flach = expand_heim("C:/dev" if sys.platform == "win32" else "~/wt") / f"wt-{ticket}"
+    flach = _pfad_erweitern("C:/dev" if sys.platform == "win32" else "~/wt") / f"wt-{ticket}"
     if flach.is_dir() and _fremder_besitzer(flach, eigen) is None and _repo_kennung(flach) == _repo_kennung(eigen):
         return flach.as_posix()
     return ziel.as_posix()

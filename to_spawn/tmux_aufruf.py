@@ -340,7 +340,7 @@ def _schliesse_wenn_eigen(repo: Path, name: str, *, verzoegert: bool = False) ->
             tmux_cmd.extend(["-S", env_socket])
         kill_befehl = shlex.join([*tmux_cmd, "kill-session", "-t", ziel])
         try:
-            aufrufen("run-shell", "-b", f"sleep {EIGENE_SITZUNG_VERZOEGERUNG_S} && {kill_befehl}")
+            aufrufen("run-shell", "-b", f"sleep {EIGENE_SITZUNG_VERZOEGERUNG_S} && {kill_befehl}", start=True)
             return
         except TmuxFehler as fehler:
             log.warning("Verzögertes Schließen von %s gescheitert (%s) — schließe sofort", name, fehler)

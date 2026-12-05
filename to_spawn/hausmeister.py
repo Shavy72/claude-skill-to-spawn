@@ -2745,36 +2745,25 @@ def _ohne_git_regeln(
 
 
 def _tmux_sitzungen_lesen(*, fehlend_ist_fehler: bool = False) -> list[str]:
-    """Namen laufender tmux-Sitzungen (nutzt ``capo._tmux_befehl()`` für ``TO_SPAWN_TMUX``).
+    """Namen laufender tmux-Sitzungen (über :func:`tmux_aufruf.aufrufen` für ``TO_SPAWN_TMUX``).
 
     Ohne laufenden Server ``[]``. Bei fehlendem ``tmux``: ``[]`` für ``fehlend_ist_fehler=False``,
     sonst fail-closed :class:`_Bleibt` (z. B. im Linux-Fangnetz).
     """
-    from to_spawn import capo  # spät: capo importiert hausmeister
+    from to_spawn import tmux_aufruf  # spät: tmux_aufruf hält die tmux-Aufruftür
 
     try:
-        lauf = subprocess.run(
-            [*capo._tmux_befehl(), "list-sessions", "-F", "#{session_name}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=GH_ZEITLIMIT_S,
-            check=False,
-            **prozessbaum.fensterlos(),
-        )
-    except FileNotFoundError:
-        if fehlend_ist_fehler:
-            raise _Bleibt("tmux nicht aufrufbar", fehler=True) from None
-        return []
-    except (OSError, subprocess.TimeoutExpired) as fehler:
-        raise _Bleibt(f"tmux nicht abfragbar: {_kurz(fehler)}", fehler=True) from None
-    if lauf.returncode != 0:
-        klein = (lauf.stderr or "").lower()
+        ausgabe = tmux_aufruf.aufrufen("list-sessions", "-F", "#{session_name}")
+    except tmux_aufruf.TmuxFehler as fehler:
+        if isinstance(fehler.__cause__, FileNotFoundError):
+            if fehlend_ist_fehler:
+                raise _Bleibt("tmux nicht aufrufbar", fehler=True) from None
+            return []
+        klein = (fehler.stderr or "").lower()
         if "no server running" in klein or "error connecting" in klein:
             return []
-        raise _Bleibt(f"tmux nicht abfragbar: {lauf.stderr.strip()[:200]}", fehler=True)
-    return lauf.stdout.split()
+        raise _Bleibt(f"tmux nicht abfragbar: {fehler.stderr.strip()[:200]}", fehler=True) from None
+    return ausgabe.split()
 
 
 def _tmux_sitzungen() -> list[str]:
