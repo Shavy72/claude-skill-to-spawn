@@ -118,9 +118,10 @@ CHROME_MCP = sitzung_filter.CHROME_MCP
 STAFFEL_HOOK_SKILL = Path(_SKILL) / "skripte" / "hooks" / "staffel_stop.py"
 
 
-def staffel_hook_pfad(repo: Path = REPO) -> Path:
+def staffel_hook_pfad(repo: Path | None = None) -> Path:
     """Repo-Kopie ``scripts/hooks/staffel_stop.py`` wenn vorhanden, sonst die des Skills (#257)."""
-    eigene = repo / "scripts" / "hooks" / "staffel_stop.py"
+    ziel = REPO if repo is None else repo
+    eigene = ziel / "scripts" / "hooks" / "staffel_stop.py"
     return eigene if eigene.is_file() else STAFFEL_HOOK_SKILL
 
 
@@ -1068,10 +1069,19 @@ def main() -> int:
         help="Auftrag dieser Runde (#285): kommt als Abschnitt „## Auftrag dieser Runde“ vor den "
         "Prompt; auch als Umgebungsvariable BAU_AUFTRAG (ohne beides bleibt der Prompt gleich)",
     )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        metavar="PFAD",
+        help="Repo-Ordner ausdrücklich vorgeben (Vorrang vor TO_SPAWN_REPO und aktuellem Ordner)",
+    )
     args = parser.parse_args()
     ticket = str(args.ticket)
     # GitHub-Slug verbindlich (#257 F5): kein GitHub-Origin → Exit 2 mit Grund, kein Rückfall.
-    global GH_REPO, START_WARNUNG_TICKET
+    global REPO, MANIFEST_DIR, GH_REPO, START_WARNUNG_TICKET
+    if args.repo:
+        REPO = Path(args.repo).expanduser().resolve()
+        MANIFEST_DIR = manifest_ordner(REPO)
     GH_REPO = gh_repo_ermitteln(REPO)
     if args.probesitz:
         args.sofort = True

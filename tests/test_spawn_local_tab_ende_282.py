@@ -171,7 +171,7 @@ def test_trockenlauf_mehrere_tabs_nur_ein_semikolon_als_tab_trenner(tmp_path: Pa
     befehle = _command_werte(wt_zeile)
     assert len(befehle) == 2, wt_zeile
     for nr, befehl in zip((TICKET_A, TICKET_B), befehle, strict=True):
-        assert re.search(rf"python3?\s+'.*bau\.py'\s+{nr}\s+&&", befehl), befehl
+        assert re.search(rf"python3?\s+'.*bau\.py'\s+{nr}\s+--repo\s+'.+?'\s+&&", befehl), befehl
         assert ";" not in befehl, befehl
         assert "$LASTEXITCODE -eq 0" in befehl, befehl
         assert "exit 0" in befehl, befehl

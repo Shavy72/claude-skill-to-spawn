@@ -81,10 +81,107 @@ if ($Tickets.Count -eq 0) {
 }
 
 # Schon laufende Prozesse nie doppelt starten (Duplikat auf demselben Worktree = Gefahr, 17.09.2026 #187).
+# Repo-Zuordnung schützt bei mehreren Repos am selben PC (z. B. Spec #1 in Repo A blockiert nicht Spec #1 in Repo B).
+function _Norm-Pfad([string]$pfad) {
+    if (-not $pfad) { return "" }
+    $sauber = $pfad.Trim()
+    if ($sauber.Length -ge 2 -and (($sauber.StartsWith("'") -and $sauber.EndsWith("'")) -or ($sauber.StartsWith('"') -and $sauber.EndsWith('"')))) {
+        $zitat = $sauber[0]
+        $sauber = $sauber.Substring(1, $sauber.Length - 2)
+        if ($zitat -eq "'") { $sauber = $sauber -replace "''", "'" }
+    }
+    if ($sauber -match '^(?:\\\\\?\\|//\?/)UNC[\\/](.+)$') { $sauber = '\\' + $Matches[1] }
+    elseif ($sauber -match '^(?:\\\\\?\\|//\?/)(.+)$') { $sauber = $Matches[1] }
+    try {
+        if ($sauber -and (Test-Path -LiteralPath $sauber)) {
+            $aufgeloest = (Resolve-Path -LiteralPath $sauber).Path
+            if ($aufgeloest -match '^(?:\\\\\?\\|//\?/)UNC[\\/](.+)$') { $aufgeloest = '\\' + $Matches[1] }
+            elseif ($aufgeloest -match '^(?:\\\\\?\\|//\?/)(.+)$') { $aufgeloest = $Matches[1] }
+            $sauber = $aufgeloest
+        }
+    } catch {}
+    $sauber = ($sauber -replace '/', '\')
+    while ($sauber.Length -gt 3 -and $sauber.EndsWith('\')) { $sauber = $sauber.Substring(0, $sauber.Length - 1) }
+    return $sauber.ToLowerInvariant()
+}
+
+function _Repo-Aus-Zeile([string]$cmd) {
+    if (-not $cmd) { return $null }
+    if ($cmd -match '--repo(?:\s+|=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+))') {
+        $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
+        if ($wert) { return $wert }
+    }
+    if ($cmd -match '(?:^|[\s"''&])([A-Za-z]:[\\/][^"''&|;]*?)[\\/](?:scripts)[\\/](?:bau|wache)\.py(?:[\s"'']|$)') {
+        if ($Matches[1]) { return $Matches[1] }
+    }
+    if ($cmd -match '(?i)(?:Set-Item\s+(?:-Path\s+)?Env:TO_SPAWN_REPO(?:\s+-Value)?\s+|\$env:TO_SPAWN_REPO\s*=\s*|TO_SPAWN_REPO=)(?:''((?:[^'']|'''')+)''|"([^"]+)"|([^\s"''&|;]+))') {
+        $wert = if ($Matches[1]) { $Matches[1] -replace "''", "'" } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
+        if ($wert) { return $wert }
+    }
+    return $null
+}
+
+function _Worktree-Repo([string]$cmd) {
+    if (-not $cmd) { return $null }
+    if ($cmd -match '([A-Za-z]:[\\/][^"''&|;]*?[\\/]wt-\d+)\b') {
+        $wt = $Matches[1]
+        $gitDatei = Join-Path $wt ".git"
+        if (Test-Path -LiteralPath $gitDatei -PathType Leaf) {
+            try {
+                $zeile = (Get-Content -LiteralPath $gitDatei -TotalCount 1 -Encoding UTF8).Trim()
+                if ($zeile -match '(?i)^gitdir:\s*(.+)$') {
+                    $gitdir = $Matches[1].Trim()
+                    if (-not [System.IO.Path]::IsPathRooted($gitdir)) { $gitdir = Join-Path $wt $gitdir }
+                    $commonDatei = Join-Path $gitdir "commondir"
+                    if (Test-Path -LiteralPath $commonDatei -PathType Leaf) {
+                        $commonRel = (Get-Content -LiteralPath $commonDatei -TotalCount 1 -Encoding UTF8).Trim()
+                        $common = if ([System.IO.Path]::IsPathRooted($commonRel)) { $commonRel } else { Join-Path $gitdir $commonRel }
+                        $commonVoll = [System.IO.Path]::GetFullPath($common)
+                        if ((Split-Path -Leaf $commonVoll).ToLowerInvariant() -eq ".git") {
+                            return (Split-Path -Parent $commonVoll)
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+    return $null
+}
+
+function _Prozess-Passt-Zu-Repo($proc, [string]$zielNorm, [hashtable]$procById) {
+    $aktuell = $proc
+    $besucht = @{}
+    for ($i = 0; $i -lt 12 -and $null -ne $aktuell; $i++) {
+        $pidWert = [int]$aktuell.ProcessId
+        if ($besucht.ContainsKey($pidWert)) { break }
+        $besucht[$pidWert] = $true
+        $gefunden = _Repo-Aus-Zeile $aktuell.CommandLine
+        if ($gefunden) { return ((_Norm-Pfad $gefunden) -eq $zielNorm) }
+        $ppid = [int]$aktuell.ParentProcessId
+        if ($ppid -le 0 -or -not $procById.ContainsKey($ppid)) { break }
+        $aktuell = $procById[$ppid]
+    }
+    $wtRepo = _Worktree-Repo $proc.CommandLine
+    if ($wtRepo) { return ((_Norm-Pfad $wtRepo) -eq $zielNorm) }
+    return $true
+}
+
+$repoNorm = _Norm-Pfad $repo
+$alleProzesse = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='claude.exe' OR Name='pwsh.exe' OR Name='powershell.exe'")
+$procById = @{}
+foreach ($p in $alleProzesse) { $procById[[int]$p.ProcessId] = $p }
 # Worktree-Name wt-<N> wie config.worktree_pfad (L1 P7b, #79).
-$laufend = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='claude.exe'" |
-    Where-Object { $_.CommandLine -match 'bau\.py["'']?\s+(\d+)|wache\.py["'']?\s+(\d+)|[\\/]wt-(\d+)\b' } |
-    ForEach-Object { [int]($Matches[1] + $Matches[2] + $Matches[3]) } | Sort-Object -Unique
+$laufend = @($alleProzesse |
+    Where-Object {
+        ($_.Name -eq 'python.exe' -or $_.Name -eq 'claude.exe') -and
+        ($_.CommandLine -match 'bau\.py["'']?\s+(\d+)|wache\.py["'']?\s+(\d+)|[\\/]wt-(\d+)\b') -and
+        (_Prozess-Passt-Zu-Repo $_ $repoNorm $procById)
+    } |
+    ForEach-Object {
+        if ($_.CommandLine -match 'bau\.py["'']?\s+(\d+)|wache\.py["'']?\s+(\d+)|[\\/]wt-(\d+)\b') {
+            [int]($Matches[1] + $Matches[2] + $Matches[3])
+        }
+    } | Sort-Object -Unique)
 # Fertig gebaute Tickets nicht mehr starten (bau.py würde sofort enden, der Tab bliebe als Leiche).
 # Regel nur in to_spawn/ticket_zustand.py (#279): `zu-bauen` nennt, was noch zu bauen ist; unbekannter Stand fehlt dort.
 $ErrorActionPreference = "Continue"
@@ -111,8 +208,12 @@ if (-not $OhneWache) {
     & $py "$PSScriptRoot/skripte/leitstand.py" "$Spec" aktiv | Out-Null
     $lsAktiv = $LASTEXITCODE
     $ErrorActionPreference = $eapVorher
-    $lsLaeuft = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-        Where-Object { $_.CommandLine -match ('leitstand\.py["'']?\s+{0}\s+sitzung' -f $Spec) }
+    $lsLaeuft = @($alleProzesse |
+        Where-Object {
+            $_.Name -eq 'python.exe' -and
+            ($_.CommandLine -match ('leitstand\.py["'']?\s+{0}\s+sitzung' -f $Spec)) -and
+            (_Prozess-Passt-Zu-Repo $_ $repoNorm $procById)
+        })
     if ($lsAktiv -eq 0 -and -not $lsLaeuft) { $cmds += "leitstand $Spec" }
     elseif ($lsLaeuft) { Write-Host "leitstand $Spec läuft schon — übersprungen" -ForegroundColor Yellow }
 }
@@ -153,7 +254,7 @@ function _Tab-Befehl([string]$titel) {
     if ($titel -match '^wache\s+(\d+)$') {
         $nr = $Matches[1]
         $ziel = _Skript-Pfad "wache.py"
-        $aufruf = "$py $(_PsQuote $ziel.Pfad) $nr"
+        $aufruf = "$py $(_PsQuote $ziel.Pfad) $nr --repo $(_PsQuote $repo)"
         if (-not $ziel.IstRepo) { $teile += "Set-Item Env:TO_SPAWN_REPO $(_PsQuote $repo)" }
     } elseif ($titel -match '^leitstand\s+(\d+)$') {
         $nr = $Matches[1]
@@ -164,7 +265,7 @@ function _Tab-Befehl([string]$titel) {
     } elseif ($titel -match '^bau\s+(\d+)$') {
         $nr = $Matches[1]
         $ziel = _Skript-Pfad "bau.py"
-        $aufruf = "$py $(_PsQuote $ziel.Pfad) $nr"
+        $aufruf = "$py $(_PsQuote $ziel.Pfad) $nr --repo $(_PsQuote $repo)"
         if (-not $ziel.IstRepo) { $teile += "Set-Item Env:TO_SPAWN_REPO $(_PsQuote $repo)" }
     } else {
         throw "Unbekannter Tab-Eintrag: $titel"

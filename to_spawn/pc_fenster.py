@@ -13,6 +13,7 @@ PC ist :func:`abloesen`, die Tür ``respawn.abloesen`` fängt ihre Fehler. Alles
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -232,10 +233,17 @@ def tab_pid(ticket: int, bau_pid: int) -> int | None:
     return tab_pid_aus(prozessbaum.prozesse(), ticket, bau_pid)
 
 
-def lauf_aus(prozesse: dict[int, tuple[int, str, int]], ticket: int) -> Lauf:
+def lauf_aus(
+    prozesse: dict[int, tuple[int, str, int]],
+    ticket: int,
+    *,
+    repo: Path | None = None,
+    echte_prozesse: bool = False,
+) -> Lauf:
     """:class:`Lauf` aus einer Prozessliste (PID → Eltern-PID, Kommandozeile, FILETIME-Start).
 
     Reine Logik; Kinder, die vor ihrem Eltern starteten, sind recycelte PIDs und zählen nicht.
+    Ist ``repo`` gesetzt, werden ``bau.py``-Prozesse fremder Repos strikt übersprungen.
     """
     kinder = _kinder_karte(prozesse)
 
@@ -247,11 +255,18 @@ def lauf_aus(prozesse: dict[int, tuple[int, str, int]], ticket: int) -> Lauf:
             offen.extend(kinder.get(k, []))
         return alle
 
-    muster = re.compile(rf"bau\.py[\"']?\s+{ticket}(\s|$)")
+    muster = re.compile(
+        rf"bau\.py[\"']?\s+(?:--repo(?:=(?:'(?:[^']|'')*'|\"[^\"]*\"|\S+)|\s+(?:'(?:[^']|'')*'|\"[^\"]*\"|\S+))\s+)?{ticket}(\s|$)"
+    )
     treffer = {p for p, (_, zeile, _) in prozesse.items() if muster.search(zeile) and "python" in zeile.lower()}
     # Die Tab-Zeile ``pwsh -Command "python '…bau.py' <N>"`` trifft das Muster auch; ``bau.py``
     # ist der Treffer ohne Treffer-Kind (sonst hinge es an der Reihenfolge der Prozessliste).
     for bau in (p for p in treffer if not treffer.intersection(kinder.get(p, []))):
+        if repo is not None and not prozessbaum._passt_zu_ziel_repo(
+            prozessbaum.prozess_repo(bau, prozesse, echte_prozesse=echte_prozesse),
+            repo,
+        ):
+            continue
         for pid in nachkommen(bau):
             # Die Liste hat immer Windows-Form (``prozesse()`` unter Windows), egal wo die Logik läuft.
             if not _werkzeug.ist_session_zeile(prozesse[pid][1], windows=True):
@@ -261,13 +276,22 @@ def lauf_aus(prozesse: dict[int, tuple[int, str, int]], ticket: int) -> Lauf:
                 (t := _unix(prozesse[k][2])) is not None and t - start >= WERKZEUG_NACH_S for k in nachkommen(pid)
             )
             tab = _tab_pid_fuer(prozesse, kinder, bau, ticket)
+            if (
+                tab is not None
+                and repo is not None
+                and not prozessbaum._passt_zu_ziel_repo(
+                    prozessbaum.prozess_repo(tab, prozesse, echte_prozesse=echte_prozesse),
+                    repo,
+                )
+            ):
+                tab = None
             return Lauf(tab, bau, pid, start, arbeitet)
     return Lauf(None, None, None, None, False)
 
 
-def lauf(ticket: int) -> Lauf:
+def lauf(ticket: int, *, repo: Path | None = None) -> Lauf:
     """:func:`lauf_aus` über die echte Prozessliste."""
-    return lauf_aus(prozessbaum.prozesse(), ticket)
+    return lauf_aus(prozessbaum.prozesse(), ticket, repo=repo, echte_prozesse=True)
 
 
 def still_s(repo: Path, ticket: int, jetzt: float) -> float | None:
@@ -281,7 +305,7 @@ def still_s(repo: Path, ticket: int, jetzt: float) -> float | None:
     """
     from to_spawn.waechter_lauf import transkript_ordner  # spät: Kreis über respawn
 
-    jetzt_lauf = lauf(ticket)
+    jetzt_lauf = lauf(ticket, repo=repo)
     if jetzt_lauf.session_pid is None:
         return None
     if jetzt_lauf.werkzeug_arbeitet:
@@ -306,8 +330,8 @@ class PcWerkzeug:
     def alte_session(self, repo: Path, spec: int, ticket: int) -> Alte:
         return alte_session(repo, spec, ticket)
 
-    def lauf(self, ticket: int) -> Lauf:
-        return lauf(ticket)
+    def lauf(self, ticket: int, *, repo: Path | None = None) -> Lauf:
+        return lauf(ticket, repo=repo)
 
     def baum_beenden(self, pid: int) -> bool:
         return baum_beenden(pid)
@@ -365,6 +389,14 @@ def handoff_datei(wt: Path, ticket: int, seit: float | None) -> Path | None:
     return None
 
 
+def _werkzeug_lauf(w: PcWerkzeug, ticket: int, repo: Path | None) -> Lauf:
+    """Ruft ``w.lauf`` mit ``repo`` auf, wenn die Signatur ``repo`` akzeptiert (Test-Fakes bleiben kompatibel)."""
+    params = inspect.signature(w.lauf).parameters
+    if "repo" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return w.lauf(ticket, repo=repo)
+    return w.lauf(ticket)
+
+
 def abloesen(a: Auftrag, w: PcWerkzeug) -> Ergebnis:
     """Ablösung am PC (#501 E10): alte Session samt ``bau.py`` beenden, neuer Tab, Beleg.
 
@@ -375,7 +407,7 @@ def abloesen(a: Auftrag, w: PcWerkzeug) -> Ergebnis:
 
     alt = w.alte_session(a.repo, a.spec, a.ticket)
     opfer = alt.bau_pid or alt.session_pid
-    jetzt_lauf = w.lauf(a.ticket)
+    jetzt_lauf = _werkzeug_lauf(w, a.ticket, a.repo)
     if jetzt_lauf.tab_pid and jetzt_lauf.bau_pid == alt.bau_pid:
         opfer = jetzt_lauf.tab_pid  # Tab-pwsh trägt nur diese Session → alter Tab geht mit
     # Ohne gemerkten Eingriff zählen nur Handoffs nach dem Start der alten Session
