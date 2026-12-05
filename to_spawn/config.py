@@ -42,7 +42,7 @@ import sys
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import prozessbaum, skill_stand, vorgaben
@@ -288,8 +288,19 @@ def _mische(vorgabe: dict[str, Any], eigen: dict[str, Any]) -> dict[str, Any]:
     return ergebnis
 
 
+def _ist_windows_pfad_text(text: str) -> bool:
+    """``True``, wenn ``text`` nach Windows-Laufwerks-, Extended-Length- oder UNC-Pfad aussieht."""
+    return bool(
+        re.match(r"^(?:\\\\\?\\|//\?/)?[A-Za-z]:(?:[\\/]|$)", text)
+        or re.match(r"^(?:\\\\\?\\|//\?/)[Uu][Nn][Cc][\\/][^\\/]+[\\/][^\\/]+", text)
+        or re.match(r"^(?:\\\\|//)[^\\/]+[\\/][^\\/]+", text)
+    )
+
+
 def repo_wurzel(start: Path | None = None) -> Path:
     """Nächstgelegener Ordner mit ``.git`` ab ``start`` (sonst ``start`` selbst)."""
+    if start is not None and os.name != "nt" and _ist_windows_pfad_text(str(start)):
+        return start
     pfad = (start or Path.cwd()).resolve()
     for kandidat in [pfad, *pfad.parents]:
         if (kandidat / ".git").exists():
@@ -499,16 +510,88 @@ def _pfad_erweitern(pfad: str | Path) -> Path:
             return Path(pfad)
 
 
+#: Einmal-Merker gegen Log-Spam bei Selbst-Kollision von ``worktree_basis`` mit dem Hauptrepo.
+_KOLLISION_GEMELDET: set[tuple[str, str]] = set()
+
+
+def _pfad_vergleich(pfad: Path) -> str:
+    """Normalisierter Vergleichsschlüssel für Gleichheits-/Enthaltensein-Checks (Windows case-insensitive)."""
+    roh = str(pfad)
+    if _ist_windows_pfad_text(roh):
+        # Extended-Length-Präfix (\\?\ / //?/) entfernen und nur unter echtem Windows auflösen
+        if os.name == "nt":
+            try:
+                roh = str(pfad.resolve())
+            except OSError:
+                pass
+        norm = roh.replace("\\", "/")
+        if norm.startswith("//?/"):
+            norm = norm[4:]
+            if norm[:4].lower() == "unc/":
+                norm = "//" + norm[4:]
+        if re.match(r"^[A-Za-z]:(?:/|$)", norm):
+            laufwerk, rest = norm[:2].lower(), norm[2:]
+            teile: list[str] = []
+            for teil in rest.split("/"):
+                if not teil or teil == ".":
+                    continue
+                if teil == ".." and teile:
+                    teile.pop()
+                elif teil != "..":
+                    teile.append(teil.lower())
+            return f"{laufwerk}/" + "/".join(teile)
+        if norm.startswith("//"):
+            segmente = [s for s in norm[2:].split("/") if s and s != "."]
+            bereinigt: list[str] = []
+            for seg in segmente:
+                if seg == ".." and len(bereinigt) > 2:
+                    bereinigt.pop()
+                elif seg != "..":
+                    bereinigt.append(seg.lower())
+            return "//" + "/".join(bereinigt)
+    try:
+        aufgeloest = pfad.resolve()
+    except OSError:
+        aufgeloest = pfad
+    text = str(aufgeloest).replace("\\", "/")
+    if len(text) > 1:
+        text = text.rstrip("/")
+    return text.lower() if sys.platform == "win32" else text
+
+
+def _ist_gleich_oder_darin(kandidat: Path, wurzel: Path) -> bool:
+    """``True``, wenn ``kandidat`` gleich ``wurzel`` ist oder unterhalb von ``wurzel`` liegt."""
+    k = _pfad_vergleich(kandidat)
+    w = _pfad_vergleich(wurzel)
+    if not (k and w):
+        return False
+    praefix = w if w.endswith("/") else w + "/"
+    return k == w or k.startswith(praefix)
+
+
 def _worktree_basis_mit_quelle(repo: Path | None = None) -> tuple[Path, bool]:
     """``(basis_pfad, explizit)`` — einzige 3-Stufen-Regel für :func:`worktree_basis` und :func:`worktree_pfad`."""
     if repo is None and os.environ.get("TO_SPAWN_REPO"):
         repo = _pfad_erweitern(os.environ["TO_SPAWN_REPO"])
+    eigen = repo or Path.cwd()
     basis = worktree_basis_fuer(lade(repo))
     if basis:
-        return _pfad_erweitern(basis), True
+        basis_pfad = _pfad_erweitern(basis)
+        haupt = _hauptrepo_wurzel(repo_wurzel(eigen))
+        if _ist_gleich_oder_darin(basis_pfad, haupt):
+            schluessel = (_pfad_vergleich(basis_pfad), _pfad_vergleich(haupt))
+            if schluessel not in _KOLLISION_GEMELDET:
+                _KOLLISION_GEMELDET.add(schluessel)
+                log.warning(
+                    "worktree_basis %s liegt im Hauptrepo %s — ignoriert, Rückfall auf BAU_WT_DIR/Vorgabe",
+                    basis_pfad,
+                    haupt,
+                )
+        else:
+            return basis_pfad, True
     if os.environ.get("BAU_WT_DIR"):
         return _pfad_erweitern(os.environ["BAU_WT_DIR"]), True
-    return _pfad_erweitern(worktree_basis_vorgabe(repo or Path.cwd())), False
+    return _pfad_erweitern(worktree_basis_vorgabe(eigen)), False
 
 
 def worktree_basis(repo: Path | None = None) -> Path:
@@ -661,29 +744,43 @@ def worktree_fremd(ticket: str | int, repo: Path | None = None) -> str | None:
     )
 
 
-def worktree_basis_vorgabe(repo: Path) -> str:
-    """Startwert für ``worktree_basis`` beim Anlegen der Konfig: ``~/wt/<Repo-Name>``
-    (Windows ``C:/dev/<Repo-Name>``) — nur ein Vorschlag, die Datei darf ihn ändern."""
-    name = hauptrepo_name(repo_wurzel(repo))
-    return f"C:/dev/{name}" if sys.platform == "win32" else f"~/wt/{name}"
-
-
-def hauptrepo_name(wurzel: Path) -> str:
-    """Name des Hauptrepos — auch, wenn ``wurzel`` ein Worktree ist (``.git``-Datei mit
-    ``gitdir: <haupt>/.git/worktrees/<x>``); sonst der Ordnername (#641)."""
+def _hauptrepo_wurzel(wurzel: Path) -> Path:
+    """Wurzel des Hauptrepos — löst verknüpfte Worktrees (``.git``-Datei → ``<haupt>/.git/worktrees/<x>``) auf."""
+    if os.name != "nt" and _ist_windows_pfad_text(str(wurzel)):
+        return wurzel
     git = wurzel / ".git"
     if git.is_file():
         try:
             zeile = git.read_text(encoding="utf-8").strip()
         except OSError as fehler:
             log.warning(".git in %s nicht lesbar: %s", wurzel, fehler)
-            return wurzel.name
+            return wurzel
         if zeile.startswith("gitdir:"):
             gitdir = Path(zeile.removeprefix("gitdir:").strip())
-            gitdir = gitdir if gitdir.is_absolute() else wurzel / gitdir
+            gitdir = gitdir if gitdir.is_absolute() else (wurzel / gitdir).resolve()
             if gitdir.parent.name == "worktrees":
-                return gitdir.parent.parent.parent.name
-    return wurzel.name
+                return gitdir.parent.parent.parent.resolve()
+    return wurzel
+
+
+def worktree_basis_vorgabe(repo: Path) -> str:
+    """Startwert für ``worktree_basis`` beim Anlegen der Konfig: ``~/wt/<Repo-Name>``
+    (Windows ``C:/dev/wt/<Repo-Name>``) — immer außerhalb des Hauptrepos (auch bei ``C:/dev/<Repo>``)."""
+    haupt = _hauptrepo_wurzel(repo_wurzel(repo))
+    name = hauptrepo_name(haupt)
+    vorgabe = f"C:/dev/wt/{name}" if sys.platform == "win32" else f"~/wt/{name}"
+    if _ist_gleich_oder_darin(_pfad_erweitern(vorgabe), haupt):
+        return f"C:/dev/wt-ausweich/{name}" if sys.platform == "win32" else f"~/wt-ausweich/{name}"
+    return vorgabe
+
+
+def hauptrepo_name(wurzel: Path) -> str:
+    """Name des Hauptrepos — auch, wenn ``wurzel`` ein Worktree ist (``.git``-Datei mit
+    ``gitdir: <haupt>/.git/worktrees/<x>``); sonst der Ordnername (#641)."""
+    haupt = _hauptrepo_wurzel(wurzel)
+    if os.name != "nt" and _ist_windows_pfad_text(str(haupt)):
+        return PureWindowsPath(str(haupt)).name
+    return haupt.name
 
 
 _hauptrepo_name = hauptrepo_name

@@ -138,7 +138,7 @@ def _probe_spec_vorbereiten(
     ("plattform", "erwartet_praefix"),
     [
         ("linux", lambda heim, name: f"{heim.as_posix()}/wt/{name}/wt-7"),
-        ("win32", lambda _heim, name: f"C:/dev/{name}/wt-7"),
+        ("win32", lambda _heim, name: f"C:/dev/wt/{name}/wt-7"),
     ],
 )
 def test_worktree_pfad_immer_mit_repo_namen(
