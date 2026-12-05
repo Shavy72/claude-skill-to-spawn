@@ -4847,6 +4847,8 @@ def pc_wache_spec_aus_zeile(zeile: str) -> int | None:
     erstes = prozessbaum.erstes_befehlswort(zeile)
     if prozessbaum.programm_name(erstes, windows=True) in prozessbaum.SHELL_WRAPPER_NAMEN:
         return None
+    if not prozessbaum.ist_direktes_skript_ziel(zeile, "wache.py", windows=True):
+        return None
     treffer = _WACHE_SKRIPT_SPEC_RE.search(zeile)
     return int(treffer.group(1)) if treffer else None
 
@@ -5085,15 +5087,60 @@ def pc_kandidaten_repos(repo: Path | None = None) -> list[Path]:
     return repos
 
 
+#: Maximales Alter einer lokalen ``.to-spawn``-Spurdatei (ohne laufende Prozesse),
+#: bis der PC-Aufpasser sie noch als aktive Spec wertet (verhindert Zombie-Specs aus alten Läufen).
+PC_AKTIV_MAX_ALTER_S: float = 24 * 60 * 60
+
+
+def _pc_spuren_frisch(dateien: Sequence[Path], jetzt: float, max_alter_s: float | None) -> bool:
+    """``True``, wenn mindestens eine vorhandene Datei lesbar und höchstens ``max_alter_s`` alt ist."""
+    for datei in dateien:
+        try:
+            if datei.is_dir():
+                continue
+            mtime = datei.stat().st_mtime
+        except OSError:
+            continue
+        if max_alter_s is None or (jetzt - mtime) <= max_alter_s:
+            return True
+    return False
+
+
+def _pc_wache_transkript_pfad(repo: Path, spec: int, heim: Path | None) -> Path | None:
+    """Eindeutiger Transkript-Pfad aus ``.to-spawn/sessions/wache-<spec>.json``, falls vorhanden."""
+    if heim is None:
+        return None
+    daten = sessions_datei.lesen(repo, f"wache-{spec}")
+    if not daten:
+        return None
+    sid = str(daten["session_id"])
+    cwd = Path(str(daten.get("cwd") or repo))
+    if not cwd.is_dir():
+        cwd = repo
+    return transkript_ordner(cwd, heim) / f"{sid}.jsonl"
+
+
 def pc_aktive_specs(
     repo: Path,
     *,
     prozesse: Mapping[int, tuple[int, str, int]] | None = None,
     echte_prozesse: bool = False,
     unbekannt_zulassen: bool = True,
+    jetzt: float | None = None,
+    max_alter_s: float | None = PC_AKTIV_MAX_ALTER_S,
+    heim: Path | None = None,
 ) -> list[int]:
-    """Aktive Specs eines Repos am Windows-PC ohne tmux (Sessions-/Log-/Auswahl-Marker oder laufende ``bau.py``)."""
+    """Aktive Specs eines Repos am Windows-PC ohne tmux (frische Spurdateien oder laufende ``bau.py``/``wache.py``).
+
+    Historische ``.to-spawn``-Dateileichen älter als ``max_alter_s`` (Vorgabe: 24 h) ohne laufende
+    Prozesse werden ignoriert, damit längst beendete oder vergessene Specs nicht als Zombies
+    wiederbelebt werden. Ein eindeutig zugeordnetes Aufseher-Transkript (über ``wache-<S>.json``)
+    verlängert die Frische bei lang laufenden Aufsehern. Laufende ``bau.py``- und ``wache.py``-Prozesse
+    desselben Repos zählen altersunabhängig.
+    """
+    jetzt_zeit = time.time() if jetzt is None else float(jetzt)
     kandidaten: set[int] = set()
+    spuren_je_spec: dict[int, list[Path]] = {}
     lokal = repo / ".to-spawn"
     if lokal.is_dir():
         for muster, praefix in (
@@ -5102,16 +5149,35 @@ def pc_aktive_specs(
         ):
             for datei in lokal.glob(muster):
                 stamm = datei.stem.removeprefix(praefix)
-                if stamm.isdigit():
-                    kandidaten.add(int(stamm))
+                if stamm.isascii() and stamm.isdigit():
+                    spuren_je_spec.setdefault(int(stamm), []).append(datei)
         sitzungen_dir = lokal / "sessions"
         if sitzungen_dir.is_dir():
             for datei in sitzungen_dir.glob("wache-*.json"):
                 stamm = datei.stem.removeprefix("wache-")
-                if stamm.isdigit():
-                    kandidaten.add(int(stamm))
+                if stamm.isascii() and stamm.isdigit():
+                    spuren_je_spec.setdefault(int(stamm), []).append(datei)
+
+    for spec_nr, dateien in spuren_je_spec.items():
+        pruef_dateien = list(dateien)
+        tr_pfad = _pc_wache_transkript_pfad(repo, spec_nr, heim)
+        if tr_pfad is not None:
+            pruef_dateien.append(tr_pfad)
+        if _pc_spuren_frisch(pruef_dateien, jetzt_zeit, max_alter_s):
+            kandidaten.add(spec_nr)
 
     if prozesse:
+        for pid, (_eltern, zeile, _start) in prozesse.items():
+            wache_spec = pc_wache_spec_aus_zeile(zeile)
+            if wache_spec is None:
+                continue
+            if prozessbaum.passt_zu_ziel_repo(
+                prozessbaum.prozess_repo(pid, prozesse, echte_prozesse=echte_prozesse),
+                repo,
+                unbekannt_zulassen=unbekannt_zulassen,
+            ):
+                kandidaten.add(wache_spec)
+
         laufende_tickets = set(
             prozessbaum.ticket_bau_prozesse(
                 prozesse,
@@ -5122,7 +5188,7 @@ def pc_aktive_specs(
         )
         if laufende_tickets:
             for spec_str in manifest.alle_manifeste(repo):
-                if not spec_str.isdigit():
+                if not (spec_str.isascii() and spec_str.isdigit()):
                     continue
                 if laufende_tickets.intersection(manifest.ticket_nummern(repo, spec_str)):
                     kandidaten.add(int(spec_str))
@@ -5130,9 +5196,19 @@ def pc_aktive_specs(
 
 
 def _pc_offene_tickets(spec: int, repo: Path, gh_repo: str) -> dict[int, dict[str, Any]] | None:
-    """Offene Unter-Tickets einer Spec (Sub-Issues + Manifest-Tickets); unlesbar → ``None`` (fail-closed)."""
+    """Offene Unter-Tickets einer offenen Spec (Sub-Issues + Manifest-Tickets); unlesbar → ``None`` (fail-closed).
+
+    Prüft zuerst das Spec-Issue ``#<spec>`` selbst über ``gh_repo``: ist die Spec bereits geschlossen,
+    wird ``{}`` zurückgegeben, damit vergessene oder alte Unter-Tickets keine Zombie-Aufseher wecken.
+    """
     if not gh_repo:
         return None
+    spec_daten = ticket_zustand.lesen(spec, repo, gh_repo=gh_repo)
+    if spec_daten is None:
+        return None
+    if ticket_zustand.endgueltig_zu(spec_daten):
+        log.info("PC-Aufseher #%d (%s): Spec ist geschlossen — kein Neustart", spec, repo)
+        return {}
     liste = capo.kinder(gh_repo, spec)
     if liste is None:
         return None
@@ -5149,7 +5225,7 @@ def _pc_offene_tickets(spec: int, repo: Path, gh_repo: str) -> dict[int, dict[st
     for nummer in manifest.ticket_nummern(repo, spec):
         if nummer in bekannt:
             continue
-        daten = ticket_zustand.lesen(nummer, repo)
+        daten = ticket_zustand.lesen(nummer, repo, gh_repo=gh_repo)
         if daten is None:
             continue
         if not ticket_zustand.endgueltig_zu(daten):
@@ -5335,6 +5411,8 @@ def pc_aufseher_pruefen(
                 prozesse=liste,
                 echte_prozesse=echt,
                 unbekannt_zulassen=unbekannt_zulassen,
+                jetzt=jetzt_zeit,
+                heim=heim_ordner,
             )
         )
         if not ziel_specs:

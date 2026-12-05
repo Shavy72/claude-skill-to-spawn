@@ -1882,6 +1882,15 @@ def _dateiname(pfad_text: str, *, windows: bool) -> str:
     return PureWindowsPath(pfad_text).name.lower() if windows else Path(pfad_text).name
 
 
+def ist_direktes_skript_ziel(zeile: str, skript_name: str, *, windows: bool = True) -> bool:
+    """``True``, wenn der Ausführungs-Kopf von ``zeile`` direkt ``skript_name`` ausführt (kein Wrapper/Prompt)."""
+    kopf = befehlskopf(zeile, windows=windows)
+    if kopf.ist_shell_wrapper:
+        return False
+    ziel = skript_name.lower() if windows else skript_name
+    return _dateiname(kopf.programm_pfad, windows=windows) == ziel or _dateiname(kopf.skript, windows=windows) == ziel
+
+
 def _ist_direktes_bau_ziel(kopf: BefehlsKopf, *, windows: bool) -> bool:
     if kopf.ist_shell_wrapper:
         return False
