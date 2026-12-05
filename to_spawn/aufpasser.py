@@ -77,6 +77,7 @@ Eingriff kommen je Fenster/Ereignis einmal am Tag (R3). Trockenlauf: ``--trocken
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import logging
@@ -1581,7 +1582,13 @@ def _warte_gruppe_weg(pgid: int, frist_s: float = 2.0) -> None:
         _stdlib_time.sleep(0.01)
 
 
-def _git(cwd: Path, *args: str, env: dict[str, str] | None = None, zeitgrenze: int = 300) -> str:
+def _git(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    zeitgrenze: int = 300,
+    eingabe: str | None = None,
+) -> str:
     # Eigene Prozessgruppe: nach der Zeitgrenze stirbt die ganze Gruppe, auch
     # Remote-Helfer (ssh, remote-ext), nicht nur git selbst (#1497, B5).
     try:
@@ -1589,6 +1596,7 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None, zeitgrenze: i
             ["git", *args],
             cwd=str(cwd),
             env=env,
+            stdin=subprocess.PIPE if eingabe is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1600,7 +1608,23 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None, zeitgrenze: i
     except FileNotFoundError as fehler:
         raise RuntimeError(f"git {' '.join(args[:3])}: {fehler}") from None
     try:
-        stdout, stderr = lauf.communicate(timeout=zeitgrenze)
+        if eingabe is None:
+            stdout, stderr = lauf.communicate(timeout=zeitgrenze)
+        else:
+            try:
+                stdout, stderr = lauf.communicate(input=eingabe, timeout=zeitgrenze)
+            except (BrokenPipeError, OSError) as fehler:
+                if not isinstance(fehler, BrokenPipeError) and fehler.errno not in (errno.EPIPE, errno.EINVAL):
+                    raise
+                # Kind hat stdin vor Ende der Eingabe geschlossen (z. B. ``rev-list -n 1 --stdin``):
+                # Pipe schließen und verbleibende Ausgabe samt Rückgabecode einsammeln.
+                if lauf.stdin is not None:
+                    try:
+                        lauf.stdin.close()
+                    except OSError:
+                        pass
+                    lauf.stdin = None
+                stdout, stderr = lauf.communicate(timeout=zeitgrenze)
     except subprocess.TimeoutExpired:
         hat_killpg = hasattr(os, "killpg")
         try:
