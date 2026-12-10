@@ -450,6 +450,7 @@ ERZEUGNISSE = (
     "**/.coverage",
     "**/htmlcov/**",
     "**/.review/**",  # Belege des Review-Werkzeugs (eigenes .gitignore mit *)
+    ".deploy_status.jsonl",  # Laufzeit-Statusdatei der Deploy-Pipeline (to-spawn deploy-status)
     "data/.secret_key",  # Flask-Sitzungsschlüssel, legt web/config.py selbst neu an
     # #1536: Laufzeit-Reste (Datenbanken nicht hier, sondern :func:`ist_test_db`).
     "**/*.lock",
@@ -885,22 +886,26 @@ def _kandidaten_ausschnitt(
     kandidaten: list[Path],
     grenze: int | None,
     *,
-    platznot: bool,
+    platznot: bool = False,
 ) -> tuple[list[Path], bool]:
-    """Kürzt ``kandidaten`` auf ``grenze`` und rotiert ab dem letzten Cursor weiter (#1026)."""
+    """Kürzt ``kandidaten`` auf ``grenze`` und rotiert ab dem letzten Cursor weiter (#1026).
+
+    Auch bei ``platznot=True`` wird rotiert (innerhalb der ältesten-zuerst-Reihenfolge),
+    damit dauerhaft blockierte älteste Kandidaten die übrigen Ordner nicht verhungern lassen.
+    """
+    _ = platznot
     if grenze is None or len(kandidaten) <= grenze:
         return kandidaten, False
     gesamt = len(kandidaten)
-    if not platznot:
-        try:
-            letzter = _cursor_pfad().read_text(encoding="utf-8").strip()
-        except OSError:
-            letzter = ""
-        if letzter:
-            pfade = [str(k) for k in kandidaten]
-            if letzter in pfade:
-                pos = pfade.index(letzter)
-                kandidaten = kandidaten[pos + 1 :] + kandidaten[: pos + 1]
+    try:
+        letzter = _cursor_pfad().read_text(encoding="utf-8").strip()
+    except OSError:
+        letzter = ""
+    if letzter:
+        pfade = [str(k) for k in kandidaten]
+        if letzter in pfade:
+            pos = pfade.index(letzter)
+            kandidaten = kandidaten[pos + 1 :] + kandidaten[: pos + 1]
     auswahl = kandidaten[:grenze]
     log.info("Hausmeister: %d von %d Kandidaten in diesem Lauf (Rest beim nächsten Lauf)", len(auswahl), gesamt)
     return auswahl, True
@@ -914,6 +919,22 @@ def _cursor_merken(ordner: Path) -> None:
         pfad.write_text(f"{ordner}\n", encoding="utf-8")
     except OSError as fehler:
         log.warning("Hausmeister: Kandidaten-Cursor nicht schreibbar: %s", fehler)
+
+
+def _cursor_leeren() -> None:
+    """Entfernt einen veralteten Cursor, wenn alle geprüften Kandidaten gelöscht wurden (best effort)."""
+    try:
+        _cursor_pfad().unlink(missing_ok=True)
+    except OSError as fehler:
+        log.warning("Hausmeister: Kandidaten-Cursor nicht löschbar: %s", fehler)
+
+
+def _cursor_naechster(ergebnisse: Sequence[Ergebnis]) -> Path | None:
+    """Letzter geprüfter Kandidat, der noch existiert (sonst ``None`` → nächster Lauf ab Anfang)."""
+    for erg in reversed(ergebnisse):
+        if erg.art == "bleibt" or erg.trocken:
+            return erg.ordner
+    return None
 
 
 def _alle_ordner(
@@ -985,7 +1006,11 @@ def _alle_ordner(
                     if erg.art != "bleibt" and not erg.trocken:
                         anteil = _frei_anteil()
         if gekuerzt and ergebnisse:
-            _cursor_merken(ergebnisse[-1].ordner)
+            naechster = _cursor_naechster(ergebnisse)
+            if naechster is not None:
+                _cursor_merken(naechster)
+            else:
+                _cursor_leeren()
     finally:
         if frist_token is not None:
             _LAUF_FRIST.reset(frist_token)
