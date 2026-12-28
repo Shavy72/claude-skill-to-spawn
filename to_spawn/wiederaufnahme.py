@@ -11,6 +11,9 @@ gestaffelt über :mod:`to_spawn.speicher` und ohne Tickets mit Stopp-Label.
 
 Offene Spec = Klon ``~/<name>-<S>`` mit ``.to-spawn/sessions/`` UND Spec-Issue ``#<S>``
 laut :func:`ticket_zustand.lesen` nicht endgültig geschlossen (:func:`ticket_zustand.endgueltig_zu`).
+Dazu Specs, die ohne eigenen Klon im Hauptklon liefen (#1060): ``wache-<S>.json`` in einem anderen
+Ordner unter ``~``. Diese Dateien bleiben nach dem Spec-Ende liegen, darum startet dort nur eine
+Spec, deren Lage (:func:`spec_lage.lage`) ``arbeit`` ist.
 Eine gespeicherte Teil-Start-Auswahl (:mod:`to_spawn.auswahl`, z. B. ``--ohne-wache``)
 wird berücksichtigt. Gestartet wird über tmux mit :func:`sitzung_env.ohne_sitzung` —
 Claude startet erst ``wache.py`` im Fenster.
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import shlex
 import subprocess
@@ -35,9 +39,11 @@ from to_spawn import (
     aufpasser,
     auswahl,
     config,
+    gh,
     prozessbaum,
     sitzung_env,
     speicher,
+    spec_lage,
     ticket_zustand,
     tmux_aufruf,
 )
@@ -46,6 +52,12 @@ log = logging.getLogger("to_spawn.wiederaufnahme")
 
 #: Spec-Klon: beliebiger Name, Bindestrich, Spec-Nummer (z. B. ``projekt-1109``).
 KLON_MUSTER = re.compile(r".+-(\d+)")
+
+#: Aufseher-Datei einer Spec in ``.to-spawn/sessions/``.
+WACHE_MUSTER = re.compile(r"wache-(\d+)\.json")
+
+#: Obergrenze der Liste offener Issues; eine volle Liste gilt als abgeschnitten.
+LISTE_MAX = 1000
 
 #: Wiederholungen der GitHub-Abfrage nach dem Boot (Netz/gh oft noch nicht bereit).
 GH_VERSUCHE = 5
@@ -60,6 +72,61 @@ def _spec_offen(spec: str, klon: Path) -> bool | None:
     return not ticket_zustand.endgueltig_zu(daten)
 
 
+def _hauptklon_specs(heim: Path, klone: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
+    """``(spec, ordner)`` je ``wache-<S>.json`` außerhalb der Spec-Klone, ohne GitHub zu fragen.
+
+    Hat die Spec desselben Repos einen eigenen Klon, gilt nur der; liegen mehrere Ordner desselben
+    Repos nebeneinander, gewinnt die jüngste Datei."""
+    juengste: dict[tuple[str, str], tuple[float, Path]] = {}
+    for ordner in sorted(heim.iterdir() if heim.is_dir() else []):
+        sessions = ordner / ".to-spawn" / "sessions"
+        if KLON_MUSTER.fullmatch(ordner.name) or not os.path.isdir(sessions):
+            continue
+        dateien = [(t.group(1), d) for d in sessions.iterdir() if (t := WACHE_MUSTER.fullmatch(d.name))]
+        if not dateien:
+            continue
+        kennung = tmux_aufruf.ordner_kennung(ordner)
+        for spec, datei in dateien:
+            zeit = datei.stat().st_mtime
+            bisher = juengste.get((kennung, spec))
+            if bisher is None or zeit > bisher[0]:
+                juengste[(kennung, spec)] = (zeit, ordner)
+    if juengste:
+        for spec, klon in klone:
+            juengste.pop((tmux_aufruf.ordner_kennung(klon), spec), None)
+    return sorted(((spec, ordner) for (_, spec), (_, ordner) in juengste.items()), key=lambda t: int(t[0]))
+
+
+def _offene_issues(ordner: Path) -> set[str] | None:
+    """Nummern der offenen Issues (höchstens ``LISTE_MAX``) mit einer Abfrage; ``None`` = unlesbar."""
+    gh_repo = gh.repo_aus_origin(ordner)
+    if not gh_repo:
+        log.info("%s: kein GitHub-Repo — Aufseher-Dateien dort übergangen", ordner)
+        return set()
+    felder = ["--state", "open", "--limit", str(LISTE_MAX), "--json", "number"]
+    daten = gh.json_lauf(["issue", "list", "--repo", gh_repo, *felder])
+    if not isinstance(daten, list):
+        return None
+    return {str(e["number"]) for e in daten}
+
+
+def _hauptklon_arbeit(spec: str, ordner: Path, listen: dict[Path, set[str] | None]) -> bool | None:
+    """Braucht die Spec im Hauptklon einen Aufseher? ``None`` = unlesbar oder unklar.
+
+    ``listen`` merkt die offenen Issues je Ordner für eine Runde; nur was dort steht, kostet
+    die teurere Frage nach der Lage."""
+    if ordner not in listen:
+        listen[ordner] = _offene_issues(ordner)
+    offen = listen[ordner]
+    if offen is None:
+        return None
+    if spec not in offen and len(offen) < LISTE_MAX:
+        return False
+    lage = spec_lage.lage(ordner, int(spec))
+    log.info("Spec #%s (%s): Lage %s — %s", spec, ordner, lage.zustand, lage.grund)
+    return None if lage.zustand == "unklar" else lage.zustand == "arbeit"
+
+
 def offene_specs(
     heim: Path,
     ist_offen: Callable[[str, Path], bool | None] | None = None,
@@ -72,13 +139,16 @@ def offene_specs(
     """``(spec, klon)`` je Klon unter ``heim`` mit ``.to-spawn/sessions/`` und offenem
     Spec-Issue. Nicht lesbares GitHub zählt als nicht offen (kein Blindstart); solche Specs
     werden bis zu ``versuche``-mal im Abstand ``takt_s`` erneut gefragt. Was danach noch
-    unlesbar ist, landet in ``unlesbar`` (falls übergeben)."""
+    unlesbar ist, landet in ``unlesbar`` (falls übergeben). Specs im Hauptklon zählen nur mit
+    Lage ``arbeit``; eine unklare Lage gilt wie unlesbares GitHub."""
     pruefen = ist_offen or _spec_offen
     rest: list[tuple[str, Path]] = []
     for klon in sorted(heim.iterdir() if heim.is_dir() else []):
         treffer = KLON_MUSTER.fullmatch(klon.name)
         if treffer and klon.is_dir() and (klon / ".to-spawn" / "sessions").is_dir():
             rest.append((treffer.group(1), klon))
+    haupt = _hauptklon_specs(heim, rest)
+    rest += haupt
     gefunden: list[tuple[str, Path]] = []
     for versuch in range(1, max(1, versuche) + 1):
         if versuch > 1:
@@ -91,19 +161,21 @@ def offene_specs(
             )
             schlafen(takt_s)
         offen_unklar: list[tuple[str, Path]] = []
+        listen: dict[Path, set[str] | None] = {}
         for spec, klon in rest:
-            offen = pruefen(spec, klon)
+            im_haupt = (spec, klon) in haupt
+            offen = _hauptklon_arbeit(spec, klon, listen) if im_haupt else pruefen(spec, klon)
             if offen is None:
                 offen_unklar.append((spec, klon))
             elif offen:
                 gefunden.append((spec, klon))
-            else:
+            elif not im_haupt:
                 log.info("Spec #%s (%s): Issue zu — nichts zu tun", spec, klon)
         rest = offen_unklar
         if not rest:
             break
     for spec, klon in rest:
-        log.warning("Spec #%s (%s): GitHub nicht lesbar — übersprungen", spec, klon)
+        log.warning("Spec #%s (%s): GitHub nicht lesbar oder Lage unklar — übersprungen", spec, klon)
     if unlesbar is not None:
         unlesbar.extend(spec for spec, _ in rest)
     return sorted(gefunden, key=lambda t: t[1])

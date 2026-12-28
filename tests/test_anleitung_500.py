@@ -2,7 +2,7 @@
 
 Prüft, dass Mindset und Ablöse-SOP aus ``to_spawn/anleitung.py`` im Aufseher-Prompt,
 in beiden Anstupsern (Leiter, Aufpasser) und in der Bau-Prompt-Vorlage landen, dass es
-nur noch eine Eingriffs-Regel gibt und der Takt bei reiner Abnahme 60 min beträgt.
+nur noch eine Eingriffs-Regel gibt und der Aufseher bei reiner Abnahme still wird statt zu takten (#1060).
 """
 
 from __future__ import annotations
@@ -59,10 +59,11 @@ def test_eine_eingriffs_regel(wache: ModuleType) -> None:
     assert "to_spawn.py leiter" in wache.PROMPT
 
 
-def test_takt_abnahme_60_min(wache: ModuleType) -> None:
+def test_takt_abnahme_still(wache: ModuleType) -> None:
     text = wache.prompt_bauen(900, "o/r", 1800, {})
     assert "ScheduleWakeup 1800 s" in text
-    assert "ScheduleWakeup 3600 s" in text
+    assert "ScheduleWakeup 3600 s" not in text  # bis #1060: 60-min-Takt
+    assert "kein ScheduleWakeup" in text
     assert "teilabnahme_nach" in text
 
 

@@ -19,3 +19,8 @@ Bezug: ADR 0008 (Bau-Server, Leitstand und Aufseher-Takt), Beschlüsse E3, E18, 
 3. **Ereignis-Protokoll als gemeinsame Schreib-Tür:**
    - Jede Handlung des Taktgebers (`geschlossen`, `label_gesetzt`, `geweckt`) schreibt eine Zeile über `to_spawn.bau_log.schreibe()` (`wer="taktgeber"`).
    - Der Aufpasser schreibt weiterhin als eigener Schreiber ins Ereignis-Protokoll (kein Vermischen der Rollen, gemeinsame Schreib-Tür nach #902/#903).
+
+4. **Kein Aufseher ohne Arbeit (#1060):**
+   - Ob eine Spec eine Maschine braucht, entscheidet nur `to_spawn/spec_lage.py` (`arbeit`, `mensch`, `zu`, `unklar`). Wartet sie nur auf den Menschen, sichert der Aufseher seine Übergabe und wird still; der Aufpasser beendet und weckt ihn. Der 60-min-Takt für diesen Fall entfällt.
+   - Als bearbeitet gilt eine Antwort erst mit einem Kommentar von Aufseher oder Bau-Session im Ticket, nie durch eine Meldung der Deploy-Schlange.
+   - Nach einem Server-Neustart startet die Wiederaufnahme auch Specs im Hauptklon (`.to-spawn/sessions/wache-<S>.json`), aber nur bei Lage `arbeit`.
