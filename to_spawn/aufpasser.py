@@ -3631,7 +3631,7 @@ class Aufpasser:
             self.melden(f.spec, repo, schluessel, "geschlossen", text)
         return True
 
-    def _platz_fenster(self, f: Fenster, repo: Path, offen: set[int], fenster: list[Fenster]) -> int:
+    def _platz_fenster(self, f: Fenster, repo: Path, offen: set[int]) -> int:
         schluessel = f"{f.sitzung}/{f.name}"
         text, hash_text = self._pane_lesen(f.ziel)
         info = self.session(f)
@@ -3658,7 +3658,7 @@ class Aufpasser:
             self._platz_kandidaten is not None
             and (f.ist_leitstand or f.ist_wache)
             and self._spec_fenster_still(f, info, arbeitend, still_min)
-            and (lage := self._lage_ohne_arbeit(f.spec, repo, fenster)) is not None
+            and (lage := self._lage_ohne_arbeit(f.spec, repo, self.fenster(f.sitzung, f.spec))) is not None
         ):
             self._platz_kandidaten.append(
                 {
@@ -3723,7 +3723,7 @@ class Aufpasser:
                 offen = self.zu_bauen(offen_roh, repo=repo)
                 for f in fenster:
                     try:
-                        geprueft += self._platz_fenster(f, repo, offen, fenster)
+                        geprueft += self._platz_fenster(f, repo, offen)
                     except RuntimeError as fehler:
                         log.error("%s/%s: Fenster übersprungen: %s", sitzung, f.name, fehler)
             kandidaten = list(self._platz_kandidaten)
