@@ -375,6 +375,9 @@ def abloese_prompt(prompt: str, handoff: Path, runde: int, spec: int | None = No
 
 #: Aufseher-Takt: 30 min (E28).
 TAKT_S = 1800
+#: Netz-Takt, wenn alle offenen Tickets nur noch auf den Menschen warten: 60 min (E38, #500).
+#: Im Normalfall beendet der Aufpasser den Aufseher vorher (#1060).
+TAKT_ABNAHME_S = 3600
 
 _PROMPT_ROH = """/loop Bau-Aufseher Spec #{S} ({REPO})
 
@@ -413,7 +416,7 @@ Checkpoints legt der Mensch beim Planen fest: im Manifest `<MANIFEST>` das Feld 
 3. Befehl A (unten) — läuft jedes offene, entblockte Ticket? Je Ticket mit Status `still` → Befehl C (Leiter), `aus`/VERWAIST → Befehl B, `Rückfrage` → Abschnitt „Rückfragen-Fenster“.
 4. Ticket neu zu ohne Verstoß → Belegseite unter docs/verify-hard/ prüfen (Akzeptanz erfüllt? Live-Klick-Weg-Beleg mit Rolle da?). {AUFSEHER_URTEIL} Mangel einstufen: rot (Akzeptanz nicht erfüllt / Beleg fehlt; z. B. Akzeptanz-Häkchen nicht erfüllt oder Live-Beleg fehlt) → `python {SKILL}/to_spawn.py befund --spec {S} --ticket <N> --stufe rot --text "…"` (öffnet wieder); gelb (Verbesserung/Hinweis, Akzeptanz trotzdem erfüllt, Kette darf weiter; z. B. fehlender Zusatz-Test für einen Nebenpfad) → `python {SKILL}/to_spawn.py befund --spec {S} --ticket <N> --stufe gelb --text "…"` (Folge-Ticket + Manifest-Eintrag, Ticket bleibt zu), Manifest <MANIFEST> mit Pathspec + [skip ci] committen.
 5. Stand in `docs/HANDOFF_{DATUM}_waechter_{S}.md` fortschreiben (Stand + Nachträge mit Uhrzeit), Commit mit Pathspec + [skip ci], Rebase nur bei sauberem Baum (`git diff --quiet`), dann `python {SKILL}/to_spawn.py einreichen {S}` (bringt die Übergabe ohne Rückfrage auf den Hauptzweig; nie selbst auf den Hauptzweig pushen; Exit 1 → Grund lesen, beheben, erneut; Exit 2 → Stand unbekannt: denselben Befehl nach kurzer Pause erneut rufen (prüft nur, reicht nie doppelt ein); Exit 5 → Aufruf falsch: Befehl/Ordner prüfen, nicht unverändert wiederholen).
-6. Takt: ScheduleWakeup {TAKT} s (ca. alle 30 min), solange eine Maschine etwas zu tun hat (eine neue Briefkasten-Frage weckt dich vorher mit „Briefkasten: neue Frage …“ — dann nur die Fragen bearbeiten, Takt unverändert; ebenso wecken „Ticket #N ist geschlossen …“ und „Spec #S: Live ist gelaufen …“ — dann gleich den nächsten Schritt, Takt unverändert). Warten alle offenen Tickets nur noch auf den Menschen (Checkpoint, Gesamtabnahme, weitergereichte Klasse-2-Frage): Übergabe sichern (Schritt 5), Stand einmal melden, dann still, kein ScheduleWakeup; der Aufpasser beendet dich und weckt dich bei einer Antwort. Diese Antwort bearbeiten und danach im betroffenen Ticket kommentieren („Aufseher: …“), sonst gilt sie weiter als offen. Deine Arbeit, kein Warten: Fehlt an fertiger, live gegangener Arbeit nur ein Beleg oder wurde ein Zweig abgelehnt → Beleg nachholen bzw. Zweig nachbessern lassen und Ticket schließen. Leer-Tick (nichts geändert): Ticketstand-Tabelle (0b) plus genau eine Kurz-Zeile als Antwort, noop: true, keine Rohausgaben (Pane-Text, Log-Volltexte) lesen.
+6. Takt: ScheduleWakeup {TAKT} s (ca. alle 30 min), solange eine Maschine etwas zu tun hat (eine neue Briefkasten-Frage weckt dich vorher mit „Briefkasten: neue Frage …“ — dann nur die Fragen bearbeiten, Takt unverändert; ebenso wecken „Ticket #N ist geschlossen …“ und „Spec #S: Live ist gelaufen …“ — dann gleich den nächsten Schritt, Takt unverändert). Warten alle offenen Tickets nur noch auf den Menschen (Checkpoint, Gesamtabnahme, weitergereichte Klasse-2-Frage): Übergabe sichern (Schritt 5), Stand einmal melden, dann ScheduleWakeup {TAKT_ABNAHME} s (ca. alle 60 min) nur als Netz; der Aufpasser beendet dich vorher und weckt dich bei einer Antwort. Diese Antwort bearbeiten und danach im betroffenen Ticket kommentieren („Aufseher: …“), sonst gilt sie weiter als offen. Deine Arbeit, kein Warten: Fehlt an fertiger, live gegangener Arbeit nur ein Beleg oder wurde ein Zweig abgelehnt → Beleg nachholen bzw. Zweig nachbessern lassen und Ticket schließen. Leer-Tick (nichts geändert): Ticketstand-Tabelle (0b) plus genau eine Kurz-Zeile als Antwort, noop: true, keine Rohausgaben (Pane-Text, Log-Volltexte) lesen.
 
 ## Befehle (fertig zum Kopieren; <N> = Ticket, <PID> aus Befehl A)
 Ort: Aufseher im tmux des Bau-Servers → Spalte „hier“ ist der Bau-Server. Aufseher am PC → „hier“ = PC, Server-Tickets mit der Server-Form.
@@ -458,6 +461,7 @@ _PROMPT_ROH = (
     .replace("{AUFSEHER_URTEIL}", anleitung.AUFSEHER_URTEIL)
     .replace("{ABSCHLUSS}", anleitung.ABSCHLUSS_ANWEISUNG)
 )
+_PROMPT_ROH = _PROMPT_ROH.replace("{TAKT_ABNAHME}", str(TAKT_ABNAHME_S))
 # Beleg-Regel und Klasse-2-Liste aus je einer Quelle (#278 P3b, #289); ``{BEFUGNIS}`` folgt
 # erst beim Zugriff dem aktuellen ``HOME``/``OBSIDIAN_VAULT`` (Notiz-Tresor, #232).
 _PROMPT_ROH = _PROMPT_ROH.replace("{KLASSE_2}", befugnis.klasse_2_erkennung()).replace(

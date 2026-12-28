@@ -168,9 +168,8 @@ def test_automatik_meldung_allein_weckt_nicht(
 def test_prompt_still_beim_warten_auf_den_menschen(wache: Any) -> None:  # noqa: F811
     text = wache.prompt_bauen(900, "o/r", 1800, {})
     takt = next(z for z in text.splitlines() if z.startswith("6. Takt:"))
-    assert "ScheduleWakeup 3600" not in text
-    assert "kein ScheduleWakeup" in takt
-    assert "Aufpasser beendet dich und weckt dich" in takt
+    assert "ScheduleWakeup 3600 s (ca. alle 60 min) nur als Netz" in takt
+    assert "Aufpasser beendet dich vorher und weckt dich" in takt
     assert "im betroffenen Ticket kommentieren („Aufseher: …“)" in takt
     assert "Beleg nachholen" in takt
     assert "abgelehnt" in takt
