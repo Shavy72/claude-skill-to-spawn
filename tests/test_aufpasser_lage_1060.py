@@ -6,6 +6,7 @@ Ganzer Aufpasser-Lauf gegen eine Welt im Speicher: keine echten Prozesse, kein t
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import signal
 import subprocess
@@ -41,6 +42,7 @@ class Welt:
         self.boot = "boot-1"
         self.jetzt = JETZT
         self.tmux_fehler = ""
+        self.labels: list[dict[str, str]] = []
         a = aufpasser.Aufpasser
         mp.setattr(aufpasser.sys, "platform", "linux")
         mp.setattr(aufpasser.pc_fenster, "am_pc", lambda: False)
@@ -56,7 +58,7 @@ class Welt:
         mp.setattr(a, "_deploy_wache", lambda _s, _r: [])
         mp.setattr(a, "vor_eingriff", lambda _s, *_a, **_k: True)
         mp.setattr(a, "fenster_pruefen", lambda _s, *_a: None)
-        mp.setattr(a, "offene_tickets", lambda _s, _n, _r: {701: {"number": 701, "labels": []}})
+        mp.setattr(a, "offene_tickets", lambda _s, _n, _r: {701: {"number": 701, "labels": self.labels}})
         mp.setattr(a, "zu_bauen", lambda _s, _o, **_k: {})
         mp.setattr(a, "_fenster_schliessen", lambda s, *t, **_k: self._schliessen(s, t[2]))
         mp.setattr(a, "_start_nachweisen", lambda _s, *_a: True)
@@ -73,7 +75,8 @@ class Welt:
         mp.setattr(aufpasser, "_prozess_cwd", lambda pid: self.prozesse[pid][1] if pid in self.prozesse else None)
         mp.setattr(aufpasser, "prozess_baum", lambda pid: [pid])
         mp.setattr(aufpasser.werkzeug, "ist_session_pid", lambda _p: False)
-        mp.setattr(prozessbaum, "passende", lambda _m, **_k: [(p, " ".join(z[0])) for p, z in self.prozesse.items()])
+        mp.setattr(prozessbaum, "passende", self._passende)
+        mp.delenv("TMUX", raising=False)
         mp.setattr(prozessbaum, "beenden", self._beenden)
         mp.setattr(aufpasser, "_crontab", self._crontab)
         mp.setattr(taktgeber, "log_datei", lambda spec: tmp / "takt" / f"{spec}.log")
@@ -124,10 +127,24 @@ class Welt:
             self.prozesse.pop(pid, None)
         return True
 
+    def _passende(self, muster: str, **_k: Any) -> list[tuple[int, str]]:
+        zeilen = [(p, " ".join(z[0])) for p, z in self.prozesse.items()]
+        return [(p, z) for p, z in zeilen if re.search(muster, z)]
+
     def _crontab(self, *args: str, eingabe: str | None = None) -> subprocess.CompletedProcess[str]:
         if args == ("-",):
             self.crontab = eingabe or ""
         return subprocess.CompletedProcess(args, 0, self.crontab, "")
+
+    def platz(self) -> None:
+        """Platznot-Lauf (``platz_schaffen``) statt des normalen Takts."""
+        self.jetzt += 300
+        e = aufpasser.Einstellungen(zustand=self.zustand, heim=self.heim, jetzt=lambda: self.jetzt)
+        aufpasser.Aufpasser(e).platz_schaffen()
+
+    @property
+    def aufseher_stand(self) -> dict[str, dict[str, str]]:
+        return json.loads((self.zustand / "stand.json").read_text(encoding="utf-8")).get("aufseher", {})
 
     def lauf(self, *, trocken: bool = False, tmux_socket: str | None = None) -> None:
         self.jetzt += 300
@@ -308,3 +325,82 @@ def test_cron_repo_liest_pfad_mit_leerzeichen(welt: Welt) -> None:
     assert shlex.quote(str(repo)) in welt.crontab
     assert taktgeber.cron_repo(int(SPEC)) == repo
     assert taktgeber.cron_repo(1) is None
+
+
+def test_jede_antwort_des_menschen_weckt_auch_die_dritte(welt: Welt) -> None:
+    """Gewolltes Schließen ist kein Absturz: es zählt nicht gegen die Start-Obergrenze."""
+    welt.fenster = {f"wache {SPEC}": False}
+    for runde in range(1, aufpasser.START_MAX + 3):
+        welt.lage = "mensch"
+        welt.lauf()
+        assert welt.fenster == {}
+        welt.lage = "arbeit"
+        welt.lauf()
+        assert len(welt.starts) == runde
+        welt.fenster[f"wache {SPEC}"] = False  # Antwort bearbeitet, wieder still
+    assert welt.kommentare == []
+
+
+def test_absturz_schleife_bleibt_begrenzt(welt: Welt) -> None:
+    welt.fenster = {f"wache {SPEC}": False}
+    welt.lage = "mensch"
+    welt.lauf()
+    welt.lage = "arbeit"
+    for _ in range(aufpasser.START_MAX + 2):
+        welt.lauf()
+        welt.fenster = {}  # Fenster stirbt sofort wieder
+    assert len(welt.starts) == aufpasser.START_MAX
+    assert any("startet nicht" in k for k in welt.kommentare)
+
+
+def test_wartende_spec_wird_nach_neustart_erst_durch_antwort_geweckt(welt: Welt) -> None:
+    """Rechner-Neustart, Spec wartet: der Eintrag „lief“ vom alten Systemstart muss bis zur Antwort halten."""
+    welt.fenster = {f"wache {SPEC}": True}
+    welt.lauf()
+    welt.fenster, welt.boot, welt.lage = {}, "boot-2", "mensch"
+    welt.lauf()
+    welt.lauf()
+    assert welt.starts == []
+    assert [(v["grund"], v["boot"]) for v in welt.aufseher_stand.values()] == [("lief", "boot-1")]
+    welt.lage = "arbeit"
+    welt.lauf()
+    welt.lauf()
+    assert welt.starts == ["--resume 11111111-aaaa-4bbb-8ccc-222222222222"]
+
+
+@pytest.mark.parametrize("meldung", ["error connecting to /tmp/tmux-1/default (x)", "no server running on /tmp/x"])
+@pytest.mark.parametrize("tmux_lebt", [True, False])
+def test_unerreichbarer_tmux_server_macht_keine_waisen(welt: Welt, meldung: str, tmux_lebt: bool) -> None:
+    welt.waise(55)
+    if tmux_lebt:
+        welt.prozesse[60] = (["/usr/bin/tmux", "new-session", "-d"], welt.tmp)
+    welt.lage, welt.tmux_fehler = "zu", meldung
+    welt.lauf()
+    assert [pids for pids, _ in welt.signale] == ([] if tmux_lebt else [[55]])
+
+
+def test_lauf_innerhalb_von_tmux_macht_keine_waisen(welt: Welt, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Die Prozess-Suche lässt eigene Vorfahren aus — der tmux-Server über uns wäre sonst unsichtbar."""
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1/default,60,0")
+    welt.waise(55)
+    welt.lage, welt.tmux_fehler = "zu", "error connecting to /tmp/tmux-1/default (x)"
+    welt.lauf()
+    assert welt.signale == []
+
+
+@pytest.mark.parametrize(("lage", "zu"), [("arbeit", False), ("unklar", False), ("mensch", True), ("zu", True)])
+def test_platznot_folgt_der_spec_lage(welt: Welt, lage: str, zu: bool) -> None:
+    """Nur Abnahme-Tickets offen genügt nicht: z. B. eine unbearbeitete Antwort ist Arbeit."""
+    welt.labels = [{"name": "checkpoint:human"}]
+    welt.fenster = {f"leitstand {SPEC}": False, f"wache {SPEC}": False}
+    welt.lage = lage
+    welt.platz()
+    assert welt.fenster == ({} if zu else {f"leitstand {SPEC}": False, f"wache {SPEC}": False})
+    assert [v["grund"] for v in welt.aufseher_stand.values()] == (["mensch"] if lage == "mensch" else [])
+
+
+def test_platznot_fragt_github_erst_wenn_alles_still_ist(welt: Welt) -> None:
+    welt.fenster = {"bau 701": True, f"wache {SPEC}": False}
+    welt.lage = "mensch"
+    welt.platz()
+    assert len(welt.fenster) == 2 and welt.lage_fragen == []

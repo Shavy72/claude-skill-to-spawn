@@ -381,13 +381,11 @@ GATE_MUSTER = r"pytest"
 #: Grenze voll + Session idle + Ticket zu: so lange vor dem Schließen warten und
 #: dann den Fenstertext vergleichen, statt die volle Karenz abzusitzen (#592).
 KARENZ_PLATZNOT_S = 30
-#: Abgeschlossene Spec (alle Tickets zu oder nur Abnahme offen): ab dieser Stille
+#: Spec ohne Arbeit (spec_lage ``mensch``/``zu``): ab dieser Stille
 #: darf ``platz_schaffen`` stille ``leitstand``-/``wache``-Fenster schließen (#624/#460).
 FERTIGE_SPEC_STILL_MIN = KARENZ_MIN
 #: Specs ohne tmux-Sitzung: höchstens so viele Lage-Abfragen je Lauf, reihum (#1060).
 LAGE_JE_LAUF = 5
-#: Schließ-Grund, nach dem der Aufseher nicht wieder geweckt wird (#1060).
-GRUND_ALLE_ZU = "alle Tickets zu"
 #: So lange wartet :func:`platz_schaffen` auf eine laufende Aufpasser-Sperre,
 #: statt sofort „Sperre belegt“ zu melden und 60 s leer zu schlafen (#624).
 PLATZ_SPERRE_WARTEN_S = 45.0
@@ -615,7 +613,7 @@ def freigabe_gesichert(session_id: str, sicherung: str | None) -> Freigabe:
 
 
 def freigabe_spec_fertig(spec: str, grund: str) -> Freigabe:
-    """Spec abgeschlossen (alle Tickets zu oder nur Abnahme offen); kein Worktree zu sichern (#624)."""
+    """Spec ohne Arbeit (spec_lage ``mensch``/``zu``); kein Worktree zu sichern (#624)."""
     return freigabe_ticket_zu(int(spec), None, grund=f"Spec #{spec} {grund}")
 
 
@@ -2149,7 +2147,6 @@ class Aufpasser:
         #: Sammel-Liste für gemeinsame Gegenprobe in :meth:`platz_schaffen` (#624).
         self._platz_kandidaten: list[dict[str, Any]] | None = None
         #: Je Sitzung der Abschluss-Grund für stille ``leitstand``-/``wache``-Fenster (#624).
-        self._platz_spec_grund: dict[str, str | None] = {}
         #: Spec-Lage je (Repo, Spec), einmal je Lauf gefragt (#1060).
         self._lagen: dict[tuple[Path, str], spec_lage.SpecLage] = {}
 
@@ -3547,39 +3544,16 @@ class Aufpasser:
         e.pop("frage_gehalten", None)
         return False
 
-    def _spec_abgeschlossen_grund(
-        self,
-        spec: str,
-        repo: Path,
-        offen_roh: dict[int, dict],
-        fenster: list[Fenster],
-    ) -> str | None:
-        """Ist die Spec abgeschlossen (alle Tickets zu oder nur Abnahme/fertig gebaut offen)?
+    def _lage_ohne_arbeit(self, spec: str, repo: Path, fenster: list[Fenster]) -> spec_lage.SpecLage | None:
+        """Die einzige Regel „braucht die Spec ihre stillen Fenster nicht mehr?“ (#1060), Takt und Platznot.
 
-        Fail-closed (#624/#460): bei unlesbarer Konfig, arbeitendem Bau-Fenster derselben
-        Sitzung oder offener Briefkasten-Frage (bei offenen Tickets) liefert die Methode ``None``.
+        Liefert die Lage bei ``mensch``/``zu``, sonst ``None`` (auch ``unklar``: nichts schließen).
+        Fragt GitHub; Aufrufer prüfen vorher, ob das Fenster still ist.
         """
-        if not offen_roh:
-            grund = GRUND_ALLE_ZU
-        else:
-            try:
-                konfig = config.lade(repo)
-            except (OSError, ValueError) as fehler:
-                log.warning("%s: Konfig nicht lesbar: %s", repo, fehler)
-                return None
-            abnahme = manifest.checkpoint_label(konfig)
-            if not all(
-                ticket_zustand.fertig_gebaut(t) or abnahme in ticket_zustand.label_namen(t) for t in offen_roh.values()
-            ):
-                return None
-            try:
-                if briefkasten.offene(list(offen_roh), hauptbaum=repo):
-                    return None
-            except (OSError, ValueError, RuntimeError) as fehler:
-                log.warning("spec %s: Briefkasten nicht lesbar (%s) — Fenster bleiben", spec, fehler)
-                return None
-            grund = "nur Abnahme offen"
-        return grund if self._bau_ruht(fenster) else None
+        if not self._bau_ruht(fenster):
+            return None
+        lage = self._lage(spec, repo)
+        return lage if lage.zustand in ("mensch", "zu") else None
 
     def _bau_ruht(self, fenster: list[Fenster]) -> bool:
         """Arbeitet kein Bau-Fenster der Spec? Unlesbar zählt als arbeitend."""
@@ -3657,7 +3631,7 @@ class Aufpasser:
             self.melden(f.spec, repo, schluessel, "geschlossen", text)
         return True
 
-    def _platz_fenster(self, f: Fenster, repo: Path, offen: set[int]) -> int:
+    def _platz_fenster(self, f: Fenster, repo: Path, offen: set[int], fenster: list[Fenster]) -> int:
         schluessel = f"{f.sitzung}/{f.name}"
         text, hash_text = self._pane_lesen(f.ziel)
         info = self.session(f)
@@ -3680,28 +3654,24 @@ class Aufpasser:
             arbeitend,
         ):
             return 1
-        spec_grund = self._platz_spec_grund.get(f.sitzung)
         if (
-            (f.ist_leitstand or f.ist_wache)
-            and spec_grund is not None
+            self._platz_kandidaten is not None
+            and (f.ist_leitstand or f.ist_wache)
             and self._spec_fenster_still(f, info, arbeitend, still_min)
+            and (lage := self._lage_ohne_arbeit(f.spec, repo, fenster)) is not None
         ):
-            if self._platz_kandidaten is not None:
-                self._platz_kandidaten.append(
-                    {
-                        "art": "spec_fertig",
-                        "fenster": f,
-                        "repo": repo,
-                        "schluessel": schluessel,
-                        "hash_start": e["hash"],
-                        "grund": spec_grund,
-                        "gegenprobe": True,
-                    }
-                )
-            else:
-                if not self.e.trocken:
-                    time.sleep(self.e.karenz_platznot_s)
-                self._spec_fenster_schliessen(f, repo, schluessel, e["hash"], spec_grund)
+            self._platz_kandidaten.append(
+                {
+                    "art": "spec_fertig",
+                    "fenster": f,
+                    "repo": repo,
+                    "schluessel": schluessel,
+                    "hash_start": e["hash"],
+                    "grund": f"{lage.zustand}: {lage.grund}",
+                    "wecken": lage.zustand == "mensch",
+                    "gegenprobe": True,
+                }
+            )
         return 1
 
     def platz_schaffen(self) -> int:
@@ -3743,7 +3713,7 @@ class Aufpasser:
                 log.info("Platz schaffen: Deploy/Gate läuft (%s): nichts angefasst", "; ".join(deploy[:3]))
                 return 0
             self._platz_kandidaten = []
-            self._platz_spec_grund = {}
+            self._lagen = {}
             for sitzung, spec, fenster, repo in gesehen:
                 try:
                     offen_roh = self.offene_tickets(spec, repo)
@@ -3751,11 +3721,9 @@ class Aufpasser:
                     log.error("%s: GitHub nicht lesbar: %s", sitzung, fehler)
                     continue
                 offen = self.zu_bauen(offen_roh, repo=repo)
-                if any(isinstance(fb, Fenster) and (fb.ist_leitstand or fb.ist_wache) for fb in fenster):
-                    self._platz_spec_grund[sitzung] = self._spec_abgeschlossen_grund(spec, repo, offen_roh, fenster)
                 for f in fenster:
                     try:
-                        geprueft += self._platz_fenster(f, repo, offen)
+                        geprueft += self._platz_fenster(f, repo, offen, fenster)
                     except RuntimeError as fehler:
                         log.error("%s/%s: Fenster übersprungen: %s", sitzung, f.name, fehler)
             kandidaten = list(self._platz_kandidaten)
@@ -3791,14 +3759,13 @@ class Aufpasser:
                                 k["schluessel"],
                                 k["hash_start"],
                                 k["grund"],
-                                wecken=k["grund"] != GRUND_ALLE_ZU,
+                                wecken=k["wecken"],
                             )
                     except RuntimeError as fehler:
                         log.error("%s/%s: Schließen übersprungen: %s", f.sitzung, f.name, fehler)
             self.stand.platz_zuletzt = time.time()
         finally:
             self._platz_kandidaten = None
-            self._platz_spec_grund = {}
             if stand_schreiben:
                 self._stand_schreiben()
             if hasattr(sperre, "close"):
@@ -4480,6 +4447,12 @@ class Aufpasser:
         return f"{repo}|{spec}"
 
     def _aufseher_merken(self, repo: Path, spec: str, grund: Literal["lief", "mensch"]) -> None:
+        """Aufseher in Obhut nehmen; ``mensch`` = der Aufpasser hat ihn selbst schlafen gelegt.
+
+        Dann zählen seine bisherigen Starts nicht mehr: ``START_MAX`` bremst Abstürze, nicht Antworten.
+        """
+        if grund == "mensch":
+            self.stand.starts.pop(self._start_schluessel(spec, None), None)
         self.stand.aufseher[self._aufseher_schluessel(repo, spec)] = {
             "repo": str(repo),
             "spec": spec,
@@ -4519,10 +4492,8 @@ class Aufpasser:
                 still.append((f, schluessel, e["hash"]))
             elif f.ist_wache:
                 return set()
-        if not still or not self._bau_ruht(fenster):
-            return set()
-        lage = self._lage(spec, repo)
-        if lage.zustand not in ("mensch", "zu"):
+        lage = self._lage_ohne_arbeit(spec, repo, fenster) if still else None
+        if lage is None:
             return set()
         return {
             f.name
@@ -4589,16 +4560,32 @@ class Aufpasser:
                 del self.stand.aufseher[k]
 
     def _pane_pids(self) -> list[int] | None:
-        """Prozess je tmux-Pane; ``[]`` = kein tmux-Server, ``None`` = tmux nicht lesbar."""
+        """Prozess je tmux-Pane; ``[]`` = kein tmux-Server, ``None`` = tmux nicht lesbar.
+
+        Ein unerreichbarer Socket (gelöscht, falsches ``TMUX_TMPDIR``) meldet sich wie ein fehlender
+        Server. ``[]`` gilt darum nur, wenn auch kein tmux-Prozess läuft.
+        """
         try:
             return [int(z) for z in self.tmux("list-panes", "-a", "-F", "#{pane_pid}").split()]
         except ValueError:
             return None
         except RuntimeError as fehler:
-            if "no server running" in str(fehler) or "error connecting to" in str(fehler):
+            kein_server = "no server running" in str(fehler) or "error connecting to" in str(fehler)
+            if kein_server and not self._tmux_lebt():
                 return []
             log.warning("tmux-Panes nicht lesbar: %s", fehler)
             return None
+
+    @staticmethod
+    def _tmux_lebt() -> bool:
+        """Läuft irgendein tmux-Prozess? Eine unlesbare Prozessliste zählt als „läuft“."""
+        if os.environ.get("TMUX"):  # Server ist unser Vorfahre, den lässt ``passende`` aus
+            return True
+        try:
+            return bool(prozessbaum.passende(r"(^|/)tmux( |:|$)", zeitgrenze=30))
+        except prozessbaum.ProzesslisteFehler as fehler:
+            log.warning("tmux-Prozesse nicht lesbar: %s", fehler)
+            return True
 
     @staticmethod
     def _aufseher_prozess(pid: int) -> tuple[Path, str] | None:

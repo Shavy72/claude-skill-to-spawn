@@ -127,6 +127,18 @@ def _hauptklon_arbeit(spec: str, ordner: Path, listen: dict[Path, set[str] | Non
     return None if lage.zustand == "unklar" else lage.zustand == "arbeit"
 
 
+def _klon_arbeit(spec: str, klon: Path, ist_offen: Callable[[str, Path], bool | None]) -> bool | None:
+    """Braucht die Spec im eigenen Klon einen Aufseher? ``None`` = Spec-Issue unlesbar.
+
+    Bei unklarer Lage entscheidet allein das offene Spec-Issue: lieber ein Aufseher zu viel."""
+    offen = ist_offen(spec, klon)
+    if not offen:
+        return offen
+    lage = spec_lage.lage(klon, int(spec))
+    log.info("Spec #%s (%s): Lage %s — %s", spec, klon, lage.zustand, lage.grund)
+    return lage.zustand in ("arbeit", "unklar")
+
+
 def offene_specs(
     heim: Path,
     ist_offen: Callable[[str, Path], bool | None] | None = None,
@@ -139,8 +151,9 @@ def offene_specs(
     """``(spec, klon)`` je Klon unter ``heim`` mit ``.to-spawn/sessions/`` und offenem
     Spec-Issue. Nicht lesbares GitHub zählt als nicht offen (kein Blindstart); solche Specs
     werden bis zu ``versuche``-mal im Abstand ``takt_s`` erneut gefragt. Was danach noch
-    unlesbar ist, landet in ``unlesbar`` (falls übergeben). Specs im Hauptklon zählen nur mit
-    Lage ``arbeit``; eine unklare Lage gilt wie unlesbares GitHub."""
+    unlesbar ist, landet in ``unlesbar`` (falls übergeben). Bei Lage ``mensch`` oder ``zu`` startet
+    nichts; nach der Antwort weckt der Aufpasser. Unklare Lage: im Hauptklon wie unlesbares
+    GitHub, im eigenen Klon wie ``arbeit``."""
     pruefen = ist_offen or _spec_offen
     rest: list[tuple[str, Path]] = []
     for klon in sorted(heim.iterdir() if heim.is_dir() else []):
@@ -164,13 +177,13 @@ def offene_specs(
         listen: dict[Path, set[str] | None] = {}
         for spec, klon in rest:
             im_haupt = (spec, klon) in haupt
-            offen = _hauptklon_arbeit(spec, klon, listen) if im_haupt else pruefen(spec, klon)
+            offen = _hauptklon_arbeit(spec, klon, listen) if im_haupt else _klon_arbeit(spec, klon, pruefen)
             if offen is None:
                 offen_unklar.append((spec, klon))
             elif offen:
                 gefunden.append((spec, klon))
             elif not im_haupt:
-                log.info("Spec #%s (%s): Issue zu — nichts zu tun", spec, klon)
+                log.info("Spec #%s (%s): Issue zu oder wartet auf den Menschen — nichts zu tun", spec, klon)
         rest = offen_unklar
         if not rest:
             break

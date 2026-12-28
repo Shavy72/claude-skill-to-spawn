@@ -113,6 +113,21 @@ def test_klon_und_hauptklon_nicht_doppelt(tmp_path: Path, lagen: Welt) -> None:
     assert wiederaufnahme.offene_specs(tmp_path) == [("10", klon)]
 
 
+def test_eigener_klon_folgt_der_spec_lage(tmp_path: Path, lagen: Welt) -> None:
+    """``mensch`` und ``zu`` starten nicht; bei ``unklar`` zählt wie bisher das offene Spec-Issue."""
+    klone = {n: _ordner(tmp_path, f"projekt-{n}", n) for n in (10, 11, 12, 13)}
+    lagen.lagen = {10: "arbeit", 11: "mensch", 12: "zu", 13: "unklar"}
+    unlesbar: list[str] = []
+    assert wiederaufnahme.offene_specs(tmp_path, unlesbar=unlesbar) == [("10", klone[10]), ("13", klone[13])]
+    assert unlesbar == []
+
+
+def test_eigener_klon_geschlossen_kostet_keine_lage(tmp_path: Path, lagen: Welt) -> None:
+    _ordner(tmp_path, "projekt-10", 10)
+    assert wiederaufnahme.offene_specs(tmp_path, lambda _s, _k: False) == []
+    assert lagen.gefragt == []
+
+
 def test_gleiche_nummer_in_anderem_repo_bleibt(tmp_path: Path, lagen: Welt) -> None:
     haupt = _ordner(tmp_path, "projekt", 10)
     klon = _ordner(tmp_path, "zweites-10", 10, ursprung="https://github.com/o/zweites.git")
