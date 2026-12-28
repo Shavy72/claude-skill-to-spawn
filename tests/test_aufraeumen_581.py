@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -404,16 +405,18 @@ class TestStufe3VorlageUndRunde:
         # Wackler-Spur für Teil 2 anlegen
         wackler_datei = repo / protokoll.ORDNER / protokoll.WACKLER_DATEI
         wackler_datei.parent.mkdir(parents=True, exist_ok=True)
+        # Relativ zu heute: Die Quarantäne zählt nur Wackler der letzten Wochen.
+        gestern = datetime.now(UTC) - timedelta(days=1)
         eintraege = [
             {
-                "zeit": "2026-11-25T10:00:00+00:00",
+                "zeit": gestern.isoformat(timespec="seconds"),
                 "basis": "aaa",
                 "ziel": "bbb",
                 "test": "tests/test_wacklig.py::test_zeit",
                 "adapter": "py",
             },
             {
-                "zeit": "2026-11-25T12:00:00+00:00",
+                "zeit": (gestern + timedelta(hours=2)).isoformat(timespec="seconds"),
                 "basis": "bbb",
                 "ziel": "ccc",
                 "test": "tests/test_wacklig.py::test_zeit",

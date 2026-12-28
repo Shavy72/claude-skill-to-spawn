@@ -580,7 +580,8 @@ class Wecker:
         Mensch = Kommentar ohne Marke des Aufsehers, Aufpassers oder der Bau-Session
         (``capo.EIGENE_KOEPFE``/``SESSION_KOPF``); Zitate beginnen mit ``>`` und zählen.
         Je Kommentar höchstens ein Weckruf je Richtung. Beim ersten Lesen (Neustart) weckt, was nach dem
-        letzten eigenen Kommentar steht; alles davor ist Bestand.
+        letzten Kommentar von Aufseher oder Bau-Session steht; alles davor ist Bestand. Deploy-Schlange
+        und Aufpasser melden sich von allein und beantworten nichts (#1060, wie :mod:`spec_lage`).
         """
         if not self.gh_repo:
             return
@@ -595,8 +596,12 @@ class Wecker:
             ids = {i for i, _ in mensch}
             bekannt = self._kommentare.get(t)
             if bekannt is None:
-                # Ausgangsstand: was nach dem letzten eigenen Kommentar steht, ist unbeantwortet und weckt.
-                letzter = max((i for i, e in enumerate(eigen) if e), default=-1)
+                # Ausgangsstand: was nach dem letzten Bearbeiter-Kommentar steht, ist unbeantwortet und weckt.
+                bearbeiter = (*capo.AUFSEHER_KOEPFE, capo.SESSION_KOPF)
+                letzter = max(
+                    (i for i, c in enumerate(kommentare) if str(c.get("body") or "").startswith(bearbeiter)),
+                    default=-1,
+                )
                 bekannt = {k for k, pos in mensch if pos < letzter}
             self._kommentare[t] = bekannt | ids
             if ids - bekannt:

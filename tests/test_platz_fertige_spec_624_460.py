@@ -33,7 +33,7 @@ from test_aufpasser_platz_592 import _grenze, zu_9003  # noqa: F401
 from test_einrichtungs_ticket_410 import _aufbau
 from test_obergrenze_rechner_460 import _WACHE_ATTRAPPE
 
-from to_spawn import aufpasser, bash_wahl, briefkasten, speicher
+from to_spawn import aufpasser, bash_wahl, briefkasten, speicher, spec_lage
 
 SKILL = Path(__file__).resolve().parents[1]
 SPAWN_SH = SKILL / "skripte" / "spawn_srv.sh"
@@ -58,6 +58,13 @@ def _aufpasser(
     e.sperre_warten_s = sperre_warten_s
     e.fertige_spec_still_min = fertige_spec_still_min
     return aufpasser.Aufpasser(e)
+
+
+def _lagen(monkeypatch: pytest.MonkeyPatch, lagen: dict[str, str]) -> None:
+    """Spec-Lage vorgeben (die Test-Repos haben kein GitHub-Ziel); nicht genannte Specs haben Arbeit (#1060)."""
+    monkeypatch.setattr(
+        spec_lage, "lage", lambda _repo, spec: spec_lage.SpecLage(lagen.get(str(spec), "arbeit"), "Probe")
+    )
 
 
 def _zweite_sitzung(
@@ -119,6 +126,7 @@ def test_platz_schaffen_schliesst_stille_leitstand_und_wache_fertiger_spec_alle_
 ) -> None:
     """#624/#460: Fremdes Repo, alle Tickets zu, leitstand + wache > 15 min idle (nie in stand.json) → schließen."""
     _grenze(welt, monkeypatch, max_sessions=2)
+    _lagen(monkeypatch, {"8801": "zu"})
     monkeypatch.setenv("GH_STUB_UNTER", f"{SPEC}:9002,8801:8802")
     monkeypatch.setenv("GH_STUB_ZU", "8802")
     sitzung2 = "spec-probealt-8801"
@@ -142,6 +150,7 @@ def test_platz_schaffen_schliesst_stille_sessions_bei_nur_abnahme_offen(
 ) -> None:
     """#624: Fremde Spec hat nur noch ein Abnahme-Ticket (checkpoint:human) offen, idle > Schwelle → schließen."""
     _grenze(welt, monkeypatch, max_sessions=2)
+    _lagen(monkeypatch, {"8811": "mensch"})
     daten = welt.tmp / "gh_abnahme.json"
     daten.write_text('{"8813": {"labels": ["checkpoint:human"]}}', encoding="utf-8")
     monkeypatch.setenv("GH_STUB_DATEN", str(daten))
@@ -166,6 +175,7 @@ def test_platz_schaffen_schliesst_stille_sessions_bei_nur_abnahme_offen(
 def test_platz_schaffen_haelt_fertige_spec_unter_stille_schwelle(welt: Welt, monkeypatch: pytest.MonkeyPatch) -> None:
     """Frisch idle gewordene leitstand-/wache-Fenster (< Schwelle) bleiben offen."""
     _grenze(welt, monkeypatch, max_sessions=2)
+    _lagen(monkeypatch, {"8821": "zu"})
     monkeypatch.setenv("GH_STUB_UNTER", f"{SPEC}:9002,8821:8822")
     monkeypatch.setenv("GH_STUB_ZU", "8822")
     sitzung2 = "spec-frisch-8821"
@@ -188,6 +198,7 @@ def test_platz_schaffen_haelt_fertige_spec_bei_briefkasten_oder_busy_oder_offene
 ) -> None:
     """Schutzregeln: offene Briefkasten-Frage, arbeitende Wache oder offenes Bau-Ticket halten die Fenster."""
     _grenze(welt, monkeypatch, max_sessions=2)
+    _lagen(monkeypatch, {"8841": "zu"})
     daten = welt.tmp / "gh_schutz.json"
     daten.write_text('{"8833": {"labels": ["checkpoint:human"]}}', encoding="utf-8")
     monkeypatch.setenv("GH_STUB_DATEN", str(daten))
@@ -583,6 +594,7 @@ def test_platz_schaffen_raeumt_fertige_spec_auch_nach_aufpasser_takt_und_mit_lim
     (2) ``wache`` mit echter Wochenlimit-Meldung im Pane (wie ``wache 41``) gilt bei ``status=idle``
         als nicht arbeitend und wird ebenfalls geschlossen."""
     _grenze(welt, monkeypatch, max_sessions=2)
+    _lagen(monkeypatch, {"8861": "zu", "8871": "zu"})
     monkeypatch.setenv("GH_STUB_UNTER", f"{SPEC}:9002,8861:8862,8871:8872")
     monkeypatch.setenv("GH_STUB_ZU", "8862,8872")
 
@@ -1044,6 +1056,7 @@ def test_weg_624_alt_stand_json_und_fluechtige_gegenprobe_raeumt_im_ersten_zyklu
     ``speicher.auf_platz_warten`` → ``Aufpasser.platz_schaffen()`` räumt im ERSTEN Zyklus
     (< 60 s, 0 Wartezyklen, kein ``inzwischen aktiv``)."""
     _grenze(welt, monkeypatch, max_sessions=2)
+    _lagen(monkeypatch, {"8881": "zu"})
     monkeypatch.setenv("GH_STUB_UNTER", f"{SPEC}:9002,8881:8882")
     monkeypatch.setenv("GH_STUB_ZU", "8882")
     sitzung_alt = "spec-altstand-8881"

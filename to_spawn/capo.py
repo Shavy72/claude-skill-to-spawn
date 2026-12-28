@@ -1810,9 +1810,14 @@ AUFPASSER_KOPF = "Aufpasser:"
 #: kommentieren mit demselben gh-Konto — der Login trennt sie nicht, nur diese Marke.
 #: Der Bau-Prompt bekommt sie über den Platzhalter ``{SESSION_KOPF}`` (skripte/bau.py).
 SESSION_KOPF = "Bau-Session:"
+#: Anfänge der Ticket-Kommentare der Deploy-Schlange des Ziel-Repos: Zeichen + Absender, gleiches gh-Konto (#1060).
+DEPLOY_ZEICHEN: tuple[str, ...] = ("🧪", "🚀", "🧭", "🟢", "🚫", "🔴", "🧩", "🧱", "⚠️", "🛠")
+DEPLOY_KOEPFE: tuple[str, ...] = tuple(
+    f"{zeichen} {absender}" for zeichen in DEPLOY_ZEICHEN for absender in ("Deploy-Dienst:", "Deploy-Schlange:")
+)
 #: Marken aller eigenen Kommentare ohne Bau-Session (die prüft ``_ist_session_kommentar``):
 #: so beginnende Kommentare sind nie „Antwort des Menschen“.
-EIGENE_KOEPFE: tuple[str, ...] = (*AUFSEHER_KOEPFE, AUFPASSER_KOPF)
+EIGENE_KOEPFE: tuple[str, ...] = (*AUFSEHER_KOEPFE, AUFPASSER_KOPF, *DEPLOY_KOEPFE)
 #: Anfang des Annahme-Kommentars nach der Marke — schreibt :func:`_checkpoint`, liest
 #: :func:`annahme_schon_gesetzt` (#507).
 ANNAHME_ANFANG = "Annahme nach"

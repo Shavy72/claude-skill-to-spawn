@@ -12,6 +12,8 @@ den GitHub-Stand (Unter-Tickets der Spec, Labels, Kommentare der Deploy-Schlange
   setzen, nicht wieder öffnen, erst nach Live-Meldung der Schlange schließen.
 - Wiedereröffnetes Ticket → Bau-Session einmal über :mod:`to_spawn.startstelle`
   mit Sperre je Ticket wecken (kein Doppel-Wecken bei Gleichlauf).
+- Spec selbst endgültig zu → der Lauf endet sofort (#1060); die Cron-Zeile räumt
+  der Aufpasser über :func:`cron_specs` und :func:`cron_entfernen` weg.
 - Jede ausgeführte Handlung (``geschlossen``, ``label_gesetzt``, ``geweckt``)
   wird über :func:`to_spawn.bau_log.schreibe` protokolliert (``wer="taktgeber"``).
 
@@ -79,6 +81,10 @@ BEFEHLE = ("taktgeber", "taktgeber-einrichten")
 #: Wartezeit (s) nach dem Starten von ``bau.py``, bis die Start-Sperre übernommen ist.
 _WECK_UEBERNAHME_WARTE_S = 0.6
 
+#: Fester Teil der Cron-Marke vor der Spec-Nummer.
+_CRON_MARKE_TEXT = "# to-spawn-taktgeber #"
+#: Eigene Cron-Marke am Zeilenende mit ganzer Spec-Nummer (#174 trifft nie #1745).
+_CRON_MARKE = re.compile(rf"{re.escape(_CRON_MARKE_TEXT)}(\d+)\s*$")
 #: Voller Git-Commit-Hash (40 Hex-Zeichen; 7-Zeichen-Kurz-Hashes genügen nicht, #1400).
 _VOLL_SHA = re.compile(r"\b([0-9a-f]{40})\b", re.IGNORECASE)
 #: Verneinungen/Warte-Hinweise, die nie als Live-Meldung gelten dürfen.
@@ -615,6 +621,11 @@ def lauf(
 ) -> LaufErgebnis:
     """Führt einen vollständigen zustandslosen Taktgeber-Lauf für Spec ``spec`` aus."""
     repo = repo.resolve()
+    # Nicht lesbar (``None``) gilt als offen: dann läuft alles wie sonst. Die Cron-Zeile bleibt hier
+    # stehen, weil mehrere Taktgeber zur selben Minute laufen und sich beim Schreiben überschreiben würden.
+    if ticket_zustand.endgueltig_zu(ticket_zustand.lesen(spec, repo, gh_repo=gh_repo)):
+        log.info("Taktgeber #%s: Spec ist geschlossen, nichts zu tun", spec)
+        return LaufErgebnis(True, [])
     konfig_aktiv = konfig if konfig is not None else config.lade(repo)
     liste = capo.kinder(gh_repo, spec)
     if liste is None:
@@ -684,7 +695,7 @@ def _lauf_log_schreiben(spec: int, zeilen: Sequence[str]) -> None:
 
 def cron_marke(spec: int) -> str:
     """Eigene Cron-Marke (kollidiert nie mit dem bestehenden Aufseher-Takt)."""
-    return f"# to-spawn-taktgeber #{spec}"
+    return f"{_CRON_MARKE_TEXT}{spec}"
 
 
 def cron_zeilen(zeilen: list[str], spec: int, befehl: str) -> list[str]:
@@ -720,13 +731,82 @@ def cron_einrichten(spec: int, repo: Path, *, trocken: bool = False) -> str:
         return f"Cron unverändert: {zeile}"
     if trocken:
         return f"[trocken] Cron würde eingerichtet: {zeile}"
-    ziel_log.parent.mkdir(parents=True, exist_ok=True)
+    _crontab_ersetzen(spec, alt.stdout, "\n".join(neu) + "\n")
+    return f"Cron eingerichtet: {zeile}"
+
+
+def _crontab_ersetzen(spec: int, alt: str, neu: str) -> None:
+    """Sichert die alte Crontab neben den Lauf-Logs und schreibt die neue über stdin; ``RuntimeError`` bei Fehler."""
+    from . import aufpasser
+
+    # Spec im Namen: der Aufpasser räumt mehrere Specs in derselben Sekunde auf.
     stempel = time.strftime("%Y%m%d-%H%M%S")
-    (ziel_log.parent / f"crontab.vorher.{stempel}").write_text(alt.stdout, encoding="utf-8")
-    ergebnis = aufpasser._crontab("-", eingabe="\n".join(neu) + "\n")
+    sicherung = log_datei(spec).parent / f"crontab.vorher.{stempel}.{spec}"
+    sicherung.write_text(alt, encoding="utf-8")
+    ergebnis = aufpasser._crontab("-", eingabe=neu)
     if ergebnis.returncode != 0:
         raise RuntimeError(f"crontab schreiben: {ergebnis.stderr.strip()[:300]}")
-    return f"Cron eingerichtet: {zeile}"
+
+
+def _crontab_lesen() -> str | None:
+    """Aktuelle Crontab; ``None``, wenn nicht lesbar, nicht vorhanden oder ohne ``crontab`` (Windows)."""
+    from . import aufpasser
+
+    try:
+        stand = aufpasser._crontab("-l")
+    except (RuntimeError, OSError) as fehler:
+        log.info("Taktgeber: Crontab nicht lesbar: %s", fehler)
+        return None
+    return stand.stdout if stand.returncode == 0 else None
+
+
+def _aktive_spec(zeile: str) -> int | None:
+    """Spec-Nummer einer aktiven Taktgeber-Zeile; ``None`` bei fremden und auskommentierten Zeilen."""
+    treffer = _CRON_MARKE.search(zeile)
+    return int(treffer.group(1)) if treffer and not zeile.lstrip().startswith("#") else None
+
+
+def cron_specs() -> list[int]:
+    """Specs mit aktiver Taktgeber-Zeile in der Crontab, aufsteigend; leer, wenn sie nicht lesbar ist."""
+    zeilen = (_crontab_lesen() or "").split("\n")
+    return sorted({spec for spec in map(_aktive_spec, zeilen) if spec is not None})
+
+
+def cron_repo(spec: int) -> Path | None:
+    """Klon (``--repo-dir``) der aktiven Taktgeber-Zeile; ``None``, wenn keiner oder mehrere darin stehen."""
+    repos: set[str] = set()
+    for zeile in (_crontab_lesen() or "").split("\n"):
+        if _aktive_spec(zeile) != spec:
+            continue
+        try:
+            worte = shlex.split(zeile, comments=True)
+            repos.add(worte[worte.index("--repo-dir") + 1])
+        except (ValueError, IndexError):
+            return None
+    return Path(repos.pop()) if len(repos) == 1 else None
+
+
+def cron_entfernen(spec: int) -> bool:
+    """Entfernt die aktive Taktgeber-Zeile von ``spec``; ``True`` nur, wenn sie wirklich weg ist.
+
+    Alle anderen Zeilen bleiben unverändert. ``False`` heißt: keine passende Zeile, Crontab nicht
+    lesbar oder Schreiben gescheitert (mit Warnung im Log). Nie gleichzeitig aus mehreren Prozessen rufen.
+    """
+    alt = _crontab_lesen()
+    if alt is None:
+        return False
+    # ``split`` statt ``splitlines``: Letzteres trennt auch an Seitenvorschub und Unicode-Umbrüchen.
+    zeilen = alt.split("\n")
+    neu = [z for z in zeilen if _aktive_spec(z) != spec]
+    if len(neu) == len(zeilen):
+        return False
+    try:
+        _crontab_ersetzen(spec, alt, "\n".join(neu))
+    except (RuntimeError, OSError) as fehler:
+        log.warning("Taktgeber #%s: Cron-Zeile nicht entfernt: %s", spec, fehler)
+        return False
+    log.info("Taktgeber #%s: Cron-Zeile entfernt", spec)
+    return True
 
 
 # --- Idempotente Windows-Aufgaben (PC: beim Anmelden + im Takt, fensterlos) -----
