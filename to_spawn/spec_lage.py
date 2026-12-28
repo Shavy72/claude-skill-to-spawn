@@ -195,7 +195,7 @@ def _ticketgrund(
         return "offene Frage an den Aufseher"
     if any(not _weitergereicht(f["id"], kommentare) for f in fragen):
         return "Frage noch nicht an den Menschen gereicht"
-    if ticket_zustand.fertig_gebaut(ticket) and _abgelehnt(kommentare):
+    if ticket_zustand.fertig_gebaut(ticket) and _abgelehnt(kommentare, gefragt):
         return "Zweig nach staging:fertig abgelehnt"
     live = _letzte(kommentare, _LIVE)
     if live and _nach(live, gefragt) and _nach(live, _letzte(kommentare, _BEARBEITER_KOEPFE)):
@@ -277,10 +277,19 @@ def _weitergereicht(frage_id: str, kommentare: Kommentare) -> bool:
     return any(befugnis.KLASSE_2_KOMMENTAR in text and frage_id in text for _, text in kommentare)
 
 
-def _abgelehnt(kommentare: Kommentare) -> bool:
-    """Ist die jüngste wertende Meldung der Deploy-Schlange eine Ablehnung?"""
-    wertend = [t for _, t in kommentare if t.startswith(capo.DEPLOY_KOEPFE) and t.startswith(_ABLEHNUNG + _GRUEN)]
-    return bool(wertend) and wertend[-1].startswith(_ABLEHNUNG)
+def _abgelehnt(kommentare: Kommentare, gefragt: datetime | None) -> bool:
+    """Ist die jüngste wertende Deploy-Meldung eine Ablehnung, die der Aufseher bei seiner Frage noch nicht kannte?
+
+    Rot vom Deploy-Dienst betrifft den Sammelstand, nicht dieses Ticket, und zählt deshalb nicht.
+    """
+    wertend = [
+        k
+        for k in kommentare
+        if k[1].startswith(capo.DEPLOY_KOEPFE)
+        and k[1].startswith(_ABLEHNUNG + _GRUEN)
+        and not k[1].startswith("🔴 Deploy-Dienst")
+    ]
+    return bool(wertend) and wertend[-1][1].startswith(_ABLEHNUNG) and _nach(wertend[-1][0], gefragt)
 
 
 def _antworten(repo: Path, n: int, kommentare: Kommentare) -> list[datetime]:

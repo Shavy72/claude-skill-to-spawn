@@ -160,11 +160,30 @@ def test_ablehnung_nach_staging_fertig_ist_arbeit(repo: Path, github: GitHub, ab
     """Der Sammelstand (🧪) nennt das Ticket weiter, obwohl der neue Zweig abgelehnt ist."""
     github.ticket(1, "staging:fertig")
     github.kommentar(1, 1, f"🟢 {SCHLANGE} grün auf master")
-    github.kommentar(1, 2, ablehnung)
-    github.kommentar(1, 3, f"🧭 {DIENST} Wirkungskreis-Nachtrag")
-    github.kommentar(1, 4, f"🧪 {DIENST} Stand abc liegt auf Staging (Gate grün)")
-    github.kommentar(1, 5, BEREIT)
+    github.kommentar(1, 2, BEREIT)
+    github.kommentar(1, 3, ablehnung)
+    github.kommentar(1, 4, f"🧭 {DIENST} Wirkungskreis-Nachtrag")
+    github.kommentar(1, 5, f"🧪 {DIENST} Stand abc liegt auf Staging (Gate grün)")
     assert _zustand(repo) == "arbeit"
+
+
+def test_frage_nach_der_ablehnung_hebt_sie_auf(repo: Path, github: GitHub) -> None:
+    """Der Aufseher kennt die Ablehnung und fragt trotzdem: Jetzt ist der Mensch dran."""
+    github.ticket(1, "staging:fertig")
+    github.kommentar(1, 1, ABGELEHNT)
+    github.kommentar(1, 2, f"🧪 {DIENST} Stand abc liegt auf Staging (Gate grün)")
+    assert _zustand(repo) == "arbeit"
+    github.kommentar(1, 3, BEREIT)
+    assert _zustand(repo) == "mensch"
+
+
+def test_rotes_gate_des_sammelstands_zaehlt_nicht(repo: Path, github: GitHub) -> None:
+    """Der Dienst meldet Rot für den ganzen Stand, nicht für dieses Ticket."""
+    github.ticket(1, "staging:fertig")
+    github.kommentar(1, 1, f"🟢 {SCHLANGE} grün auf master")
+    github.kommentar(1, 2, BEREIT)
+    github.kommentar(1, 3, f"🔴 {DIENST} Gate rot")
+    assert _zustand(repo) == "mensch"
 
 
 def test_ablehnung_mit_neuerem_gruen_braucht_neue_frage(repo: Path, github: GitHub) -> None:
