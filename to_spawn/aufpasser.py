@@ -114,6 +114,7 @@ from to_spawn import (
     sessions_datei,
     sitzung_env,
     spawn_exit,
+    spec_lage,
     speicher,
     starter,
     startstelle,
@@ -383,6 +384,10 @@ KARENZ_PLATZNOT_S = 30
 #: Abgeschlossene Spec (alle Tickets zu oder nur Abnahme offen): ab dieser Stille
 #: darf ``platz_schaffen`` stille ``leitstand``-/``wache``-Fenster schließen (#624/#460).
 FERTIGE_SPEC_STILL_MIN = KARENZ_MIN
+#: Specs ohne tmux-Sitzung: höchstens so viele Lage-Abfragen je Lauf, reihum (#1060).
+LAGE_JE_LAUF = 5
+#: Schließ-Grund, nach dem der Aufseher nicht wieder geweckt wird (#1060).
+GRUND_ALLE_ZU = "alle Tickets zu"
 #: So lange wartet :func:`platz_schaffen` auf eine laufende Aufpasser-Sperre,
 #: statt sofort „Sperre belegt“ zu melden und 60 s leer zu schlafen (#624).
 PLATZ_SPERRE_WARTEN_S = 45.0
@@ -1309,6 +1314,30 @@ def _prozess_cwd(pid: int) -> Path | None:
         return None
 
 
+def _boot_kennung() -> str:
+    """Kennung des laufenden Systemstarts (Linux); ``""`` = unbekannt, gilt nie als Neustart."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def aufseher_aus_argv(argv: Sequence[str]) -> str | None:
+    """Spec-Nummer eines echten Aufseher-Prozesses ``python … wache.py <S>``; sonst ``None`` (#1060).
+
+    Shells, Prompt-Texte, Probeläufe und Aufrufe mit abweichendem ``--repo`` zählen nicht.
+    """
+    if not argv or not Path(argv[0]).name.startswith("python"):
+        return None
+    if _WACHE_NICHT_LAUF_RE.search(" ".join(argv)) or any(a.split("=")[0] == "--repo" for a in argv):
+        return None
+    for stelle, teil in enumerate(argv[1:4], start=1):
+        if Path(teil).name == "wache.py":
+            ziel = argv[stelle + 1] if stelle + 1 < len(argv) else ""
+            return ziel if ziel.isascii() and ziel.isdigit() else None
+    return None
+
+
 def prozess_argv_text(pid: int) -> str:
     """Argumente eines Prozesses als Text (für Prüfungen)."""
     return " ".join(_argv(pid))
@@ -2093,6 +2122,12 @@ class Stand:
     platz_zuletzt: float = 0.0
     #: Letzte Limit-Probe je ``Programm|Modell``: ``{"zeit": t, "offen": bool}`` (#1453, #892).
     limit_proben: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Aufseher in der Obhut des Aufpassers je ``<repo>|<spec>`` (#1060): ``grund`` „lief“ (zuletzt
+    #: laufend gesehen, ``boot`` = Systemstart) oder „mensch“ (selbst geschlossen, wieder zu wecken).
+    #: Was hier nicht steht, wird ohne tmux-Sitzung nie gestartet.
+    aufseher: dict[str, dict[str, str]] = field(default_factory=dict)
+    #: Startstelle der Reihum-Abfrage für Specs ohne Sitzung (:data:`LAGE_JE_LAUF`).
+    umlauf: int = 0
 
 
 class Aufpasser:
@@ -2115,6 +2150,8 @@ class Aufpasser:
         self._platz_kandidaten: list[dict[str, Any]] | None = None
         #: Je Sitzung der Abschluss-Grund für stille ``leitstand``-/``wache``-Fenster (#624).
         self._platz_spec_grund: dict[str, str | None] = {}
+        #: Spec-Lage je (Repo, Spec), einmal je Lauf gefragt (#1060).
+        self._lagen: dict[tuple[Path, str], spec_lage.SpecLage] = {}
 
     # -- Werkzeuge ---------------------------------------------------------------
 
@@ -2225,6 +2262,17 @@ class Aufpasser:
         elif proben_roh is not None:
             verworfen += 1
 
+        aufseher: dict[str, dict[str, str]] = {}
+        aufseher_roh = roh.get("aufseher")
+        if isinstance(aufseher_roh, dict):
+            for k, v in aufseher_roh.items():
+                if isinstance(v, dict) and all(isinstance(v.get(f), str) for f in ("repo", "spec", "grund", "boot")):
+                    aufseher[k] = v
+                else:
+                    verworfen += 1
+        elif aufseher_roh is not None:
+            verworfen += 1
+
         if verworfen:
             log.warning("stand.json: %d beschädigte Einträge verworfen (%s)", verworfen, datei)
         return Stand(
@@ -2233,6 +2281,8 @@ class Aufpasser:
             starts=starts,
             platz_zuletzt=platz_zuletzt,
             limit_proben=limit_proben,
+            aufseher=aufseher,
+            umlauf=int(_als_zahl(roh.get("umlauf")) or 0),
         )
 
     def _stand_schreiben(self) -> None:
@@ -2252,6 +2302,10 @@ class Aufpasser:
             "starts": starts,
             "limit_proben": limit_proben,
         }
+        if self.stand.aufseher:
+            daten["aufseher"] = self.stand.aufseher
+        if self.stand.umlauf:
+            daten["umlauf"] = self.stand.umlauf
         if self.stand.platz_zuletzt:
             daten["platz_zuletzt"] = self.stand.platz_zuletzt
         (self.e.zustand / "stand.json").write_text(
@@ -3506,7 +3560,7 @@ class Aufpasser:
         Sitzung oder offener Briefkasten-Frage (bei offenen Tickets) liefert die Methode ``None``.
         """
         if not offen_roh:
-            grund = "alle Tickets zu"
+            grund = GRUND_ALLE_ZU
         else:
             try:
                 konfig = config.lade(repo)
@@ -3525,17 +3579,32 @@ class Aufpasser:
                 log.warning("spec %s: Briefkasten nicht lesbar (%s) — Fenster bleiben", spec, fehler)
                 return None
             grund = "nur Abnahme offen"
+        return grund if self._bau_ruht(fenster) else None
+
+    def _bau_ruht(self, fenster: list[Fenster]) -> bool:
+        """Arbeitet kein Bau-Fenster der Spec? Unlesbar zählt als arbeitend."""
         for fb in fenster:
             if echtes_ticket(fb) is None:
                 continue
             try:
                 fb_text = self.pane_text(fb.ziel)
             except RuntimeError:
-                return None
+                return False
             fb_info = self.session(fb)
             if arbeitet_echt(fb_text, fb_info.status if fb_info else None):
-                return None
-        return grund
+                return False
+        return True
+
+    def _spec_fenster_still(self, f: Fenster, info: SessionInfo | None, arbeitend: bool, still_min: float) -> bool:
+        """Darf dieses ``leitstand``-/``wache``-Fenster zu? Still seit der Frist und Claude idle oder beendet."""
+        return (
+            not arbeitend
+            and still_min >= self.e.fertige_spec_still_min
+            and (
+                (info is not None and info.aus_json and info.status == "idle")
+                or (info is None and session_beendet(f.pane_pid))
+            )
+        )
 
     def _spec_fenster_schliessen(
         self,
@@ -3544,10 +3613,17 @@ class Aufpasser:
         schluessel: str,
         hash_start: str,
         grund: str,
-    ) -> None:
-        """Schließt ein stilles ``leitstand``-/``wache``-Fenster einer abgeschlossenen Spec (#624)."""
+        *,
+        wecken: bool,
+        nur_log: bool = False,
+    ) -> bool:
+        """Schließt ein stilles ``leitstand``-/``wache``-Fenster einer Spec ohne Arbeit (#624); True = zu.
+
+        ``wecken``: gibt es wieder Arbeit, darf der Aufpasser den Aufseher neu starten (#1060).
+        ``nur_log``: Logzeile statt Kommentar im Spec-Issue.
+        """
         if not self.vor_eingriff(f, hash_start, repo, limit_ignorieren=True):
-            return
+            return False
         ende = self._fenster_schliessen(
             f.fest,
             freigabe_spec_fertig(f.spec, grund),
@@ -3556,9 +3632,11 @@ class Aufpasser:
         )
         if ende == "offen":
             log.error("%s: Claude lebt noch — nicht als geschlossen gemeldet", f.name)
-            return
+            return False
         if not self.e.trocken:
             self.stand.fenster.pop(schluessel, None)
+            if f.ist_wache and wecken:
+                self._aufseher_merken(repo, f.spec, "mensch")
             commit_wert = bau_log.git_kopf_kurz(repo)
             self._protokoll_schreiben(
                 "schliessen",
@@ -3572,13 +3650,12 @@ class Aufpasser:
                 kontextstand=bau_log.kontextstand_aktuell(repo, f.spec),
                 idempotenz_schluessel=f"schliessen:aufpasser:spec:{f.spec}:{f.name}:{grund}:{commit_wert}",
             )
-        self.melden(
-            f.spec,
-            repo,
-            schluessel,
-            "geschlossen",
-            f"„{f.name}“ geschlossen (Spec #{f.spec} {grund}).",
-        )
+        text = f"„{f.name}“ geschlossen (Spec #{f.spec} {grund})."
+        if nur_log:
+            log.info("spec %s: %s", f.spec, text)
+        else:
+            self.melden(f.spec, repo, schluessel, "geschlossen", text)
+        return True
 
     def _platz_fenster(self, f: Fenster, repo: Path, offen: set[int]) -> int:
         schluessel = f"{f.sitzung}/{f.name}"
@@ -3607,12 +3684,7 @@ class Aufpasser:
         if (
             (f.ist_leitstand or f.ist_wache)
             and spec_grund is not None
-            and not arbeitend
-            and still_min >= self.e.fertige_spec_still_min
-            and (
-                (info is not None and info.aus_json and info.status == "idle")
-                or (info is None and session_beendet(f.pane_pid))
-            )
+            and self._spec_fenster_still(f, info, arbeitend, still_min)
         ):
             if self._platz_kandidaten is not None:
                 self._platz_kandidaten.append(
@@ -3719,6 +3791,7 @@ class Aufpasser:
                                 k["schluessel"],
                                 k["hash_start"],
                                 k["grund"],
+                                wecken=k["grund"] != GRUND_ALLE_ZU,
                             )
                     except RuntimeError as fehler:
                         log.error("%s/%s: Schließen übersprungen: %s", f.sitzung, f.name, fehler)
@@ -4333,6 +4406,11 @@ class Aufpasser:
         angehalten = self.halt_der_spec(repo)  # einmal je Spec (#1444)
         if angehalten is not None:
             log.info("%s: %s — kein Start", sitzung, angehalten.text())
+        # Wartet die Spec nur auf den Menschen oder ist sie zu, geht der stille Aufseher (#1060).
+        zu = self._aufseher_abbauen(spec, repo, fenster)
+        fenster = [f for f in fenster if f.name not in zu]
+        if any(f.ist_wache for f in fenster):
+            self._aufseher_merken(repo, spec, "lief")
         # Aufseher-Fenster fehlt (R2): zuerst nachstarten (#418), solange die Spec (hier)
         # offene Tickets hat und die Auswahl einen Aufseher auf diesem Rechner erlaubt (#271).
         # Gehört die Auswahl einem anderen Rechner oder gilt --ohne-wache, keinen zweiten
@@ -4344,7 +4422,11 @@ class Aufpasser:
                     spec,
                     auswahl.beschreibung(auswahl_stand),
                 )
-            elif offen_hier and self.start_erlaubt(spec, repo, None, sitzung=sitzung, halt_geprueft=True):
+            elif (
+                offen_hier
+                and self.start_erlaubt(spec, repo, None, sitzung=sitzung, halt_geprueft=True)
+                and self._aufseher_noetig(spec, repo)
+            ):
                 self.fehlendes_fenster(sitzung, spec, repo, None)
         # Bau-Fenster nur für „noch nicht fertig gebaut“ (#279) innerhalb der Auswahl (#271);
         # der Aufseher oben bleibt, bis alle gewählten Tickets endgültig zu sind.
@@ -4383,6 +4465,269 @@ class Aufpasser:
                 self.fenster_pruefen(f, repo, bauen)
             except RuntimeError as fehler:
                 log.error("%s: Fenster „%s“ übersprungen: %s", sitzung, f.name, fehler)
+
+    # -- Aufseher nur bei Arbeit (#1060); was „Arbeit“ ist, entscheidet allein spec_lage --------
+
+    def _lage(self, spec: str, repo: Path) -> spec_lage.SpecLage:
+        """Spec-Lage, je Lauf und Spec nur einmal abgefragt."""
+        schluessel = (repo, spec)
+        if schluessel not in self._lagen:
+            self._lagen[schluessel] = spec_lage.lage(repo, int(spec))
+        return self._lagen[schluessel]
+
+    @staticmethod
+    def _aufseher_schluessel(repo: Path, spec: str) -> str:
+        return f"{repo}|{spec}"
+
+    def _aufseher_merken(self, repo: Path, spec: str, grund: Literal["lief", "mensch"]) -> None:
+        self.stand.aufseher[self._aufseher_schluessel(repo, spec)] = {
+            "repo": str(repo),
+            "spec": spec,
+            "grund": grund,
+            "boot": _boot_kennung(),
+        }
+
+    def _aufseher_noetig(self, spec: str, repo: Path) -> bool:
+        """Darf ein fehlendes Aufseher-Fenster (neu) starten?
+
+        ``unklar`` startet wie bisher — außer der Aufpasser hat den Aufseher selbst schlafen
+        gelegt: ein GitHub-Aussetzer ist keine Antwort des Menschen.
+        """
+        lage = self._lage(spec, repo)
+        schlaeft = self.stand.aufseher.get(self._aufseher_schluessel(repo, spec), {}).get("grund") == "mensch"
+        noetig = lage.zustand == "arbeit" or (lage.zustand == "unklar" and not schlaeft)
+        if not noetig:
+            log.info("spec %s: kein Aufseher-Start — %s (%s)", spec, lage.zustand, lage.grund)
+        return noetig
+
+    def _aufseher_abbauen(self, spec: str, repo: Path, fenster: list[Fenster]) -> set[str]:
+        """Stille ``wache``-/``leitstand``-Fenster bei ``mensch``/``zu`` schließen; Namen der geschlossenen.
+
+        Billige Prüfungen zuerst: GitHub wird nur gefragt, wenn alles still ist. Die Gesprächs-ID in
+        ``.to-spawn/sessions/`` bleibt liegen, damit ``--resume`` später geht.
+        """
+        still: list[tuple[Fenster, str, str]] = []
+        for f in fenster:
+            if not (f.ist_wache or f.ist_leitstand):
+                continue
+            schluessel = f"{f.sitzung}/{f.name}"
+            text, hash_text = self._pane_lesen(f.ziel)
+            info = self.session(f)
+            arbeitend = arbeitet_echt(text, info.status if info else None)
+            e = self.eintrag(schluessel, hash_text, seit_hinweis=self._seit_hinweis(f, repo, info, arbeitend))
+            if self._spec_fenster_still(f, info, arbeitend, (self.jetzt - e["seit"]) / 60):
+                still.append((f, schluessel, e["hash"]))
+            elif f.ist_wache:
+                return set()
+        if not still or not self._bau_ruht(fenster):
+            return set()
+        lage = self._lage(spec, repo)
+        if lage.zustand not in ("mensch", "zu"):
+            return set()
+        return {
+            f.name
+            for f, schluessel, hash_start in still
+            if self._spec_fenster_schliessen(
+                f,
+                repo,
+                schluessel,
+                hash_start,
+                f"{lage.zustand}: {lage.grund}",
+                wecken=lage.zustand == "mensch",
+                nur_log=True,
+            )
+        }
+
+    def _aufseher_ohne_sitzung(self, sitzungen: list[tuple[str, str]]) -> None:
+        """Specs ohne tmux-Sitzung nachsehen: wecken, Waisen beenden, Cron-Zeile entfernen.
+
+        Greift rechnerweit ein (Prozesse, Crontab, Standard-tmux). Ein Lauf auf eigenem
+        tmux-Socket sieht die echten Fenster nicht und lässt darum alles stehen.
+        """
+        if self.e.tmux_socket:
+            return
+        namen = {name for name, _ in sitzungen}
+        self._obhut_pflegen({spec for _, spec in sitzungen})
+        waisen = self._aufseher_waisen()
+        cron = self._cron_klone()
+        obhut = {(Path(v["repo"]), v["spec"]) for v in self.stand.aufseher.values()}
+        belegt = {spec for _, spec in sitzungen}
+        kandidaten = sorted({k for k in obhut if k[1] not in belegt} | set(waisen) | cron)
+        if not kandidaten:
+            return
+        start = self.stand.umlauf % len(kandidaten)
+        auswahl_jetzt = (kandidaten[start:] + kandidaten[:start])[:LAGE_JE_LAUF]
+        self.stand.umlauf = start + len(auswahl_jetzt)
+        for repo, spec in auswahl_jetzt:
+            lage = self._lage(spec, repo)
+            log.info("spec %s (%s): %s — %s", spec, repo, lage.zustand, lage.grund)
+            pids = waisen.get((repo, spec), [])
+            if lage.zustand in ("mensch", "zu"):
+                beendet = bool(pids) and self._waisen_beenden(repo, spec, pids)
+                if beendet and lage.zustand == "mensch" and not self.e.trocken:
+                    self._aufseher_merken(repo, spec, "mensch")
+            if lage.zustand == "zu":
+                if (repo, spec) in cron:
+                    self._cron_zeile_entfernen(spec)
+                if spec not in belegt and not self.e.trocken:
+                    self.stand.aufseher.pop(self._aufseher_schluessel(repo, spec), None)
+            elif lage.zustand == "arbeit" and (repo, spec) in obhut and not pids:
+                self._aufseher_wecken(repo, spec, namen)
+
+    def _obhut_pflegen(self, mit_sitzung: set[str]) -> None:
+        """Bewusst abgestellte Aufseher vergessen: Sitzung weg, ohne Neustart und nicht durch uns."""
+        boot = _boot_kennung()
+        weg = [
+            k
+            for k, v in self.stand.aufseher.items()
+            if v["spec"] not in mit_sitzung
+            and (not Path(v["repo"]).is_dir() or (v["grund"] == "lief" and v["boot"] == boot))
+        ]
+        if weg and self._pane_pids() is not None:  # tmux gestört: „keine Sitzung“ beweist nichts
+            for k in weg:
+                log.info("Aufseher %s: nicht mehr da und nicht vom Aufpasser geschlossen — bleibt aus", k)
+                del self.stand.aufseher[k]
+
+    def _pane_pids(self) -> list[int] | None:
+        """Prozess je tmux-Pane; ``[]`` = kein tmux-Server, ``None`` = tmux nicht lesbar."""
+        try:
+            return [int(z) for z in self.tmux("list-panes", "-a", "-F", "#{pane_pid}").split()]
+        except ValueError:
+            return None
+        except RuntimeError as fehler:
+            if "no server running" in str(fehler) or "error connecting to" in str(fehler):
+                return []
+            log.warning("tmux-Panes nicht lesbar: %s", fehler)
+            return None
+
+    @staticmethod
+    def _aufseher_prozess(pid: int) -> tuple[Path, str] | None:
+        """(Repo, Spec) eines Aufseher-Prozesses — nur wenn Befehlszeile, Arbeitsordner und Sessions-Datei passen."""
+        spec = aufseher_aus_argv(_argv(pid))
+        repo = _prozess_cwd(pid) if spec else None
+        if spec is None or repo is None or not (repo / config.KONFIG_PFAD).is_file():
+            return None
+        return (repo, spec) if sessions_datei.lesen(repo, f"wache-{spec}") else None
+
+    def _aufseher_waisen(self) -> dict[tuple[Path, str], list[int]]:
+        """Aufseher-Prozesse, die in keinem tmux-Fenster hängen, je (Repo, Spec)."""
+        if sys.platform == "win32":  # dort laufen Aufseher immer ohne tmux (pc_aufseher_pruefen)
+            return {}
+        try:
+            pids = [pid for pid, _ in prozessbaum.passende(r"wache\.py", zeitgrenze=30)]
+        except prozessbaum.ProzesslisteFehler as fehler:
+            log.warning("Aufseher ohne Fenster: Prozessliste nicht lesbar: %s", fehler)
+            return {}
+        panes = self._pane_pids() if pids else []
+        if panes is None:
+            return {}
+        in_tmux = {pid for pane in panes for pid in prozess_baum(pane)}
+        waisen: dict[tuple[Path, str], list[int]] = {}
+        for pid in pids:
+            if pid in in_tmux:
+                continue
+            ziel = self._aufseher_prozess(pid)
+            if ziel is None:
+                log.info("PID %d nennt wache.py, ist aber nicht sicher ein Aufseher — bleibt", pid)
+            else:
+                waisen.setdefault(ziel, []).append(pid)
+        return waisen
+
+    def _waise_still(self, pid: int) -> bool:
+        """Ist jede Claude-Session unter ``pid`` seit der Still-Frist idle? Ohne Beleg: nein."""
+        frist_s = self.e.fertige_spec_still_min * 60
+        claude = [p for p in prozess_baum(pid) if werkzeug.ist_session_pid(p)]
+        if not claude:
+            alter = self._prozess_alter_s(pid)
+            return alter is not None and alter >= frist_s
+        for p in claude:
+            datei = (self.e.heim or Path.home()) / ".claude" / "sessions" / f"{p}.json"
+            try:
+                roh = json.loads(datei.read_text(encoding="utf-8"))
+                still_s = self.jetzt - datei.stat().st_mtime
+            except (OSError, ValueError):
+                return False
+            if not isinstance(roh, dict) or roh.get("status") != "idle" or still_s < frist_s:
+                return False
+        return True
+
+    def _waisen_beenden(self, repo: Path, spec: str, pids: list[int]) -> bool:
+        """Stille Aufseher ohne Fenster per SIGTERM beenden; True, wenn keiner mehr lebt."""
+        alle = True
+        for pid in pids:
+            if not self._waise_still(pid):
+                log.info("spec %s: Aufseher PID %d ohne Fenster arbeitet noch — bleibt", spec, pid)
+                alle = False
+                continue
+            if self._aufseher_prozess(pid) != (repo, spec):  # direkt vorher: PID neu vergeben?
+                log.warning("spec %s: PID %d ist nicht mehr dieser Aufseher — bleibt", spec, pid)
+                alle = False
+                continue
+            log.info("spec %s: Aufseher PID %d ohne Fenster beenden", spec, pid)
+            if self.e.trocken:
+                print(f"[trocken] spec {spec}: Aufseher PID {pid} ohne Fenster beenden")
+                continue
+            tot = prozessbaum.beenden(
+                list(reversed(prozess_baum(pid))),
+                ((signal.SIGTERM, 5.0),),
+                takt_s=0.1,
+                eskalation=lambda _sig, _lebende: None,
+            )
+            if not tot:
+                log.warning("spec %s: Aufseher PID %d lebt nach SIGTERM noch", spec, pid)
+                alle = False
+        return alle
+
+    @staticmethod
+    def _cron_klone() -> set[tuple[Path, str]]:
+        """(Repo, Spec) je Taktgeber-Zeile; Zeilen ohne eindeutiges Repo bleiben außen vor."""
+        from to_spawn import taktgeber  # spät: taktgeber importiert aufpasser
+
+        klone: set[tuple[Path, str]] = set()
+        for spec in taktgeber.cron_specs():
+            repo = taktgeber.cron_repo(spec)
+            if repo is not None and (repo / config.KONFIG_PFAD).is_file():
+                klone.add((repo, str(spec)))
+            else:
+                log.info("Taktgeber #%s: Repo der Cron-Zeile nicht eindeutig — bleibt", spec)
+        return klone
+
+    def _cron_zeile_entfernen(self, spec: str) -> None:
+        from to_spawn import taktgeber
+
+        if self.e.trocken:
+            print(f"[trocken] spec {spec}: Taktgeber-Cron-Zeile entfernen")
+            return
+        taktgeber.cron_entfernen(int(spec))
+
+    def _aufseher_wecken(self, repo: Path, spec: str, sitzungsnamen: set[str]) -> None:
+        """Aufseher einer Spec ohne Sitzung mit altem Gespräch starten — gleiche Schranken wie jeder Start."""
+        from to_spawn import wiederaufnahme  # spät: wiederaufnahme importiert aufpasser
+
+        gemerkt = sessions_datei.lesen(repo, f"wache-{spec}")
+        if not gemerkt:
+            log.info("spec %s: keine Gesprächs-ID gemerkt — kein Start", spec)
+            return
+        if session_laeuft_schon(str(gemerkt.get("session_id") or ""), self.e.heim):
+            log.info("spec %s: Aufseher-Gespräch läuft schon — kein Start", spec)
+            return
+        sitzung, fremd = tmux_aufruf.sitzung_aufloesen(repo, spec)
+        if fremd or sitzung in sitzungsnamen:
+            log.warning("spec %s: kein Start — %s", spec, fremd or f"Sitzung {sitzung} gibt es schon")
+            return
+        if not self.start_erlaubt(spec, repo, None, sitzung=sitzung):
+            return
+        konfig = config.lade(repo)
+        frei, grund = speicher.platz_frei(konfig, sitzung=sitzung, tmux_socket=self.e.tmux_socket)
+        if not frei:
+            log.warning("spec %s: Aufseher nicht gestartet — %s", spec, grund)
+            return
+        if self._starts_in_tick > 0 and not self.e.trocken:
+            time.sleep(speicher.staffel_s(konfig))
+        gestartet = wiederaufnahme.aufseher_starten(spec, repo, sitzung=sitzung, trocken=self.e.trocken)
+        if gestartet and not self.e.trocken:
+            self._starts_in_tick += 1
+            self.stand.starts.setdefault(self._start_schluessel(spec, None), []).append(self.jetzt)
 
     def _sperren(self, warten: float = 0.0) -> object | None:
         """Lauf-Sperre ``<zustand>/lock`` (:func:`to_spawn.sperre.halte`).
@@ -4532,8 +4877,10 @@ class Aufpasser:
 
     def _lauf(self) -> None:
         self._starts_in_tick = 0
+        self._lagen = {}
         gesehen: list[tuple[str, str, list[Fenster], Path]] = []
-        for sitzung, spec in self.sitzungen():
+        sitzungen = self.sitzungen()
+        for sitzung, spec in sitzungen:
             try:
                 fenster = self.fenster(sitzung, spec)
             except RuntimeError as fehler:
@@ -4571,6 +4918,10 @@ class Aufpasser:
                 self.sitzung_pruefen(sitzung, spec, fenster, repo)
             except RuntimeError as fehler:
                 log.error("%s: Sitzung übersprungen: %s", sitzung, fehler)
+        try:
+            self._aufseher_ohne_sitzung(sitzungen)
+        except Exception:  # Nachsehen ohne Sitzung darf den Lauf nie kippen
+            log.exception("Specs ohne Sitzung: Prüfung gescheitert")
         if (sys.platform == "win32" or pc_fenster.am_pc()) and not gesehen:
             self._pc_fertige_aufraeumen()
             self._pc_aufseher_pruefen()

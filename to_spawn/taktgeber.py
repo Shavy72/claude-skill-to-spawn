@@ -772,6 +772,20 @@ def cron_specs() -> list[int]:
     return sorted({spec for spec in map(_aktive_spec, zeilen) if spec is not None})
 
 
+def cron_repo(spec: int) -> Path | None:
+    """Klon (``--repo-dir``) der aktiven Taktgeber-Zeile; ``None``, wenn keiner oder mehrere darin stehen."""
+    repos: set[str] = set()
+    for zeile in (_crontab_lesen() or "").split("\n"):
+        if _aktive_spec(zeile) != spec:
+            continue
+        try:
+            worte = shlex.split(zeile, comments=True)
+            repos.add(worte[worte.index("--repo-dir") + 1])
+        except (ValueError, IndexError):
+            return None
+    return Path(repos.pop()) if len(repos) == 1 else None
+
+
 def cron_entfernen(spec: int) -> bool:
     """Entfernt die aktive Taktgeber-Zeile von ``spec``; ``True`` nur, wenn sie wirklich weg ist.
 
